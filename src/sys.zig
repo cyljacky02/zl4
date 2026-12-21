@@ -7,6 +7,8 @@
 
 const std = @import("std");
 const pktinfo = @import("pktinfo.zig");
+/// Non-blocking stderr for a run (#178); `emitTo` writes through it.
+pub const Stderr = @import("stderr.zig");
 
 pub const linux = std.os.linux;
 pub const posix = std.posix;
@@ -38,11 +40,24 @@ fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: an
         buf[n] = '\n';
         n += 1;
     }
+    if (fd == 2 and Stderr.active()) return Stderr.put(buf[0..n]);
     _ = linux.write(fd, &buf, n);
 }
 
 pub fn err(comptime fmt: []const u8, args: anytype) void {
     emitTo(2, "[error] ", fmt, args);
+}
+/// A lifecycle receipt the contract promises (#178): the serving receipt,
+/// a refusal or stop before serving, the stop and a listener withdrawal.
+/// Written at every `log` level, `log err` included; tagged as info.
+pub fn receipt(comptime fmt: []const u8, args: anytype) void {
+    emitTo(2, "[info ] ", fmt, args);
+}
+/// A permitted deviation the contract requires to be named: a partial
+/// start, best-effort tuning refused or adjusted. Written at every `log`
+/// level; tagged as a warning.
+pub fn deviation(comptime fmt: []const u8, args: anytype) void {
+    emitTo(2, "[warn ] ", fmt, args);
 }
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
     if (@backingInt(level) >= @backingInt(Level.warn)) emitTo(2, "[warn ] ", fmt, args);
@@ -906,12 +921,20 @@ const Opening = struct {
     }
 
     fn tune(self: Opening, fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: []const u8, comptime opt_name: []const u8) void {
+        // setsockopt takes an int: a larger request is asked as the
+        // largest int, and said so, never silently (#178).
         var v: i32 = @intCast(@min(value, std.math.maxInt(i32)));
         const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
         const e = linux.errno(rc);
-        if (e == .SUCCESS) return;
         var b: [64]u8 = undefined;
-        warn("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+        if (e == .SUCCESS) {
+            if (value > std.math.maxInt(i32))
+                deviation("{s} {s}: `" ++ knob ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked; the kernel may limit it further (best-effort tuning)", .{
+                    self.name, self.addr.str(&b), value, v,
+                });
+            return;
+        }
+        deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
             self.name, self.addr.str(&b), value, errnoName(e), @backingInt(e),
         });
     }

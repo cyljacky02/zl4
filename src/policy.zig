@@ -329,13 +329,16 @@ pub const Control = struct {
                 self.policy.note(.rejected);
                 break :blk .rejected;
             } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
+            // The answer goes before the log line (#178): what was decided
+            // is published already, and the sender's acknowledgement must
+            // not wait for a log reader.
+            if (flen > @sizeOf(linux.sa_family_t)) {
+                _ = linux.sendto(self.fd, &reply.buf, reply.len, linux.MSG.DONTWAIT, @ptrCast(&from), flen);
+            }
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
                 .unchanged => sys.info("policy update: {s}; nothing was published", .{reply.text()}),
                 .rejected, .busy => sys.warn("policy update: {s}", .{reply.text()}),
-            }
-            if (flen > @sizeOf(linux.sa_family_t)) {
-                _ = linux.sendto(self.fd, &reply.buf, reply.len, linux.MSG.DONTWAIT, @ptrCast(&from), flen);
             }
         }
     }
@@ -422,7 +425,7 @@ pub fn submit(socket_path: []const u8, text: []const u8) u8 {
         sys.err("--update: the answer is not one zl4 gives; the update may or may not have been applied", .{});
         return 2;
     }
-    sys.err("--update: no answer from {s} within 10 s; the update was sent and may or may not have been applied (the running zl4's log says)", .{socket_path});
+    sys.err("--update: no answer from {s} within 10 s; the update was sent and may or may not have been applied; read the running zl4's zl4_policy_generation and the routes it serves, not its log alone, which may not have been read", .{socket_path});
     return 2;
 }
 

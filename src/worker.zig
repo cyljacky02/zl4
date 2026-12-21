@@ -160,6 +160,8 @@ pub const Shared = struct {
     /// The enforced cells' budgets and each worker's ledger (#182);
     /// inactive when no cell is enforced.
     budgets: budget.Budgets = .{},
+    /// Started and serving workers, for the metrics (#167 G3, #178).
+    worker_counts: metrics.WorkerCounts = .{},
 };
 
 // ---------------------------------------------------------------------------
@@ -1274,7 +1276,8 @@ pub const Worker = struct {
             if (l.borrowed) borrowed += 1 else owned += 1;
         }
         self.withdrawn = true;
-        sys.info("worker {d}: listeners withdrawn: {d} owned descriptors closed, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
+        self.shared.worker_counts.withdrawn();
+        sys.receipt("worker {d}: listeners withdrawn: {d} owned descriptors closed, {d} borrowed references closed with the sockets left listening; {d} connections still draining", .{
             self.id, owned, borrowed, self.conns.live,
         });
     }
