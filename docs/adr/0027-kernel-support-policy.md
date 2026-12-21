@@ -95,7 +95,7 @@ is in
      runtime's default.
 
 7. **Two existing silent fallbacks stay for now.**
-   - They are the basic-ring retry (`src/worker.zig:460-471`) and the
+   - They are the basic-ring retry (`src/worker.zig:548-559`) and the
      `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:546-563`,
      `zl4_zc_unreported`). *(Line references corrected 2026-11-01: #99
      moved both after this ADR was written, with the `sqpoll` removal and
@@ -103,7 +103,10 @@ is in
      drifted to begin on the second line of the retry's new comment, inside
      its `catch`; `src/tcp.zig:1071-1089` had drifted to end on the
      `sys.debug` of `onSend`'s genuine-EINVAL branch. Re-verified at the new
-     lines.)*
+     lines.)* *(Line reference corrected 2026-12-21: `src/worker.zig:460-471`
+     had drifted onto a NAPI-registration comment in `Worker.init`; the
+     retry, from `initRing`'s modern-flags setup through its `catch`, is at
+     `548-559`. Re-verified at the new lines.)*
    - Both are unreachable at the floor, but both are tied to Issue 77
      evidence: ADR-0025's setup-attempt layout, and payoff-contract gate E3
      with the rig scripts that read it.

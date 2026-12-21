@@ -1086,6 +1086,9 @@ TCP flow's upstream socket, once per kernel option (`TCP_NODELAY`,
 `SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), for example
 ``upstream sockets: `nodelay on` not applied: setsockopt TCP_NODELAY refused
 with NOPROTOOPT (errno 92); ...``; the flow goes on without it.
+"Once per run" is two process-wide atomic flags per upstream kernel option
+in `src/sys.zig`, one for an adjustment and one for a refusal, set by
+whichever worker meets the deviation first; ADR-0002 records them.
 
 What #177 does not change: what staging hides. The kernel still completes
 TCP handshakes and queues datagrams on a staged listener and on the bound
