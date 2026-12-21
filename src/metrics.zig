@@ -9,6 +9,7 @@ const sys = @import("sys.zig");
 const linux = sys.linux;
 const build_options = @import("build_options");
 const upstream = @import("upstream.zig");
+const config = @import("config.zig");
 const control = @import("control.zig");
 const budget = @import("budget.zig");
 
@@ -833,7 +834,11 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 /// Labels are the listener (`proto/address`), the server's index within it,
 /// and fixed enumerations, so the series count is bounded by configuration:
 ///
-///   zl4_backend_up                 1 while selectable for new work
+///   zl4_backend_up                 1 while health says UP, whatever the policy
+///   zl4_backend_eligible           1 if it takes new assignments in this
+///                                  scrape's view: assignable under the
+///                                  view's generation and UP, or assignable
+///                                  while the listener fails open (#179)
 ///   zl4_health_last_result         result="pass|fail|none" of the last real
 ///                                  check, with its transport and target
 ///   zl4_health_last_result_age_ms  absent while there is none
@@ -845,7 +850,10 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 ///   zl4_health_unissued            the unknowns by reason
 ///   zl4_health_late_turns          turns that began more than one interval
 ///                                  after they fell due (#170)
-///   zl4_listener_fail_open         1 while every backend is DOWN
+///   zl4_listener_fail_open         1 if every server the view's generation
+///                                  assigns is DOWN in the same view
+///
+/// The first and last two come from one view per listener (`Group.View`).
 ///
 /// and per listener, the checker's schedule (#170):
 ///
@@ -855,10 +863,39 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 ///   zl4_health_turn_wait_max_ms    the longest a turn has waited since start
 fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
-    const Series = enum { up, result, age, stale, unavailable, checks, unissued, late };
+    // One coherent view per listener (#179), taken before anything is
+    // written: health, eligibility and fail-open in this scrape all come
+    // from it, each listener's from one policy generation. The loan covers
+    // copying the weights, never the rendering. A listener whose health
+    // moved during every look renders health live and leaves the other two
+    // out, saying so, rather than combining two readings.
+    const Set = upstream.Group.View.Set;
+    const GroupSet = std.bit_set.Static(config.MAX_LISTENERS_HINT);
+    var up_at: Set = .empty;
+    var eligible_at: Set = .empty;
+    var open_at: GroupSet = .empty;
+    var viewed: GroupSet = .empty;
+    var base: [config.MAX_LISTENERS_HINT]u16 = undefined;
+    {
+        var off: usize = 0;
+        for (reg.groups, 0..) |*g, gi| {
+            if (g.evidence.len == 0 or gi >= base.len or off + g.servers.len > Set.bit_length) continue;
+            base[gi] = @intCast(off);
+            off += g.servers.len;
+            const v = g.view() orelse continue;
+            viewed.set(gi);
+            if (v.open) open_at.set(gi);
+            for (0..g.servers.len) |i| {
+                if (v.up.isSet(i)) up_at.set(base[gi] + i);
+                if (v.eligible(i)) eligible_at.set(base[gi] + i);
+            }
+        }
+    }
+    const Series = enum { up, eligible, result, age, stale, unavailable, checks, unissued, late };
     inline for (comptime std.enums.values(Series)) |series| {
         const name = switch (series) {
             .up => "zl4_backend_up",
+            .eligible => "zl4_backend_eligible",
             .result => "zl4_health_last_result",
             .age => "zl4_health_last_result_age_ms",
             .stale => "zl4_health_stale",
@@ -871,14 +908,20 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
         var any = false;
         for (reg.groups) |*g| any = any or g.evidence.len > 0;
         if (any and !out.line("# TYPE {s} {s}", .{ name, kind })) return null;
-        for (reg.groups) |*g| {
+        for (reg.groups, 0..) |*g, gi| {
+            const seen = gi < base.len and viewed.isSet(gi);
+            if (series == .eligible and g.evidence.len > 0 and !seen and
+                !out.line("# zl4_backend_eligible and zl4_listener_fail_open of listener {s} are left out: its health moved during every look", .{g.label()})) return null;
             for (g.evidence, 0..) |*ev, i| {
                 var abuf: [64]u8 = undefined;
                 const lst = g.label();
                 const result = ev.lastResult();
                 const ok = switch (series) {
                     .up => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
-                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(g.isUp(@intCast(i))),
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(if (seen) up_at.isSet(base[gi] + i) else g.isUp(@intCast(i))),
+                    }),
+                    .eligible => !seen or out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(eligible_at.isSet(base[gi] + i)),
                     }),
                     // The connect check is the only one on this build: it
                     // tests a TCP port, never a UDP response.
@@ -917,9 +960,9 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     var any = false;
     for (reg.groups) |*g| any = any or g.evidence.len > 0;
     if (any and !out.line("# TYPE zl4_listener_fail_open gauge", .{})) return null;
-    for (reg.groups) |*g| {
-        if (g.evidence.len == 0) continue;
-        if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), g.fail_open.load(.monotonic) })) return null;
+    for (reg.groups, 0..) |*g, gi| {
+        if (g.evidence.len == 0 or gi >= base.len or !viewed.isSet(gi)) continue;
+        if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), @intFromBool(open_at.isSet(gi)) })) return null;
     }
     const Schedule = enum { in_flight, waiting, oldest_wait_ms, turn_wait_max_ms };
     inline for (comptime std.enums.values(Schedule)) |series| {
@@ -1865,4 +1908,59 @@ test "budget series name cells, listeners and fixed enumerations only, and only 
         if (std.mem.startsWith(u8, line, "zl4_cell_shed{")) shed_lines += 1;
     }
     try std.testing.expectEqual(@as(usize, 2 * budget.shed_kinds), shed_lines);
+}
+
+test "health series fit their budget at the longest labels and 20-digit values, viewed or not" {
+    const n = 3;
+    var servers: [n]config.Server = undefined;
+    var state: [n]upstream.ServerState = @splat(.{});
+    var evidence: [n]upstream.Evidence = @splat(.{});
+    for (&servers, &evidence, 0..) |*s, *ev, i| {
+        // 58 bytes: a scoped (link-local) address, every group 4 digits.
+        var ip: [16]u8 = @splat(0xff);
+        ip[0] = 0xfe;
+        ip[1] = 0xbf;
+        s.* = .{ .addr = .{ .ip = ip, .port = 65535, .family = sys.Addr.AF_INET6, .scope = std.math.maxInt(u32) }, .gid = @intCast(i) };
+        s.check_addr = s.addr;
+        ev.result.store(@backingInt(upstream.Result.pass), .monotonic);
+        ev.unavailable.store(@backingInt(upstream.Unissued.local_other), .monotonic);
+        ev.passes.store(std.math.maxInt(u64), .monotonic);
+        ev.fails.store(std.math.maxInt(u64), .monotonic);
+        for (&ev.unissued) |*c| c.store(std.math.maxInt(u64) / 4, .monotonic);
+        ev.late_turns.store(std.math.maxInt(u64), .monotonic);
+    }
+    var abuf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 58), servers[0].addr.str(&abuf).len);
+    servers[2].assign = false;
+    var groups = [_]upstream.Group{.{ .servers = &servers, .state = &state, .balance = .round_robin, .evidence = &evidence }};
+    @memset(groups[0].label_buf[0..62], 'x');
+    groups[0].label_len = 62;
+    groups[0].health_in_flight.store(std.math.maxInt(u32), .monotonic);
+    groups[0].health_waiting.store(std.math.maxInt(u32), .monotonic);
+    groups[0].health_oldest_wait_ms.store(std.math.maxInt(u64), .monotonic);
+    groups[0].health_turn_wait_max_ms.store(std.math.maxInt(u64), .monotonic);
+    state[0].up.store(0, .monotonic);
+    state[1].up.store(0, .monotonic);
+    var workers = [_]Stats{.{}};
+    const reg = Registry{ .workers = &workers, .start_ms = 0, .groups = &groups };
+    // The series' TYPE lines are charged to the 32 KiB aggregate reserve.
+    var buf: [n * HEALTH_BYTES_PER_SERVER + HEALTH_BYTES_PER_LISTENER + 1024]u8 = undefined;
+    const len = renderHealth(&reg, &buf, std.math.maxInt(u64)) orelse return error.OverBudget;
+    const out = buf[0..len];
+    const lst: [62]u8 = @splat('x');
+    const addr = "[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+    // Both assignable servers DOWN: fail-open to them, never to the excluded one.
+    try std.testing.expect(std.mem.find(u8, out, "zl4_listener_fail_open{listener=\"" ++ lst ++ "\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_eligible{listener=\"" ++ lst ++ "\",server=\"1\",addr=\"" ++ addr ++ "\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_eligible{listener=\"" ++ lst ++ "\",server=\"2\",addr=\"" ++ addr ++ "\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_up{listener=\"" ++ lst ++ "\",server=\"2\",addr=\"" ++ addr ++ "\"} 1\n") != null);
+    // A health change in progress during every look: health is rendered,
+    // eligibility and fail-open are left out with a comment.
+    groups[0].health_changing.store(1, .monotonic);
+    const len2 = renderHealth(&reg, &buf, std.math.maxInt(u64)) orelse return error.OverBudget;
+    const out2 = buf[0..len2];
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_eligible{") == null);
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_listener_fail_open{") == null);
+    try std.testing.expect(std.mem.find(u8, out2, "are left out: its health moved during every look\n") != null);
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_up{") != null);
 }

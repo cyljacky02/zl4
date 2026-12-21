@@ -332,7 +332,13 @@ One thread per CPU, pinned, each owning:
 Nothing on the data path is shared. The only cross-core writes in the whole
 system are two atomics per backend (`active`, `consec_fail`) touched once when
 a connection opens and once when it closes, plus a version counter that
-workers poll to notice health changes.
+workers poll to notice health changes, and the routing policy's two
+plan-wide reader counts (#179; ADR-0002 records the exception). A worker
+increments and decrements one around copying a newly published
+generation; so do a `/metrics` scrape, once per health-checked listener,
+and the health, worker or main thread that looks at fail-open after a
+health transition or a publication. The per-connection path writes
+neither. Flows stay worker-private.
 
 The one process-wide structure the data path touches is the kernel's fd
 table, and it is sized once, before the first thread exists: `presize_fds`
@@ -657,8 +663,22 @@ What an update does and does not do:
   has K borrowers ... submit again once it is released`, K being the count
   the refusal saw; exit 1, counted as `busy`), nothing published. Once the
   last borrower settles the slot is reclaimed and the same update applies.
-* A listener the update leaves as it was keeps its selection state (round
-  robin position, hash table). A changed one rebuilds it for new keys.
+* Selection state is per worker: each keeps its own round-robin credits
+  and hash table, and the other balance modes keep no sequence. A worker
+  rebuilds its state for a listener only when the listener's effective
+  assignment input changes: the candidates (the assignable servers that
+  are UP or, while it fails open, every assignable server at its weight,
+  DOWN ones included), their weights and whether it fails open. A health
+  transition or an update that leaves that input as it was leaves the
+  state as it was: a listener the update does not change, a new weight
+  for a server that is DOWN and not a candidate, an `assign=off`
+  server's weight or health. A weight published for such a server is
+  kept and is used once it is a candidate. When the input changes, the
+  worker zeroes its credits and computes its table from the new input
+  (hash keys and weights as before); a change of ratio, or 2:1 to 4:2,
+  carries no position across. None of this says which backend the next
+  connection reaches: with several workers each has its own position,
+  and a ratio holds only over whole cycles of one worker's sequence.
 * Existing flows keep their backend. An established TCP connection stays on
   its backend in both directions, and a UDP flow keeps its upstream binding
   and tuple until it idles out (pinned, as for health). An identical update
@@ -700,6 +720,13 @@ What an update does and does not do:
   server it was sent to. It cannot make a server the policy excludes
   eligible or change another server's eligibility. When every assignable
   server is DOWN, selection fails open to the assignable servers only.
+  Fail-open is decided by the published policy and health together, so an
+  update alone can start or end it (excluding the only UP server, or
+  assigning one). A worker applies a generation when it next assigns.
+  The log says when fail-open starts and ends, from one coherent reading
+  of one generation and every server's health; it is written by whichever
+  thread changed an input, without waiting, so a line can follow the
+  update's answer.
 * Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
   per server each) and one copy per worker. No earlier generation is
   retained. A candidate is parsed on its own pages, returned when it is
@@ -796,7 +823,8 @@ index in it:
 
 | Series | Meaning |
 |---|---|
-| `zl4_backend_up` | 1 while the backend takes new work |
+| `zl4_backend_up` | 1 while health says the backend is UP, whether or not the policy assigns it new work |
+| `zl4_backend_eligible` | 1 if the backend takes new assignments in this scrape's view of its listener: assignable under the view's policy generation and UP, or assignable while the listener fails open (#179). Not a record of which backend past connections reached |
 | `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
 | `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
 | `zl4_health_stale` | 1 once that result is older than the bound |
@@ -804,15 +832,21 @@ index in it:
 | `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
 | `zl4_health_unissued` | the unknowns by `reason` |
 | `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
-| `zl4_listener_fail_open` | 1 while every backend is DOWN |
+| `zl4_listener_fail_open` | 1 if every backend the view's generation assigns is DOWN in the same view, so new work falls back to those backends at their weights; an `assign=off` backend that is UP does not prevent it |
 | `zl4_health_in_flight` | per listener: checks in flight |
 | `zl4_health_waiting` | per listener: backends due and not yet started |
 | `zl4_health_oldest_wait_ms` | per listener: how long the oldest of those has waited |
 | `zl4_health_turn_wait_max_ms` | per listener: the longest any turn has waited since start |
 
-If every backend is down the selector fails open rather than blackholing, and
-lets the connect attempt decide. This matches haproxy and nginx. Entering and
-leaving fail-open is logged.
+If every assignable backend is down the selector fails open to them rather
+than blackholing, and lets the connect attempt decide. This matches haproxy
+and nginx. Entering and leaving fail-open is logged, whether a health
+transition or a policy update caused it. One scrape takes one view per
+listener (one policy generation, health read while no transition was in
+progress) for `zl4_backend_up`, `zl4_backend_eligible` and
+`zl4_listener_fail_open`; if health moved during every one of a few
+looks, health is rendered live and the other two are left out with a
+comment saying so.
 
 #### Control capacity for checks (#171)
 

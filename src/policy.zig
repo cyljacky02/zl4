@@ -236,6 +236,8 @@ pub const Control = struct {
     dev: u64 = 0,
     running: *const config.Config,
     policy: *upstream.Policy,
+    /// Every listener's group: fail-open is looked at again on publication.
+    groups: []upstream.Group,
     workers_override: u32,
     buf: []u8,
 
@@ -249,7 +251,7 @@ pub const Control = struct {
         const p = running.policy_socket;
         if (p.len == 0) return null;
         const pol = (if (groups.len > 0) groups[0].policy else null) orelse return null;
-        var self = Control{ .fd = -1, .running = running, .policy = pol, .workers_override = workers_override, .buf = undefined };
+        var self = Control{ .fd = -1, .running = running, .policy = pol, .groups = groups, .workers_override = workers_override, .buf = undefined };
         @memcpy(self.path[0..p.len], p);
         // The directory: owned by this user or root, written by no one else.
         const slash = std.mem.findScalarLast(u8, p, '/').?;
@@ -334,6 +336,13 @@ pub const Control = struct {
             // not wait for a log reader.
             if (flen > @sizeOf(linux.sa_family_t)) {
                 _ = linux.sendto(self.fd, &reply.buf, reply.len, linux.MSG.DONTWAIT, @ptrCast(&from), flen);
+            }
+            // A publication can start or end fail-open with no health
+            // transition (excluding the only UP server, or assigning one):
+            // look again, as the health path does (#179). Bounded and never
+            // waits: a thread already looking at a listener looks again.
+            if (verdict == .applied) {
+                for (self.groups) |*g| g.noteFailOpen();
             }
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
