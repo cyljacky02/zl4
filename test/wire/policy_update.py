@@ -73,9 +73,14 @@ Cases (one JSON row each):
                           reply reaches the B client on its tuple; then B and
                           A again, each serving.
 
-Prints one JSON row with --case. Verdict pass only if every check passed.
+Prints one JSON row with --case. Verdict pass only if every check passed and
+no observer thread (peer, check target, helper) died of an exception: that
+makes the row an error (`--fault peer_thread_error` is its negative control,
+on rollback_late). A UDP peer's thread ends quietly only when the driver
+withdraws the peer (`outage`).
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -103,6 +108,18 @@ CASES = ('restart_counterexample', 'identical', 'a_to_b', 'rejected', 'health_de
 STATS = 7901
 RR, HASH = 7401, 7501
 U1, U2, H1, H2 = 9401, 9402, 9501, 9502
+
+
+OBSERVER_ERRORS = []  # 'thread: exception' for every observer thread that died of one
+
+
+def _observer_excepthook(args):
+    name = args.thread.name if args.thread else '?'
+    OBSERVER_ERRORS.append(f'{name}: {args.exc_type.__name__}: {args.exc_value}')
+    threading.__excepthook__(args)  # the traceback still goes to stderr
+
+
+threading.excepthook = _observer_excepthook
 
 
 class Precondition(Exception):
@@ -166,6 +183,17 @@ class TcpBackend(threading.Thread):
             c.close()
 
 
+def end_receive(s):
+    """shutdown() of a UDP socket, which wakes a thread blocked in its
+    receive. Linux answers ENOTCONN for an unconnected UDP socket and still
+    marks it shut down and wakes the receiver; any other error raises."""
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except OSError as e:
+        if e.errno != errno.ENOTCONN:
+            raise
+
+
 class UdpBackend(threading.Thread):
     """Answers b'<name>|<ip:port seen>|' + payload."""
 
@@ -174,27 +202,44 @@ class UdpBackend(threading.Thread):
         self.name, self.seen = name, 0
         self.s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.s.bind((H, port))
+        self.port = port
         self.receipts = []  # (upstream tuple, payload) as this peer saw it
+        self.withdrawn = threading.Event()
 
     def run(self):
+        """Serves until `outage` withdraws the peer. A datagram always has a
+        sender, an empty one too; a receive that returns no sender is the
+        receive ended by shutdown(). The thread ends quietly only for the
+        withdrawal it was asked for: any other end, or any error, raises (and
+        fails the row closed, see OBSERVER_ERRORS)."""
         while True:
             try:
                 d, a = self.s.recvfrom(65536)
+                if a is None:
+                    if self.withdrawn.is_set():
+                        return
+                    raise RuntimeError(f'peer {self.name}: receive ended without a withdrawal')
+                self.seen += 1
+                self.receipts.append((f'{a[0]}:{a[1]}', d))
+                self.answer(d, a)
             except OSError:
-                return
-            self.seen += 1
-            self.receipts.append((f'{a[0]}:{a[1]}', d))
-            self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
+                if self.withdrawn.is_set():  # the socket went away under a withdrawal
+                    return
+                raise
+
+    def answer(self, d, a):
+        self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
 
     def outage(self):
-        # Wake the blocked receive first: a socket a thread still waits on
-        # stays bound after close().
-        try:
-            self.s.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        """Deliberate withdrawal: declared first, then the blocked receive is
+        woken (a socket a thread still waits on stays bound after close()),
+        and the thread must have ended."""
+        self.withdrawn.set()
+        end_receive(self.s)
         self.s.close()
         self.join(2)
+        if self.is_alive():
+            raise RuntimeError(f'peer {self.name} still running 2 s after its withdrawal')
 
 
 class CheckTarget(threading.Thread):
@@ -919,6 +964,25 @@ def unrelated(r, when):
             reply_from=ax['reply_from'], on_tuple=on_tuple, at={n: c for n, c in at.items() if c})
 
 
+def peer_empty_datagram(r, name, when):
+    """Observer self-check: an empty datagram is a datagram, not the end of
+    the peer's receive. Sent straight to the peer, it is recorded, answered
+    and the peer keeps serving."""
+    peer = r.peers[name]
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.bind((H, 0))
+    s.settimeout(2)
+    me = f'{H}:{s.getsockname()[1]}'
+    s.sendto(b'', (H, peer.port))
+    try:
+        got = s.recvfrom(65536)[0]
+    except TimeoutError:
+        got = 'timeout'
+    s.close()
+    r.check(f'observer.{name}.{when}.empty_datagram_answered',
+            got == f'{name}|{me}|'.encode() and (me, b'') in peer.receipts and peer.is_alive(), got=repr(got), alive=peer.is_alive())
+
+
 def rollback_setup(r, workers=2):
     px = Proxy(r.binary, r.d, conf(r.sock, a=True, workers=workers, stats=True), 'a')
     require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
@@ -966,6 +1030,7 @@ def case_rollback_cohorts(r):
         return {k: int(m.get(f'zl4_udp_sessions_{k}', '-1')) for k in ('opened', 'active', 'moved')}
     s0 = sessions()
     n_b1 = len(r.peers['b1'].receipts)
+    peer_empty_datagram(r, 'b2', 'before_outage')
     r.peers['s2'].outage()
     r.peers['b2'].outage()
     time.sleep(0.3)
@@ -1118,20 +1183,13 @@ class BarrierUdpBackend(UdpBackend):
         super().__init__(name, port)
         self.got, self.release = threading.Event(), threading.Event()
 
-    def run(self):
-        while True:
-            try:
-                d, a = self.s.recvfrom(65536)
-            except OSError:
-                return
-            self.seen += 1
-            self.receipts.append((f'{a[0]}:{a[1]}', d))
+    def answer(self, d, a):
+        if d.startswith(b'hold:'):
+            self.got.set()
             msg = f'{self.name}|{a[0]}:{a[1]}|'.encode() + d
-            if d.startswith(b'hold:'):
-                self.got.set()
-                threading.Thread(target=self.answer_later, args=(msg, a), daemon=True).start()
-            else:
-                self.s.sendto(msg, a)
+            threading.Thread(target=self.answer_later, args=(msg, a), daemon=True).start()
+        else:
+            super().answer(d, a)
 
     def answer_later(self, msg, a):
         if self.release.wait(15):
@@ -1144,9 +1202,11 @@ def case_rollback_late(r):
     s2's own state only (s1 never DOWN, new keys on A), and the reply reaches
     the B client that asked, from b2 on its admitted tuple. Then the change is
     repeated (B, A) and serves."""
+    peer_empty_datagram(r, 'b2', 'before_withdrawal')
     r.peers['b2'].outage()
     slow = r.peers['b2'] = BarrierUdpBackend('b2', B2)
     slow.start()
+    peer_empty_datagram(r, 'b2', 'barrier')
     t1, t2 = CheckTarget(CHK1), CheckTarget(CHK2)
     t1.start()
     t2.start()
@@ -1247,6 +1307,8 @@ OBSERVER_FAULTS = {
                   'during_b_outage exchange: post_a.during_b_outage.udp_from_vip and post_a.end.udp_one_answer_each'),
     'unrecorded': ('rollback_cohorts', 'old_a sends one payload to b1 again and stream bytes past its ledger: '
                    'old_a.end.udp_each_payload_once_at_peer and old_a.end.tcp_stream_exact_at_peer'),
+    'peer_thread_error': ('rollback_late', "after the case, c1's receive is ended without a withdrawal, so its "
+                          'thread raises: an error row naming the observer thread, whatever the checks say'),
 }
 RUNNER_FAULTS = {
     'status_contradicts': 'the driver exits 1 on a pass row (0 otherwise)',
@@ -1274,6 +1336,10 @@ def run_case(binary, case, fault=None):
              memory_churn=case_memory_churn, client_bounded=case_client_bounded,
              socket_dir_untrusted=case_socket_dir_untrusted, rollback_cohorts=case_rollback_cohorts,
              held_retirement=case_held_retirement, rollback_late=case_rollback_late)[case](r)
+        if r.fault == 'peer_thread_error':
+            # An undeclared end of c1's receive: no withdrawal was asked for.
+            end_receive(r.peers['c1'].s)
+            r.peers['c1'].join(2)
         row['checks'] = r.checks
         row['failed'] = [k for k, v in r.checks.items() if not v['ok']]
         row['verdict'] = 'pass' if r.checks and not row['failed'] else 'fail'
@@ -1283,6 +1349,11 @@ def run_case(binary, case, fault=None):
         row.update(verdict='error', error=f'precondition: {e}')
     except Exception as e:  # a crash is an error row, never a pass
         row.update(verdict='error', error=f'{type(e).__name__}: {e}')
+    # Fail closed: an observer (peer, check target, helper) thread that died
+    # of an exception makes the row an error, whatever its checks say.
+    row['observer_errors'] = list(OBSERVER_ERRORS)
+    if OBSERVER_ERRORS and row['verdict'] != 'error':
+        row.update(verdict='error', error=f'observer thread raised: {OBSERVER_ERRORS[0]}')
     return row
 
 
