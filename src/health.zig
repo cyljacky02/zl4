@@ -101,28 +101,53 @@ pub const Checker = struct {
     shared: *wrk.Shared,
     /// The cells' held check slots (#171); empty when no cell funds checks.
     control: *control.Control,
+    /// What `prepare` allocated: one entry per checked backend.
+    targets: []Target = &.{},
+    order: []u32 = &.{},
 
-    pub fn run(self: *Checker) void {
-        const cfg = self.shared.cfg;
+    /// Checked backends across every listener with `health on`: the checker
+    /// is required when there is one.
+    pub fn checkedTargets(cfg: *const config.Config) usize {
         var n: usize = 0;
         for (cfg.listeners) |*l| {
             if (l.health.enabled) n += l.servers.len;
         }
+        return n;
+    }
+
+    /// Allocates what the sweep needs, on the caller's thread before the
+    /// start can succeed (#177): a checker that could not have it would
+    /// otherwise leave configured checks silently unrun. Nothing is held on
+    /// error, and the log has said why.
+    pub fn prepare(self: *Checker) error{OutOfMemory}!void {
+        const n = checkedTargets(self.shared.cfg);
         if (n == 0) return;
-
         const alloc = std.heap.page_allocator;
-        const targets = alloc.alloc(Target, n) catch {
-            sys.err("health checker not started: no memory for {d} targets", .{n});
-            return;
+        self.targets = alloc.alloc(Target, n) catch {
+            sys.err("health checker: no memory for its {d} targets", .{n});
+            return error.OutOfMemory;
         };
-        defer alloc.free(targets);
-        const order = alloc.alloc(u32, n) catch {
-            sys.err("health checker not started: no memory for {d} targets", .{n});
-            return;
+        self.order = alloc.alloc(u32, n) catch {
+            sys.err("health checker: no memory for its {d} targets", .{n});
+            alloc.free(self.targets);
+            self.targets = &.{};
+            return error.OutOfMemory;
         };
-        defer alloc.free(order);
+    }
 
-        var sweep = Sweep{ .shared = self.shared, .control = self.control, .targets = targets, .order = order, .since = sys.nowMs() };
+    /// Frees what `prepare` allocated, once no thread runs the checker.
+    pub fn release(self: *Checker) void {
+        const alloc = std.heap.page_allocator;
+        if (self.targets.len > 0) alloc.free(self.targets);
+        if (self.order.len > 0) alloc.free(self.order);
+        self.targets = &.{};
+        self.order = &.{};
+    }
+
+    /// Sweeps until the stop flag is set, with what `prepare` allocated.
+    pub fn run(self: *Checker) void {
+        if (self.targets.len == 0) return;
+        var sweep = Sweep{ .shared = self.shared, .control = self.control, .targets = self.targets, .order = self.order, .since = sys.nowMs() };
         sweep.init();
         sys.info("health checker started", .{});
         sweep.run();

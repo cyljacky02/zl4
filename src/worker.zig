@@ -383,6 +383,7 @@ pub const Worker = struct {
                 continue;
             }
             fds[i] = try sys.makeListener(lc.addr, .{
+                .name = if (lc.proto == .tcp) "listen tcp" else "listen udp",
                 .stream = lc.proto == .tcp,
                 .backlog = lc.backlog,
                 .reuseport = true,
