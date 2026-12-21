@@ -958,8 +958,11 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
 ///                           the active slot and in the replaced one; the
 ///                           replaced generation is retained only while its
 ///                           count is above 0, and an update that needs its
-///                           slot then is refused as busy
-///   zl4_policy_updates      outcome="applied|unchanged|rejected|busy"
+///                           slot then is refused as busy. Counted between
+///                           two equal reads of the generation; absent, with
+///                           a comment saying so, when that never held
+///   zl4_policy_updates      outcome="applied|unchanged|rejected|busy";
+///                           applied is the generation's own (generation-1)
 ///
 /// Generations say nothing about existing flows: they keep their backends.
 fn renderPolicy(reg: *const Registry, buf: []u8) ?usize {
@@ -968,7 +971,9 @@ fn renderPolicy(reg: *const Registry, buf: []u8) ?usize {
     const p = reg.groups[0].policy orelse return 0;
     const s = p.stats();
     if (!out.line("# TYPE zl4_policy_generation gauge\nzl4_policy_generation {d}", .{s.generation})) return null;
-    if (!out.line("# TYPE zl4_policy_borrowers gauge\nzl4_policy_borrowers{{generation=\"active\"}} {d}\nzl4_policy_borrowers{{generation=\"retiring\"}} {d}", .{ s.active_borrowers, s.retiring_borrowers })) return null;
+    if (s.borrowers) |b| {
+        if (!out.line("# TYPE zl4_policy_borrowers gauge\nzl4_policy_borrowers{{generation=\"active\"}} {d}\nzl4_policy_borrowers{{generation=\"retiring\"}} {d}", .{ b.active, b.retiring })) return null;
+    } else if (!out.line("# zl4_policy_borrowers unavailable: a publication happened during every count; not attributed to a generation", .{})) return null;
     if (!out.line("# TYPE zl4_policy_updates counter\nzl4_policy_updates{{outcome=\"applied\"}} {d}\nzl4_policy_updates{{outcome=\"unchanged\"}} {d}\nzl4_policy_updates{{outcome=\"rejected\"}} {d}\nzl4_policy_updates{{outcome=\"busy\"}} {d}", .{ s.applied, s.unchanged, s.rejected, s.busy })) return null;
     return out.buffer.n;
 }

@@ -616,10 +616,11 @@ What an update does and does not do:
   the same instant, before the answer is sent. A worker copies the active
   slot when it next assigns and never waits for the writer. The writer never
   writes a slot a worker is still counted in: if one is (a worker paused
-  mid-copy), the update is retried for 20 ms and then rejected
-  (`generation N still has K borrowers ... submit again once it is
-  released`, exit 1, counted as `busy`), nothing published. Once the last
-  borrower settles the slot is reclaimed and the same update applies.
+  mid-copy), the update is retried within a 20 ms retry budget (a budget,
+  not a promised end-to-end time) and then rejected (`generation N still
+  has K borrowers ... submit again once it is released`, K being the count
+  the refusal saw; exit 1, counted as `busy`), nothing published. Once the
+  last borrower settles the slot is reclaimed and the same update applies.
 * A listener the update leaves as it was keeps its selection state (round
   robin position, hash table). A changed one rebuilds it for new keys.
 * Existing flows keep their backend. An established TCP connection stays on
@@ -637,16 +638,21 @@ What an update does and does not do:
   If a B backend goes away after the rollback, its flows are not
   recovered or moved: a TCP connection ends as the backend ends it, and a
   UDP datagram to it is lost; once the backend's port-unreachable is seen
-  the flow ends, and the client's next datagram is a new flow, assigned by
-  the current policy on a new upstream socket (new port). Nothing is
-  counted as moved (`zl4_udp_sessions_moved`).
+  the flow ends, and the client's next datagram is a new flow: a new
+  assignment by the current policy, opened as any new flow is. Its
+  upstream socket is new; its source port is whatever the kernel assigns
+  and may or may not differ. The lost datagram is not replayed, and
+  nothing is counted as moved (`zl4_udp_sessions_moved`).
 * At most two generations exist: the active one and the one it replaced,
   retained only while a worker is still counted in it (a copy in
   progress). Flows hold their server, never a generation, so long-lived
   flows and a full cohort neither retain a generation nor block a
   rollback. `/metrics` states it: `zl4_policy_generation`,
-  `zl4_policy_borrowers{generation="active|retiring"}` and
-  `zl4_policy_updates{outcome="applied|unchanged|rejected|busy"}`.
+  `zl4_policy_borrowers{generation="active|retiring"}` (counted between two
+  equal reads of the generation, or left out with a comment saying it
+  could not be attributed) and
+  `zl4_policy_updates{outcome="applied|unchanged|rejected|busy"}`, where
+  applied is the generation's own (generation - 1).
 * The listening sockets, the workers, the claim, the signals and the stop
   are untouched; SIGHUP keeps its default action (it ends the process).
 * Health and policy are separate. A check result moves only its own

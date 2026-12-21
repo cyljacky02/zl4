@@ -139,18 +139,25 @@ pub const Policy = struct {
     /// `generation << 1 | active slot`.
     active: std.atomic.Value(u64),
     readers: [2]std.atomic.Value(u32) = .{ .init(0), .init(0) },
-    /// Update outcomes, written by the one writer, read by /metrics.
-    outcomes: [4]std.atomic.Value(u64) = @splat(.init(0)),
+    /// Update outcomes other than `applied`, written by the one writer,
+    /// read by /metrics. `applied` is not counted: it is the generation's
+    /// own (every applied update is exactly one publication), so no reader
+    /// can see a publication without it.
+    outcomes: [3]std.atomic.Value(u64) = @splat(.init(0)),
 
     pub const Read = struct { slot: u1, generation: u64, weights: []const u16 };
     pub const Outcome = enum(u2) { applied, unchanged, rejected, busy };
+    pub const Borrowers = struct { active: u32, retiring: u32 };
 
     /// What /metrics says: bounded, two generations at most.
     pub const Stats = struct {
         generation: u64,
-        active_borrowers: u32,
-        /// Workers still counted in the replaced generation's slot.
-        retiring_borrowers: u32,
+        /// Workers counted in the active slot and in the replaced
+        /// generation's, read between two equal loads of `active`, so
+        /// attributed to `generation` and the one before it. Null when a
+        /// publication happened during every one of a few tries: not
+        /// attributed rather than attributed to the wrong generation.
+        borrowers: ?Borrowers,
         applied: u64,
         unchanged: u64,
         rejected: u64,
@@ -158,34 +165,31 @@ pub const Policy = struct {
     };
 
     pub fn note(self: *Policy, o: Outcome) void {
-        _ = self.outcomes[@intFromEnum(o)].fetchAdd(1, .monotonic);
+        if (o == .applied) return;
+        _ = self.outcomes[@intFromEnum(o) - 1].fetchAdd(1, .monotonic);
     }
 
     pub fn stats(self: *const Policy) Stats {
-        const a = self.active.load(.seq_cst);
-        const i: u1 = @intCast(a & 1);
+        var a = self.active.load(.seq_cst);
+        var borrowers: ?Borrowers = null;
+        for (0..8) |_| {
+            const i: u1 = @intCast(a & 1);
+            const b = Borrowers{ .active = self.readers[i].load(.seq_cst), .retiring = self.readers[i ^ 1].load(.seq_cst) };
+            const again = self.active.load(.seq_cst);
+            if (again == a) {
+                borrowers = b;
+                break;
+            }
+            a = again;
+        }
         return .{
             .generation = a >> 1,
-            .active_borrowers = self.readers[i].load(.seq_cst),
-            .retiring_borrowers = self.readers[i ^ 1].load(.seq_cst),
-            .applied = self.outcomes[0].load(.monotonic),
-            .unchanged = self.outcomes[1].load(.monotonic),
-            .rejected = self.outcomes[2].load(.monotonic),
-            .busy = self.outcomes[3].load(.monotonic),
+            .borrowers = borrowers,
+            .applied = (a >> 1) - 1,
+            .unchanged = self.outcomes[0].load(.monotonic),
+            .rejected = self.outcomes[1].load(.monotonic),
+            .busy = self.outcomes[2].load(.monotonic),
         };
-    }
-
-    /// `servers` is the plan's flat server table (`Config.servers`).
-    pub fn init(gpa: std.mem.Allocator, servers: []const cfg.Server) std.mem.Allocator.Error!Policy {
-        const mem = try gpa.alloc(u16, 2 * servers.len);
-        const p = Policy{ .slots = .{ mem[0..servers.len], mem[servers.len..] }, .active = .init(1 << 1) };
-        for (servers, p.slots[0]) |sv, *w| w.* = if (sv.assign) sv.weight else 0;
-        @memcpy(p.slots[1], p.slots[0]);
-        return p;
-    }
-
-    pub fn generation(self: *const Policy) u64 {
-        return self.active.load(.seq_cst) >> 1;
     }
 
     /// Counts the caller as a reader of the active slot. Retries only if a
@@ -215,14 +219,26 @@ pub const Policy = struct {
     /// `error.SlotBusy`: a reader is still counted in the inactive slot;
     /// nothing was written.
     pub fn publish(self: *Policy, servers: []const cfg.Server) error{SlotBusy}!u64 {
+        return switch (self.tryPublish(servers)) {
+            .published => |gen| gen,
+            .busy => error.SlotBusy,
+        };
+    }
+
+    /// `publish`, saying on refusal how many borrowers it saw in the slot it
+    /// needed (always above 0): the count the refusal was made on.
+    pub const Publication = union(enum) { published: u64, busy: u32 };
+
+    pub fn tryPublish(self: *Policy, servers: []const cfg.Server) Publication {
         const a = self.active.load(.seq_cst);
         const j: u1 = @intCast((a & 1) ^ 1);
-        if (self.readers[j].load(.seq_cst) != 0) return error.SlotBusy;
+        const n = self.readers[j].load(.seq_cst);
+        if (n != 0) return .{ .busy = n };
         std.debug.assert(servers.len == self.slots[j].len);
         for (servers, self.slots[j]) |sv, *w| w.* = if (sv.assign) sv.weight else 0;
         const gen = (a >> 1) + 1;
         self.active.store(gen << 1 | j, .seq_cst);
-        return gen;
+        return .{ .published = gen };
     }
 };
 
@@ -366,7 +382,7 @@ pub const Selector = struct {
     mem: []align(sys.page_size) u8 = &.{},
     /// The borrow the test adapter keeps (`POLICY_HOLD_TEST`); always null
     /// in any other build.
-    held: ?Policy.Read = null,
+    held: if (POLICY_HOLD_TEST) ?Policy.Read else void = if (POLICY_HOLD_TEST) null else {},
 
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
@@ -395,7 +411,7 @@ pub const Selector = struct {
     }
 
     pub fn deinit(self: *Selector) void {
-        if (POLICY_HOLD_TEST) {
+        if (comptime POLICY_HOLD_TEST) {
             if (self.held) |h| self.group.policy.?.release(h);
         }
         if (self.mem.len > 0) sys.unmap(self.mem);
@@ -403,7 +419,7 @@ pub const Selector = struct {
     }
 
     fn refresh(self: *Selector) void {
-        if (POLICY_HOLD_TEST) {
+        if (comptime POLICY_HOLD_TEST) {
             if (self.held) |h| {
                 if (!holdRequested()) {
                     self.group.policy.?.release(h);
@@ -425,10 +441,9 @@ pub const Selector = struct {
                 same = self.policy_gen != 0 and std.mem.eql(u16, mine, self.weights);
                 @memcpy(self.weights, mine);
                 self.policy_gen = r.generation;
-                if (POLICY_HOLD_TEST and self.held == null and holdRequested())
-                    self.held = r
-                else
-                    pol.release(r);
+                if (comptime POLICY_HOLD_TEST) {
+                    if (self.held == null and holdRequested()) self.held = r else pol.release(r);
+                } else pol.release(r);
             } else {
                 self.policy_gen = self.group.copyPolicy(self.weights);
                 same = false;

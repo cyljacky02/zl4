@@ -58,8 +58,9 @@ fn ename(e: linux.E) []const u8 {
 /// (#180); answered as `rejected`, counted apart from a refused update.
 pub const Verdict = enum { applied, unchanged, rejected, busy };
 
-/// How long an update waits for the replaced generation's last borrower
-/// before it is refused as busy (#180). A borrower is a copy in progress, a
+/// The retry budget an update has for the replaced generation's last
+/// borrower before it is refused as busy (#180); a budget, not a promised
+/// end-to-end time. A borrower is a copy in progress, a
 /// few microseconds unless its thread was preempted mid-copy.
 pub const busy_bound_ms: u64 = 20;
 
@@ -203,19 +204,25 @@ fn stage(
     // A worker copying the previous policy holds its slot for a few
     // microseconds; one preempted there holds it longer. Asked again a few
     // times, then refused rather than written over or waited for.
+    // `busy_bound_ms` is the retry budget, not a promised wall time: the
+    // writer can be scheduled late like any thread.
     const deadline = sys.nowMs() + busy_bound_ms;
     while (true) {
-        const next = pol.publish(candidate.servers) catch {
-            if (sys.nowMs() < deadline) {
-                sys.sleepMs(1);
-                continue;
-            }
-            const n = pol.stats().retiring_borrowers;
-            reply.set("rejected generation={d} reason=generation {d} still has {d} borrower{s} (a worker still reading the previous policy) after {d} ms; nothing was published; submit again once it is released", .{ gen, gen -| 1, n, if (n == 1) "" else "s", busy_bound_ms });
-            return .busy;
-        };
-        reply.set("applied generation={d}", .{next});
-        return .applied;
+        switch (pol.tryPublish(candidate.servers)) {
+            .published => |next| {
+                reply.set("applied generation={d}", .{next});
+                return .applied;
+            },
+            // `n` is the count this refusal was made on, never a later one.
+            .busy => |n| {
+                if (sys.nowMs() < deadline) {
+                    sys.sleepMs(1);
+                    continue;
+                }
+                reply.set("rejected generation={d} reason=generation {d} still has {d} borrower{s} (a worker still reading the previous policy) at the end of a {d} ms retry budget; nothing was published; submit again once it is released", .{ gen, gen -| 1, n, if (n == 1) "" else "s", busy_bound_ms });
+                return .busy;
+            },
+        }
     }
 }
 
@@ -623,7 +630,7 @@ test "rollback A to B to A: a borrower of B's generation withholds its slot; the
     try testing.expectEqual(@as(u16, 0), try fx.picks(1));
     var s = pol.stats();
     try testing.expectEqual(@as(u64, 3), s.generation);
-    try testing.expectEqual(@as(u32, 1), s.retiring_borrowers);
+    try testing.expectEqual(@as(u32, 1), s.borrowers.?.retiring);
     // Another update needs B's slot: refused within the bound, nothing
     // published, counted as busy, not as a shape rejection.
     // 20 ms is the retry budget, not a promised wall time: no timing check.
@@ -642,7 +649,7 @@ test "rollback A to B to A: a borrower of B's generation withholds its slot; the
     // The last borrower settles: the slot is reclaimed and the same
     // update applies.
     pol.release(borrower);
-    try testing.expectEqual(@as(u32, 0), pol.stats().retiring_borrowers);
+    try testing.expectEqual(@as(u32, 0), pol.stats().borrowers.?.retiring);
     r = .{};
     try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
     try testing.expectEqualStrings("applied generation=4", r.text());
@@ -665,8 +672,8 @@ test "a selector that keeps serving does not borrow a generation: rollback and t
         const want: u16 = if (k % 2 == 0) 1 else 0;
         for (&sels) |*sel| try testing.expectEqual(want, sel.pick(&rng, 0, upstream.NO_SERVER).?);
         const s = fx.pol().stats();
-        try testing.expectEqual(@as(u32, 0), s.active_borrowers);
-        try testing.expectEqual(@as(u32, 0), s.retiring_borrowers);
+        try testing.expectEqual(@as(u32, 0), s.borrowers.?.active);
+        try testing.expectEqual(@as(u32, 0), s.borrowers.?.retiring);
     }
     try testing.expectEqual(@as(u64, 5), fx.pol().generation());
 }
