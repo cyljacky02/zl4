@@ -577,10 +577,30 @@ test "the writer never overwrites a slot a reader holds, and the reader never wa
     try testing.expectEqual(@as(u64, 3), try pol.publish(&next));
 }
 
-/// The test as it was (#179 review), with the writer's launch delayed by
-/// `launch_delay_ms` and its counters said: a reader that finishes before the
-/// writer runs proves nothing about overlap.
-fn fixedIterationsScenario(launch_delay_ms: u64) !void {
+/// What one reader-writer run saw (#179). Said in full when a check fails.
+const OverlapCounts = struct {
+    launch_delay_ms: u64,
+    reads: u64 = 0,
+    first_generation: u64 = 0,
+    newest_generation: u64 = 0,
+    saw_a: bool = false,
+    saw_b: bool = false,
+    mixed: u64 = 0,
+    wrong_for_generation: u64 = 0,
+    published: u64 = 0,
+    refused: u64 = 0,
+    writer_timed_out: bool = false,
+    reader_timed_out: bool = false,
+};
+
+/// A writer and a reader that must overlap. The writer starts `launch_delay_ms`
+/// after the reader and publishes only once the reader has read; it alternates
+/// B (weight 7) and A (weight 1) by its successful publications, so
+/// generation g holds B when g is even and A when it is odd. A refusal
+/// (SlotBusy) writes nothing and is counted. The reader stops only once it has
+/// seen a generation newer than its first and both states, or at a deadline.
+/// Every bound is a deadline; both threads end and are joined on every path.
+fn overlapScenario(launch_delay_ms: u64) !OverlapCounts {
     var servers: [4]config.Server = undefined;
     fourServers(&servers);
     var pol = try upstream.Policy.init(testing.allocator, &servers);
@@ -588,41 +608,94 @@ fn fixedIterationsScenario(launch_delay_ms: u64) !void {
     var a = servers;
     var b = servers;
     for (&b) |*sv| sv.weight = 7;
+
+    const deadline_ms: u64 = 10_000;
+    const Shared = struct {
+        reader_started: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        published: std.atomic.Value(u64) = .init(0),
+        refused: std.atomic.Value(u64) = .init(0),
+        writer_timed_out: std.atomic.Value(bool) = .init(false),
+    };
     const Writer = struct {
-        fn run(p: *upstream.Policy, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool), n: *u64, delay: u64) void {
+        fn run(p: *upstream.Policy, pa: []const config.Server, pb: []const config.Server, sh: *Shared, delay: u64, end_ms: u64) void {
             sys.sleepMs(delay);
-            var i: u64 = 0;
-            while (!done.load(.acquire)) : (i += 1) {
-                _ = p.publish(if (i & 1 == 0) pb else pa) catch continue;
-                n.* += 1;
+            // Wait for the reader to have read: only then is a publication
+            // one it can see change.
+            while (!sh.reader_started.load(.acquire)) {
+                if (sh.done.load(.acquire)) return;
+                if (sys.nowMs() > end_ms) {
+                    sh.writer_timed_out.store(true, .release);
+                    return;
+                }
+                std.Thread.yield() catch {};
+            }
+            while (!sh.done.load(.acquire)) {
+                if (sys.nowMs() > end_ms) {
+                    sh.writer_timed_out.store(true, .release);
+                    return;
+                }
+                const n = sh.published.load(.monotonic);
+                // Publication n+1 makes generation n+2: B for an even one.
+                _ = p.publish(if (n & 1 == 0) pb else pa) catch {
+                    _ = sh.refused.fetchAdd(1, .monotonic);
+                    std.Thread.yield() catch {};
+                    continue;
+                };
+                sh.published.store(n + 1, .release);
             }
         }
     };
-    var done = std.atomic.Value(bool).init(false);
-    var published: u64 = 0;
-    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &a, &b, &done, &published, launch_delay_ms });
-    var mixed: usize = 0;
-    var newest: u64 = 0;
-    for (0..200_000) |_| {
-        const r = pol.acquire();
-        const l0 = r.weights[0..2];
-        const l1 = r.weights[2..4];
-        if (l0[0] != l0[1] or l1[0] != l1[1] or l0[0] != l1[0]) mixed += 1;
-        newest = @max(newest, r.generation);
-        pol.release(r);
+    var sh = Shared{};
+    var c = OverlapCounts{ .launch_delay_ms = launch_delay_ms };
+    const end_ms = sys.nowMs() + deadline_ms;
+    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &a, &b, &sh, launch_delay_ms, end_ms });
+    {
+        defer {
+            sh.done.store(true, .release);
+            t.join();
+        }
+        while (true) {
+            const r = pol.acquire();
+            const l0 = r.weights[0..2];
+            const l1 = r.weights[2..4];
+            const g = r.generation;
+            if (l0[0] != l0[1] or l1[0] != l1[1] or l0[0] != l1[0]) c.mixed += 1;
+            const want: u16 = if (g % 2 == 0) 7 else 1;
+            if (l0[0] != want or l0[1] != want or l1[0] != want or l1[1] != want) c.wrong_for_generation += 1;
+            if (l0[0] == 1) c.saw_a = true;
+            if (l0[0] == 7) c.saw_b = true;
+            pol.release(r);
+            if (c.reads == 0) c.first_generation = g;
+            c.newest_generation = @max(c.newest_generation, g);
+            c.reads += 1;
+            if (c.reads == 1) sh.reader_started.store(true, .release);
+            if (c.newest_generation > c.first_generation and c.saw_a and c.saw_b and c.reads >= 1000) break;
+            if (sys.nowMs() > end_ms) {
+                c.reader_timed_out = true;
+                break;
+            }
+        }
     }
-    done.store(true, .release);
-    t.join();
-    std.debug.print("fixed-iterations scenario: launch_delay_ms={d} reads=200000 published={d} newest_generation_seen={d} mixed={d}\n", .{ launch_delay_ms, published, newest, mixed });
-    try testing.expectEqual(@as(usize, 0), mixed);
-    try testing.expect(published > 0);
-    try testing.expect(newest > 1);
+    c.published = sh.published.load(.acquire);
+    c.refused = sh.refused.load(.acquire);
+    c.writer_timed_out = sh.writer_timed_out.load(.acquire);
+    return c;
 }
 
 test "every listener a reader copies under one acquisition comes from the same publication" {
-    try fixedIterationsScenario(0);
-    // RED receipt: the writer launched after the reader's fixed loop ends.
-    try fixedIterationsScenario(50);
+    // Writer launched with the reader, and well after the reader's first
+    // reads (where the earlier fixed-count loop could finish unseen).
+    for ([_]u64{ 0, 50 }) |delay| {
+        const c = try overlapScenario(delay);
+        const ok = c.mixed == 0 and c.wrong_for_generation == 0 and c.published > 0 and
+            c.newest_generation > c.first_generation and c.saw_a and c.saw_b and
+            !c.reader_timed_out and !c.writer_timed_out and c.newest_generation <= c.published + 1;
+        if (!ok) {
+            std.debug.print("reader-writer overlap failed: {any}\n", .{c});
+            return error.TestUnexpectedResult;
+        }
+    }
 }
 
 test "an update leaves an unrelated listener's round robin where it was, and rebuilds a changed hash table" {
