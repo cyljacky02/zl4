@@ -329,21 +329,33 @@ One thread per CPU, pinned, each owning:
 * its own connection table, UDP session table and timer wheel,
 * its own copy of the load-balancer's healthy-backend view.
 
-Nothing on the data path is shared. The only cross-core writes in the whole
-system are two atomics per backend (`active`, `consec_fail`) touched once when
-a connection opens and once when it closes, plus a version counter that
-workers poll to notice health changes, and the routing policy's two
-plan-wide reader counts (#179; ADR-0002 records the exception). A worker
-increments and decrements one around copying a newly published
-generation; so does each look of a `/metrics` scrape (at most four per
-health-checked listener) and of the health, worker or main thread that
-looks at fail-open after a health transition or a publication. Each
-listener also has four fail-open atomics those threads write
-(`health_changing`, bracketing a health transition so a look can tell it
-overlapped one; `fail_open_busy` and `fail_open_dirty`, so one thread at
-a time looks and another marks a change instead of waiting; and
-`fail_open`, what the log last said). The per-connection path writes
-none of them. Flows stay worker-private.
+Flows stay worker-private: no connection or UDP session is shared and the
+data path takes no lock. What threads do share is a set of atomics, each
+listed here and in ADR-0002 with its exceptions:
+
+* Per backend (`upstream.ServerState`, one cache line each), written by
+  workers per flow: `active` and `conns` when a TCP connection or UDP
+  session is assigned to it, `active` again when that flow ends. Passive
+  health adds more: a failed upstream connect increments `fails` and
+  `consec_fail`, and a successful one (or a passing check, from the
+  health thread) clears a non-zero `consec_fail`. `up` is written by the
+  health thread and, when a run of failed connects reaches
+  `passive_fail`, by the worker whose connect failed.
+* Per listener (`upstream.Group`): the health `version` workers poll to
+  notice a change, and four fail-open atomics (`health_changing`,
+  bracketing a health transition so a look can tell it overlapped one;
+  `fail_open_busy` and `fail_open_dirty`, so one thread at a time looks
+  and another marks a change instead of waiting; and `fail_open`, what
+  the log last said). They are written at a health transition and when
+  fail-open is looked at: by the health thread, by the main thread after
+  a publication and on each wake while serving, and by a worker whose
+  failed connect ejected a backend. A connection writes them only then.
+* Plan-wide: the routing policy's two reader counts (#179). A worker
+  increments and decrements one around copying a newly published
+  generation; so does each look of a `/metrics` scrape (at most four per
+  health-checked listener) and each fail-open look above, including a
+  worker's after a passive ejection. Otherwise no connection writes
+  them.
 
 Two more structures are shared off the data path (#178; ADR-0002 records
 the exception). The started and serving worker counts
@@ -353,7 +365,10 @@ store that keeps stderr lines a reader has no room for
 (`src/stderr.zig`) is written by whichever thread logs a line, worker
 threads included: a compare-and-swap claims room for the line, and the
 thread that finds the drain flag free writes kept lines out. Neither is
-touched per connection unless that connection logs a line.
+touched per connection unless that connection logs a line. The upstream
+tuning flags (see [Required facilities at startup](#required-facilities-at-startup-177); two per
+upstream kernel option) are read when a worker opens an upstream socket
+and written the first time a deviation is met.
 
 The one process-wide structure the data path touches is the kernel's fd
 table, and it is sized once, before the first thread exists: `presize_fds`
