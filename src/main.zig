@@ -339,6 +339,11 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // by this thread once the run serves.
     var policy_ctl = try policy.Control.open(gpa, cfg, shared.groups, g_workers_override);
     defer if (policy_ctl) |*c| c.close();
+    if (upstream.POLICY_HOLD_TEST and cfg.policy_socket.len > 0 and cfg.policy_socket.len + 5 < upstream.policy_hold_path.len) {
+        @memcpy(upstream.policy_hold_path[0..cfg.policy_socket.len], cfg.policy_socket);
+        @memcpy(upstream.policy_hold_path[cfg.policy_socket.len..][0..5], ".hold");
+        sys.warn("test adapter -Dpolicy-hold-test: a worker keeps its policy borrow while {s}.hold exists; not a release build", .{cfg.policy_socket});
+    }
 
     // --- workers ------------------------------------------------------------
     summarise(run_plan);

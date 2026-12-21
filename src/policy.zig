@@ -54,7 +54,14 @@ fn ename(e: linux.E) []const u8 {
     return std.enums.tagName(linux.E, e) orelse "an unnamed errno";
 }
 
-pub const Verdict = enum { applied, unchanged, rejected };
+/// `busy`: refused because the replaced generation still has a borrower
+/// (#180); answered as `rejected`, counted apart from a refused update.
+pub const Verdict = enum { applied, unchanged, rejected, busy };
+
+/// How long an update waits for the replaced generation's last borrower
+/// before it is refused as busy (#180). A borrower is a copy in progress, a
+/// few microseconds unless its thread was preempted mid-copy.
+pub const busy_bound_ms: u64 = 20;
 
 pub const Reply = struct {
     buf: [400]u8 = undefined,
@@ -149,6 +156,24 @@ pub fn apply(
     host: plan.Host,
     reply: *Reply,
 ) Verdict {
+    const v = stage(running, pol, text, workers_override, host, reply);
+    pol.note(switch (v) {
+        .applied => .applied,
+        .unchanged => .unchanged,
+        .rejected => .rejected,
+        .busy => .busy,
+    });
+    return v;
+}
+
+fn stage(
+    running: *const config.Config,
+    pol: *upstream.Policy,
+    text: []const u8,
+    workers_override: u32,
+    host: plan.Host,
+    reply: *Reply,
+) Verdict {
     const gen = pol.generation();
     // Its own pages, returned to the kernel when it is released.
     var candidate = config.parse(std.heap.page_allocator, text) catch |e| {
@@ -178,15 +203,16 @@ pub fn apply(
     // A worker copying the previous policy holds its slot for a few
     // microseconds; one preempted there holds it longer. Asked again a few
     // times, then refused rather than written over or waited for.
-    var tries: u8 = 0;
-    while (true) : (tries += 1) {
+    const deadline = sys.nowMs() + busy_bound_ms;
+    while (true) {
         const next = pol.publish(candidate.servers) catch {
-            if (tries < 20) {
+            if (sys.nowMs() < deadline) {
                 sys.sleepMs(1);
                 continue;
             }
-            reply.set("rejected generation={d} reason=a worker is still reading the previous policy; nothing was published; submit again", .{gen});
-            return .rejected;
+            const n = pol.stats().retiring_borrowers;
+            reply.set("rejected generation={d} reason=generation {d} still has {d} borrower{s} (a worker still reading the previous policy) after {d} ms; nothing was published; submit again once it is released", .{ gen, gen -| 1, n, if (n == 1) "" else "s", busy_bound_ms });
+            return .busy;
         };
         reply.set("applied generation={d}", .{next});
         return .applied;
@@ -293,12 +319,13 @@ pub const Control = struct {
             var reply = Reply{};
             const verdict: Verdict = if (rc > max_update_bytes) blk: {
                 reply.set("rejected generation={d} reason=the update is larger than {d} bytes; nothing was published", .{ self.policy.generation(), max_update_bytes });
+                self.policy.note(.rejected);
                 break :blk .rejected;
             } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
                 .unchanged => sys.info("policy update: {s}; nothing was published", .{reply.text()}),
-                .rejected => sys.warn("policy update: {s}", .{reply.text()}),
+                .rejected, .busy => sys.warn("policy update: {s}", .{reply.text()}),
             }
             if (flen > @sizeOf(linux.sa_family_t)) {
                 _ = linux.sendto(self.fd, &reply.buf, reply.len, linux.MSG.DONTWAIT, @ptrCast(&from), flen);

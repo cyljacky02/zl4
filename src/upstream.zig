@@ -10,6 +10,21 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const cfg = @import("config.zig");
 const pool = @import("pool.zig");
+const build_options = @import("build_options");
+
+/// Test adapter only (#180), never in a release build: `-Dpolicy-hold-test`
+/// (named by `-V`). While the file `policy_hold_path` exists, a selector that
+/// copies the policy keeps its borrow of that generation instead of ending it,
+/// and ends it at its next turn once the file is gone: a real borrower held
+/// for as long as a Process / Wire test needs, which a copy otherwise is not.
+pub const POLICY_HOLD_TEST: bool = if (@hasDecl(build_options, "policy_hold_test")) build_options.policy_hold_test else false;
+/// `<policy_socket>.hold`, set by main in the adapter build; empty: no hold.
+pub var policy_hold_path: [116:0]u8 = @splat(0);
+
+fn holdRequested() bool {
+    if (policy_hold_path[0] == 0) return false;
+    return std.os.linux.errno(std.os.linux.faccessat(std.os.linux.AT.FDCWD, &policy_hold_path, 0, 0)) == .SUCCESS;
+}
 
 pub const NO_SERVER: u16 = 0xFFFF;
 
@@ -112,13 +127,53 @@ pub fn freshnessBoundMs(h: cfg.Health) u64 {
 /// always complete. The writer reuses a slot only once no reader counted in
 /// it remains, and otherwise reports it busy instead of waiting or
 /// overwriting what a reader may still be copying.
+///
+/// So at most two generations exist (#180): the active one and the one it
+/// replaced, retiring until its last borrower (a worker counted in its slot)
+/// releases it. Borrowers are copies in progress only: a flow holds its
+/// server, never a generation, so long-lived flows neither pin a slot nor
+/// stop a rollback. An update that needs a slot still borrowed is refused,
+/// never queued, and counted as `busy`.
 pub const Policy = struct {
     slots: [2][]u16,
     /// `generation << 1 | active slot`.
     active: std.atomic.Value(u64),
     readers: [2]std.atomic.Value(u32) = .{ .init(0), .init(0) },
+    /// Update outcomes, written by the one writer, read by /metrics.
+    outcomes: [4]std.atomic.Value(u64) = @splat(.init(0)),
 
     pub const Read = struct { slot: u1, generation: u64, weights: []const u16 };
+    pub const Outcome = enum(u2) { applied, unchanged, rejected, busy };
+
+    /// What /metrics says: bounded, two generations at most.
+    pub const Stats = struct {
+        generation: u64,
+        active_borrowers: u32,
+        /// Workers still counted in the replaced generation's slot.
+        retiring_borrowers: u32,
+        applied: u64,
+        unchanged: u64,
+        rejected: u64,
+        busy: u64,
+    };
+
+    pub fn note(self: *Policy, o: Outcome) void {
+        _ = self.outcomes[@intFromEnum(o)].fetchAdd(1, .monotonic);
+    }
+
+    pub fn stats(self: *const Policy) Stats {
+        const a = self.active.load(.seq_cst);
+        const i: u1 = @intCast(a & 1);
+        return .{
+            .generation = a >> 1,
+            .active_borrowers = self.readers[i].load(.seq_cst),
+            .retiring_borrowers = self.readers[i ^ 1].load(.seq_cst),
+            .applied = self.outcomes[0].load(.monotonic),
+            .unchanged = self.outcomes[1].load(.monotonic),
+            .rejected = self.outcomes[2].load(.monotonic),
+            .busy = self.outcomes[3].load(.monotonic),
+        };
+    }
 
     /// `servers` is the plan's flat server table (`Config.servers`).
     pub fn init(gpa: std.mem.Allocator, servers: []const cfg.Server) std.mem.Allocator.Error!Policy {
@@ -309,6 +364,9 @@ pub const Selector = struct {
 
     table: []u16 = &.{},
     mem: []align(sys.page_size) u8 = &.{},
+    /// The borrow the test adapter keeps (`POLICY_HOLD_TEST`); always null
+    /// in any other build.
+    held: ?Policy.Read = null,
 
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
@@ -337,11 +395,22 @@ pub const Selector = struct {
     }
 
     pub fn deinit(self: *Selector) void {
+        if (POLICY_HOLD_TEST) {
+            if (self.held) |h| self.group.policy.?.release(h);
+        }
         if (self.mem.len > 0) sys.unmap(self.mem);
         self.* = .{};
     }
 
     fn refresh(self: *Selector) void {
+        if (POLICY_HOLD_TEST) {
+            if (self.held) |h| {
+                if (!holdRequested()) {
+                    self.group.policy.?.release(h);
+                    self.held = null;
+                }
+            }
+        }
         const v = self.group.version.load(.acquire);
         const g = if (self.group.policy) |p| p.generation() else 1;
         if (v == self.version and g == self.policy_gen) return;
@@ -356,7 +425,10 @@ pub const Selector = struct {
                 same = self.policy_gen != 0 and std.mem.eql(u16, mine, self.weights);
                 @memcpy(self.weights, mine);
                 self.policy_gen = r.generation;
-                pol.release(r);
+                if (POLICY_HOLD_TEST and self.held == null and holdRequested())
+                    self.held = r
+                else
+                    pol.release(r);
             } else {
                 self.policy_gen = self.group.copyPolicy(self.weights);
                 same = false;

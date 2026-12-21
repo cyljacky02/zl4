@@ -872,13 +872,21 @@ def case_rollback_cohorts(r):
     # The documented outcome: the port-unreachable ended B's flow; the
     # member's next datagram is a new flow, assigned by the current policy
     # (A), on a new upstream binding: not the old flow recovered or moved.
+    # A datagram may still reach the old flow before its end is seen, and
+    # is lost there: up to three tries, each answer recorded.
     time.sleep(0.3)
-    again = {}
+    again, tries = {}, {}
     for p, s in newb.udp.items():
-        try:
-            again[p] = udp_ask(s, U, f'new_b-retry-{p}'.encode(), timeout=1.5)
-        except OSError as e:
-            again[p] = dict(backend=None, upstream=repr(e), echo_ok=False)
+        tries[p] = []
+        for k in range(3):
+            try:
+                again[p] = udp_ask(s, U, f'new_b-retry{k}-{p}'.encode(), timeout=1.0)
+                tries[p].append([again[p]['backend'], again[p]['upstream']])
+                break
+            except OSError as e:
+                again[p] = dict(backend=None, upstream=repr(e), echo_ok=False)
+                tries[p].append(repr(e))
+    r.checks['b_outage.retry_attempts'] = dict(ok=True, tries=tries)
     r.check('b_outage.retry_is_a_new_flow_under_a',
             all(v['backend'] == 'b1' and v['echo_ok'] and v['upstream'] != newb.first[p]['upstream'] for p, v in again.items()),
             first={p: v['upstream'] for p, v in newb.first.items()}, retry={p: [v['backend'], v['upstream']] for p, v in again.items()})
