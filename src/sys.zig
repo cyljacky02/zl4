@@ -951,8 +951,10 @@ fn tuningInt(value: u32) i32 {
     return @intCast(@min(value, std.math.maxInt(i32)));
 }
 
-/// The best-effort tuning upstream sockets take from their listener (#178).
-const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat };
+/// The best-effort options upstream sockets take from their listener (#178),
+/// one per kernel option: `nodelay on` asks TCP_NODELAY, `keepalive on` asks
+/// SO_KEEPALIVE and the three keepalive timers.
+const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt };
 
 /// Whether this run has named an upstream knob's adjustment or refusal.
 const UpstreamSaid = struct {
@@ -960,6 +962,12 @@ const UpstreamSaid = struct {
     refused: std.atomic.Value(bool) = .init(false),
 };
 var upstream_said: [std.enums.values(UpstreamKnob).len]UpstreamSaid = @splat(.{});
+
+/// True the first time in the run only. Once set, a flag is only read: flow
+/// after flow refused does not write the shared cache line again.
+fn firstTime(flag: *std.atomic.Value(bool)) bool {
+    return !flag.load(.monotonic) and !flag.swap(true, .monotonic);
+}
 
 /// One best-effort option on an upstream socket. The value is asked as a
 /// listener's is (`Opening.tune`). Upstream sockets are made per flow, so an
@@ -969,15 +977,23 @@ fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: Upstrea
     var v: i32 = tuningInt(value);
     const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
     const e = linux.errno(rc);
-    const said = &upstream_said[@intFromEnum(knob)];
+    const said = &upstream_said[@backingInt(knob)];
     if (e != .SUCCESS) {
-        if (!said.refused.swap(true, .monotonic))
-            deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+        if (firstTime(&said.refused)) switch (knob) {
+            .sndbuf, .rcvbuf, .notsent_lowat => deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
                 value, errnoName(e), @backingInt(e),
-            });
+            }),
+            .nodelay, .keepalive => deviation("upstream sockets: `" ++ @tagName(knob) ++ " on` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                errnoName(e), @backingInt(e),
+            }),
+            // SO_KEEPALIVE may still be on: the kernel's own timer is used.
+            .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` partly applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows keep the kernel's default for it (best-effort tuning; named once per run)", .{
+                value, errnoName(e), @backingInt(e),
+            }),
+        };
         return;
     }
-    if (value > std.math.maxInt(i32) and !said.adjusted.swap(true, .monotonic))
+    if (value > std.math.maxInt(i32) and firstTime(&said.adjusted))
         deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} is asked; the kernel may limit it further (best-effort tuning; named once per run)", .{
             value, v,
         });
@@ -1000,12 +1016,12 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     const fd = try socket(family, stype, 0);
     errdefer closeFd(fd);
     if (stream) {
-        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
+        if (opts.nodelay) upstreamTune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, .nodelay, "TCP_NODELAY");
         if (opts.keepalive) {
-            setOptSoft(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1);
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPIDLE, @intCast(opts.keepidle));
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPINTVL, @intCast(opts.keepintvl));
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPCNT, @intCast(opts.keepcnt));
+            upstreamTune(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1, .keepalive, "SO_KEEPALIVE");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPIDLE, opts.keepidle, .keepidle, "TCP_KEEPIDLE");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPINTVL, opts.keepintvl, .keepintvl, "TCP_KEEPINTVL");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPCNT, opts.keepcnt, .keepcnt, "TCP_KEEPCNT");
         }
     }
     if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");

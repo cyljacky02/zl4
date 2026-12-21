@@ -1071,7 +1071,11 @@ setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
 `rcvbuf`, `sndbuf` and (TCP) `notsent_lowat` are also asked on each flow's
 upstream socket, the same way; an adjustment or refusal there is named once
 per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
-per flow.
+per flow. So is a refusal of what `nodelay on` and `keepalive on` ask on each
+TCP flow's upstream socket, once per kernel option (`TCP_NODELAY`,
+`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), for example
+``upstream sockets: `nodelay on` not applied: setsockopt TCP_NODELAY refused
+with NOPROTOOPT (errno 92); ...``; the flow goes on without it.
 
 What #177 does not change: what staging hides. The kernel still completes
 TCP handshakes and queues datagrams on a staged listener and on the bound
