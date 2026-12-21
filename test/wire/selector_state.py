@@ -425,8 +425,9 @@ def case_fail_open_publication(r):
                 state=s4, logs=opens(px))
         got = ''.join(peers.ask(VIP, f'restore/{j}'.encode()) for j in range(3))
         r.check('restore.receipts', got == 'AAA', seen=got)
-        r.check('health_never_moved_by_policy', ' is DOWN' not in px.text().replace(f'backend {H}:9802 is DOWN', ''),
-                transitions=[l for l in px.text().splitlines() if ' is UP' in l or ' is DOWN' in l or 'fail' in l])
+        moved = re.findall(r'backend (\S+) is (UP|DOWN)', px.text())
+        r.check('health_never_moved_by_policy', moved == [(f'{H}:9802', s) for s in ('DOWN', 'UP', 'DOWN')],
+                moved=moved, transitions=[l for l in px.text().splitlines() if ' is UP' in l or ' is DOWN' in l or 'fail' in l])
     finally:
         r.check('clean_stop', px.stop() == 0)
 
