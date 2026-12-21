@@ -851,6 +851,19 @@ once that accepts are refused and once when they work again, and answers a
 queued scrape at most one pause after a descriptor is free. A stop is seen
 within 50 ms of a pause.
 
+The endpoint answers one client at a time. It waits up to 2 s for a
+client's request (one that sends nothing still gets the document), then
+gives the whole answer one 2 s budget, by the monotonic clock, however
+slowly the client reads; partial writes do not renew it. Waits use poll(2)
+on a nonblocking socket, which needs no socket option the kernel could
+refuse, in slices of at most 200 ms; the stop flag is checked between
+slices and before every write, and once the stats thread sees it, it drops
+the client. That bounds the stats thread's own wait after a stop, not how
+soon the thread is scheduled or the process exits. A
+client's silence or departure is not logged; a scrape zl4 itself fails to
+answer (a failed poll, read or write) is logged as an error once, and again
+when a scrape is answered.
+
 ### Timers
 
 A lazy hashed timing wheel. Objects are inserted once and only touched again
@@ -1002,7 +1015,8 @@ said apart:
 - **Stopped before serving**, status 0: a stop signal arrived while the
   run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
 - **Serving**: exactly one receipt, `serving: N/M workers running; health
-  checks of K server(s); stats endpoint on http://.../metrics (or no stats
+  checks of K server(s); stats endpoint on http://.../metrics (the address
+  bound: for port 0, the port the kernel chose; or no stats
   endpoint); stop signals read through signalfd ...`, logged before any
   worker, check or scrape is let go. A signal after it is a normal stop
   (`shutting down`, drain, status 0).
