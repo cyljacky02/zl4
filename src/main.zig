@@ -470,7 +470,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
-    _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null);
+    _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null, shared.groups);
 
     sys.receipt("shutting down", .{});
     owned_workers.stopAndJoin();
@@ -713,11 +713,15 @@ const StopSignals = struct {
     /// every 200 ms.
     /// `updates`, when the configuration has a policy socket, is served
     /// between polls; the signal descriptor is always looked at first.
-    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control) Cause {
+    /// Every wake also looks again at any listener's fail-open change left
+    /// dirty (`Group.recheckFailOpen`, #179), so one is not stranded when no
+    /// later input arrives.
+    fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control, groups: []upstream.Group) Cause {
         var info: [128]u8 = undefined; // one signalfd_siginfo
         while (!stop.load(.acquire)) {
             // Lines a slow reader left kept go out when it has room.
             sys.Stderr.pump();
+            for (groups) |*g| g.recheckFailOpen();
             var pfd = [_]linux.pollfd{
                 .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
                 .{ .fd = if (updates) |u| u.fd else -1, .events = linux.POLL.IN, .revents = 0 },
@@ -857,7 +861,7 @@ fn signalOrFlagEndsTheWait() !void {
     for ([_]linux.SIG{ .TERM, .INT, .QUIT }) |sig| {
         // Blocked, it stays pending until the wait reads it.
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.kill(linux.getpid(), sig)));
-        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop, null));
+        try std.testing.expectEqual(StopSignals.Cause.signal, signals.wait(&stop, null, &.{}));
     }
     // No signal now: only the flag, set by another thread as a worker would.
     const setter = try std.Thread.spawn(.{}, struct {
@@ -866,7 +870,7 @@ fn signalOrFlagEndsTheWait() !void {
             flag.store(true, .release);
         }
     }.run, .{&stop});
-    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop, null));
+    try std.testing.expectEqual(StopSignals.Cause.stop_flag, signals.wait(&stop, null, &.{}));
     setter.join();
 }
 

@@ -335,10 +335,15 @@ a connection opens and once when it closes, plus a version counter that
 workers poll to notice health changes, and the routing policy's two
 plan-wide reader counts (#179; ADR-0002 records the exception). A worker
 increments and decrements one around copying a newly published
-generation; so do a `/metrics` scrape, once per health-checked listener,
-and the health, worker or main thread that looks at fail-open after a
-health transition or a publication. The per-connection path writes
-neither. Flows stay worker-private.
+generation; so does each look of a `/metrics` scrape (at most four per
+health-checked listener) and of the health, worker or main thread that
+looks at fail-open after a health transition or a publication. Each
+listener also has four fail-open atomics those threads write
+(`health_changing`, bracketing a health transition so a look can tell it
+overlapped one; `fail_open_busy` and `fail_open_dirty`, so one thread at
+a time looks and another marks a change instead of waiting; and
+`fail_open`, what the log last said). The per-connection path writes
+none of them. Flows stay worker-private.
 
 The one process-wide structure the data path touches is the kernel's fd
 table, and it is sized once, before the first thread exists: `presize_fds`
@@ -703,8 +708,9 @@ What an update does and does not do:
   and may or may not differ. The lost datagram is not replayed, and
   nothing is counted as moved (`zl4_udp_sessions_moved`).
 * At most two generations exist: the active one and the one it replaced,
-  retained only while a worker is still counted in it (a copy in
-  progress). Flows hold their server, never a generation, so long-lived
+  retained only while a borrower is still counted in it: a worker copying
+  its weights, or a `/metrics` scrape or fail-open look copying one
+  listener's weights. Flows hold their server, never a generation, so long-lived
   flows and a full cohort neither retain a generation nor block a
   rollback. `/metrics` states it: `zl4_policy_generation`,
   `zl4_policy_borrowers{generation="active|retiring"}` (counted between two
@@ -723,10 +729,14 @@ What an update does and does not do:
   Fail-open is decided by the published policy and health together, so an
   update alone can start or end it (excluding the only UP server, or
   assigning one). A worker applies a generation when it next assigns.
-  The log says when fail-open starts and ends, from one coherent reading
-  of one generation and every server's health; it is written by whichever
-  thread changed an input, without waiting, so a line can follow the
-  update's answer.
+  The log says when fail-open starts and ends as seen by a look: one
+  coherent reading of one generation and every server's health, taken by
+  whichever thread changed an input, which does not wait for another
+  thread already looking, so a line can follow the update's answer. It is
+  not a record of every state: a change undone before any look is not
+  logged. The looks are bounded; a change still unsettled after them is
+  looked at again by the main thread within about 200 ms once inputs hold
+  still, with or without a later input.
 * Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
   per server each) and one copy per worker. No earlier generation is
   retained. A candidate is parsed on its own pages, returned when it is
@@ -841,7 +851,9 @@ index in it:
 If every assignable backend is down the selector fails open to them rather
 than blackholing, and lets the connect attempt decide. This matches haproxy
 and nginx. Entering and leaving fail-open is logged, whether a health
-transition or a policy update caused it. One scrape takes one view per
+transition or a policy update caused it, as the bounded looks after a
+change see it (see [Routing-policy updates](#routing-policy-updates-179)): a
+change undone before any look is not logged. One scrape takes one view per
 listener (one policy generation, health read while no transition was in
 progress) for `zl4_backend_up`, `zl4_backend_eligible` and
 `zl4_listener_fail_open`; if health moved during every one of a few
