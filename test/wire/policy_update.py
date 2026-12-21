@@ -183,6 +183,17 @@ class TcpBackend(threading.Thread):
             c.close()
 
 
+def end_receive(s):
+    """shutdown() of a UDP socket, which wakes a thread blocked in its
+    receive. Linux answers ENOTCONN for an unconnected UDP socket and still
+    marks it shut down and wakes the receiver; any other error raises."""
+    try:
+        s.shutdown(socket.SHUT_RDWR)
+    except OSError as e:
+        if e.errno != errno.ENOTCONN:
+            raise
+
+
 class UdpBackend(threading.Thread):
     """Answers b'<name>|<ip:port seen>|' + payload."""
 
@@ -224,14 +235,7 @@ class UdpBackend(threading.Thread):
         woken (a socket a thread still waits on stays bound after close()),
         and the thread must have ended."""
         self.withdrawn.set()
-        try:
-            self.s.shutdown(socket.SHUT_RDWR)
-        except OSError as e:
-            # Linux answers ENOTCONN for an unconnected UDP socket and still
-            # marks it shut down and wakes its receiver; anything else is not
-            # a withdrawal.
-            if e.errno != errno.ENOTCONN:
-                raise
+        end_receive(self.s)
         self.s.close()
         self.join(2)
         if self.is_alive():
@@ -1334,7 +1338,7 @@ def run_case(binary, case, fault=None):
              held_retirement=case_held_retirement, rollback_late=case_rollback_late)[case](r)
         if r.fault == 'peer_thread_error':
             # An undeclared end of c1's receive: no withdrawal was asked for.
-            r.peers['c1'].s.shutdown(socket.SHUT_RDWR)
+            end_receive(r.peers['c1'].s)
             r.peers['c1'].join(2)
         row['checks'] = r.checks
         row['failed'] = [k for k, v in r.checks.items() if not v['ok']]
