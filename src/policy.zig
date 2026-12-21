@@ -95,10 +95,11 @@ fn differs(comptime T: type, a: *const T, b: *const T, path: *Path) bool {
     if (T == sys.Addr) return !a.eql(b.*);
     switch (@typeInfo(T)) {
         .@"struct" => {
-            inline for (@typeInfo(T).@"struct".fields) |f| {
-                if (comptime !ignored(T, f.name)) {
-                    const mark = path.push(".{s}", .{f.name});
-                    if (differs(f.type, &@field(a.*, f.name), &@field(b.*, f.name), path)) return true;
+            const info = @typeInfo(T).@"struct";
+            inline for (info.field_names, info.field_types) |name, FT| {
+                if (comptime !ignored(T, name)) {
+                    const mark = path.push(".{s}", .{name});
+                    if (differs(FT, &@field(a.*, name), &@field(b.*, name), path)) return true;
                     path.len = mark;
                 }
             }
