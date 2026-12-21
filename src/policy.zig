@@ -95,7 +95,7 @@ fn differs(comptime T: type, a: *const T, b: *const T, path: *Path) bool {
     if (T == sys.Addr) return !a.eql(b.*);
     switch (@typeInfo(T)) {
         .@"struct" => {
-            inline for (std.meta.fields(T)) |f| {
+            inline for (@typeInfo(T).@"struct".fields) |f| {
                 if (comptime !ignored(T, f.name)) {
                     const mark = path.push(".{s}", .{f.name});
                     if (differs(f.type, &@field(a.*, f.name), &@field(b.*, f.name), path)) return true;
@@ -393,7 +393,7 @@ const Fixture = struct {
 };
 
 fn replaced(comptime from: []const u8, comptime to: []const u8) []const u8 {
-    const i = comptime std.mem.indexOf(u8, base_text, from).?;
+    const i = comptime std.mem.find(u8, base_text, from).?;
     return base_text[0..i] ++ to ++ base_text[i + from.len ..];
 }
 
@@ -448,7 +448,7 @@ test "unsupported live changes are rejected with the first difference, publishin
     for (cases) |c| {
         var r = Reply{};
         try testing.expectEqual(Verdict.rejected, fx.submitText(c.text, &gen, &r));
-        if (std.mem.indexOf(u8, r.text(), c.says) == null) {
+        if (std.mem.find(u8, r.text(), c.says) == null) {
             std.debug.print("reply: {s}\nwanted: {s}\n", .{ r.text(), c.says });
             return error.TestUnexpectedResult;
         }
@@ -458,7 +458,7 @@ test "unsupported live changes are rejected with the first difference, publishin
     }
     const mixed = comptime blk: {
         const t = policy_b;
-        const i = std.mem.indexOf(u8, t, "127.0.0.1:9102 assign=off").?;
+        const i = std.mem.find(u8, t, "127.0.0.1:9102 assign=off").?;
         break :blk t[0..i] ++ "127.0.0.1:9103 assign=off" ++ t[i + "127.0.0.1:9102 assign=off".len ..];
     };
     var r = Reply{};
