@@ -291,9 +291,9 @@ fn eqAny(txt: []const u8, set: []const []const u8) bool {
     return false;
 }
 
-/// A value its field cannot hold is refused with this, never wrapped or
-/// truncated into one it can (#174, #179): a different value is a
-/// different setting, and a live update would compare or publish it.
+/// A value its field cannot hold is refused with this (#174, #179): the
+/// unit's product past 2^64 - 1, or a number too large for the field.
+/// Unchecked, either is illegal behaviour, whose result no build defines.
 fn outOfRange(txt: []const u8, comptime limit: []const u8) error{BadValue} {
     sys.err("value '{s}' is out of range" ++ limit, .{txt});
     return error.BadValue;
@@ -855,14 +855,14 @@ test "scalar parsers" {
     try std.testing.expectError(error.BadValue, parseMicros("50ms"));
 }
 
-// A value the field cannot hold is refused, never wrapped or truncated into
-// one it can (#174, #179). A wrapped or truncated value is a different
-// setting: a live update then answers `unchanged` or applies a policy it
-// was never sent, and a checked build stops on the arithmetic instead.
+// A value the field cannot hold is BadValue (#174, #179). Unchecked, the
+// multiplication or narrowing is illegal behaviour: a checked build stops,
+// and what an unchecked build reads is undefined. The largest values that
+// fit are kept exact, and an explicit `weight=0` is still read as 1.
 test "a duration or size out of its field's range is refused, and the largest that fits is kept exact" {
     const t = std.testing;
     for ([_][]const u8{
-        // narrowing to a u32 of milliseconds
+        // 2^32 ms or more, for a u32 of milliseconds
         "tick 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
         "drain_timeout 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
         "drain_timeout 4294968296ms\nlisten udp :1 { server 127.0.0.1:2 }",
@@ -871,7 +871,7 @@ test "a duration or size out of its field's range is refused, and the largest th
         "listen tcp :1 { health_interval 4294967296ms server 127.0.0.1:2 }",
         "listen tcp :1 { health_timeout 4294967296ms server 127.0.0.1:2 }",
         "listen tcp :1 { defer_accept 4294967296s server 127.0.0.1:2 }",
-        // a unit's multiplication past 2^64
+        // a number times its unit past 2^64 - 1
         "drain_timeout 18446744073709551615h\nlisten udp :1 { server 127.0.0.1:2 }",
         "drain_timeout 2305843009213693953s\nlisten udp :1 { server 127.0.0.1:2 }",
         "cell c { deadline 2305843009213693953s }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
@@ -899,6 +899,7 @@ test "a duration or size out of its field's range is refused, and the largest th
         \\  idle_timeout 4294967295ms
         \\  defer_accept 4294967295s
         \\  server 127.0.0.1:2 weight=65535
+        \\  server 127.0.0.1:3 weight=0
         \\}
     );
     defer top.deinit();
@@ -909,6 +910,7 @@ test "a duration or size out of its field's range is refused, and the largest th
     try t.expectEqual(@as(u32, 4294967295), l.idle_timeout_ms);
     try t.expectEqual(@as(u32, 4294967295), l.defer_accept);
     try t.expectEqual(@as(u16, 65535), l.servers[0].weight);
+    try t.expectEqual(@as(u16, 1), l.servers[1].weight);
 }
 
 test "prefer without a poll is refused" {

@@ -1,33 +1,42 @@
 #!/usr/bin/env python3
 """Process / Wire regression for #174 and #179: a duration or size outside
-its field's range is refused by `-t`, by a start and by a live update, never
-wrapped or truncated into a value the field can hold.
+its field's range is refused by `-t`, by a start and by a live update.
 
 Runs the real zl4 binary, unprivileged, alone in a fresh loopback-only
 network namespace (`config_range.sh` sets that up), against independent
 peers on `lo`. Every backend answers with its own name, so a client learns
 which backend served it; a UDP backend also returns the source tuple it saw.
 
-Each out-of-range value below is chosen so that wrapping or truncating it
-lands on a value the field can hold, most of them on the running value
-itself: a build that wraps or truncates accepts the file, and a live update
-answers `unchanged`, or applies a policy it was never sent.
+Each out-of-range value below is either a number times its unit past
+2^64 - 1, or a number too large for the field. Without a range check that
+arithmetic is illegal behaviour in Zig: a checked build stops, and what an
+unchecked build reads is undefined. Which value it reads is therefore not
+asserted; the checks are only the observable refusal or its absence.
+Several are chosen so that the low bits of the result equal the running
+value, so a build that kept those bits would answer `unchanged`.
+
+Controls: the largest values that fit, and an explicit `weight=0`, which
+the parser reads as weight 1 (its existing behaviour), are accepted and
+serve; the successful live update uses the largest weight, 65535.
 
 Cases (one JSON row each):
   check_and_start  every out-of-range file: `-t` and a start both exit 2
                    with the same `[error]` lines, which name the value, the
                    start never serves and no peer receives anything; then
-                   the largest values that fit pass `-t`, and a start with
-                   them serves every tagged exchange at the intended
-                   backend and stops 0 on SIGTERM.
+                   the largest values that fit and an explicit weight=0
+                   pass `-t`, and a start with them serves every tagged
+                   exchange at the intended backend (the weight=0 server
+                   among them, so it is assignable) and stops 0.
   update_refused   a serving proxy on policy A, warm UDP clients and a TCP
                    stream. Every out-of-range update is answered
                    `rejected generation=1 ... does not parse` with exit 1;
                    after each, /metrics still says generation 1 and new keys
                    still reach A. Then an identical update is `unchanged
-                   generation=1`, warm tuples and the stream are kept, and a
-                   valid A->B update is `applied generation=2` and new keys
-                   reach B, with the warm flows still pinned.
+                   generation=1`, as is A with an explicit weight=0 on its
+                   assignable servers (read as 1, the running weight); warm
+                   tuples and the stream are kept. Then a valid A->B update
+                   with weight=65535 on B is `applied generation=2` and new
+                   keys reach B, with the warm flows still pinned.
 
 Prints one JSON row with --case. Verdict pass only if every check passed;
 a failed precondition or a crash is an error row, never a pass.
@@ -52,23 +61,23 @@ S1, S2, B1, B2 = 9111, 9112, 9211, 9212
 CASES = ('check_and_start', 'update_refused')
 
 # (what it exercises, global lines, TCP listener lines, UDP listener lines,
-#  the value the refusal must name). Each wraps or truncates, in a build
-#  without range checks, onto a value the field holds.
+#  the value the refusal must name). `_over_u32`: 2^32 or more for a u32
+#  field; `_overflow`: the number times its unit exceeds 2^64 - 1.
 BAD = {
-    'tick_narrowed': ('tick 4294967296ms\n', '', '', '4294967296ms'),
-    'drain_narrowed': ('drain_timeout 4294968296ms\n', '', '', '4294968296ms'),
-    'drain_seconds_wrapped': ('drain_timeout 2305843009213693953s\n', '', '', '2305843009213693953s'),
-    'drain_hours_wrapped': ('drain_timeout 18446744073709551615h\n', '', '', '18446744073709551615h'),
-    'connect_narrowed': ('', '  connect_timeout 4294969296ms\n', '', '4294969296ms'),
-    'defer_accept_narrowed': ('', '  defer_accept 4294967296s\n', '', '4294967296s'),
-    'idle_narrowed': ('', '', '  idle_timeout 4295027296ms\n', '4295027296ms'),
-    'health_interval_narrowed': ('', '  health_interval 4294967296ms\n', '', '4294967296ms'),
-    'health_timeout_narrowed': ('', '  health_timeout 4294967296ms\n', '', '4294967296ms'),
-    'max_conns_wrapped': ('max_conns 18014398509481984k\n', '', '', '18014398509481984k'),
-    'recv_high_wrapped': ('', '', '  recv_high 18014398509481984k\n', '18014398509481984k'),
-    'weight_wrapped': ('', '', 'weight', '18014398509481984k'),
+    'tick_over_u32': ('tick 4294967296ms\n', '', '', '4294967296ms'),
+    'drain_over_u32': ('drain_timeout 4294968296ms\n', '', '', '4294968296ms'),
+    'drain_seconds_overflow': ('drain_timeout 2305843009213693953s\n', '', '', '2305843009213693953s'),
+    'drain_hours_overflow': ('drain_timeout 18446744073709551615h\n', '', '', '18446744073709551615h'),
+    'connect_over_u32': ('', '  connect_timeout 4294969296ms\n', '', '4294969296ms'),
+    'defer_accept_over_u32': ('', '  defer_accept 4294967296s\n', '', '4294967296s'),
+    'idle_over_u32': ('', '', '  idle_timeout 4295027296ms\n', '4295027296ms'),
+    'health_interval_over_u32': ('', '  health_interval 4294967296ms\n', '', '4294967296ms'),
+    'health_timeout_over_u32': ('', '  health_timeout 4294967296ms\n', '', '4294967296ms'),
+    'max_conns_overflow': ('max_conns 18014398509481984k\n', '', '', '18014398509481984k'),
+    'recv_high_overflow': ('', '', '  recv_high 18014398509481984k\n', '18014398509481984k'),
+    'weight_overflow': ('', '', 'weight', '18014398509481984k'),  # policy B, see bad_conf
 }
-WRAPPED_WEIGHT = '18014398509481984k'  # 2^54 * 1024 = 2^64: wraps to 0, then read as weight 1
+OVERFLOW_WEIGHT = '18014398509481984k'  # 2^54 * 1024 = 2^64, one past the largest u64
 
 
 class Precondition(Exception):
@@ -189,7 +198,7 @@ def new_keys(n, base):
 
 def conf(sock=None, a=True, glob='', tcp_extra='', udp_extra='', weight='', stats=False):
     """Policy A (s1, b1 take new work; s2, b2 assign=off) or B (swapped).
-    `weight` is written on the server B makes assignable."""
+    `weight`, when given, is written on each assignable server."""
     off = ' assign=off'
     w = f' weight={weight}' if weight else ''
     head = ('workers 2\naffinity off\nmax_conns 1024\nbuffers 256\nbuffer_size 4096\nsq_entries 256\n'
@@ -200,17 +209,17 @@ def conf(sock=None, a=True, glob='', tcp_extra='', udp_extra='', weight='', stat
         head += f'stats {H}:{STATS}\n'
     return (head +
             f'listen tcp {H}:{T} {{\n  balance round_robin\n{tcp_extra}'
-            f'  server {H}:{S1}{"" if a else off}\n  server {H}:{S2}{off if a else w}\n}}\n'
+            f'  server {H}:{S1}{w if a else off}\n  server {H}:{S2}{off if a else w}\n}}\n'
             f'listen udp {H}:{U} {{\n  balance round_robin\n  idle_timeout 60s\n{udp_extra}'
-            f'  server {H}:{B1}{"" if a else off}\n  server {H}:{B2}{off if a else w}\n}}\n')
+            f'  server {H}:{B1}{w if a else off}\n  server {H}:{B2}{off if a else w}\n}}\n')
 
 
 def bad_conf(name, sock=None, stats=False):
-    """Policy A with one out-of-range value; `weight_wrapped` is policy B
-    with the wrapped weight on its assignable server."""
+    """Policy A with one out-of-range value; `weight_overflow` is policy B
+    with the out-of-range weight on its assignable servers."""
     glob, tcp, udp, _ = BAD[name]
-    if name == 'weight_wrapped':
-        return conf(sock, a=False, weight=WRAPPED_WEIGHT, stats=stats)
+    if name == 'weight_overflow':
+        return conf(sock, a=False, weight=OVERFLOW_WEIGHT, stats=stats)
     return conf(sock, glob=glob, tcp_extra=tcp, udp_extra=udp, stats=stats)
 
 
@@ -327,24 +336,29 @@ def case_check_and_start(r):
         r.check(f'{name}.same_words', errors(t_out) == errors(s_out) and len(errors(t_out)) > 0,
                 check=errors(t_out), start=errors(s_out))
         r.check(f'{name}.no_peer_reached', r.received() == before, before=before, after=r.received())
-    # Controls: the largest values that fit, everywhere the refusals were.
-    # `-t` checks all of them; the start leaves out the ones that would
-    # stall it (a 49-day tick or drain), which `-t` has just accepted.
+    # Controls: the largest values that fit, everywhere the refusals were,
+    # weight=65535 on s1 and an explicit weight=0 on b1, the UDP listener's
+    # only assignable server: read as 1 it serves; read as unassignable the
+    # plan would refuse the file. `-t` checks all of them; the start leaves
+    # out the ones that would stall it (a 49-day tick or drain).
     serve_tcp = '  connect_timeout 4294967295ms\n  defer_accept 4294967295s\n'
     serve_udp = '  idle_timeout 4294967295ms\n  recv_high 4194303k\n'
     every = conf(glob='tick 4294967295ms\ndrain_timeout 4294967295ms\nmax_conns 4194303k\n',
                  tcp_extra=serve_tcp + '  health_interval 4294967295ms\n  health_timeout 4294967295ms\n  health off\n',
                  udp_extra=serve_udp)
-    every = every.replace(f'{H}:{B1}\n', f'{H}:{B1} weight=65535\n')
+    every = every.replace(f'{H}:{S1}\n', f'{H}:{S1} weight=65535\n').replace(f'{H}:{B1}\n', f'{H}:{B1} weight=0\n')
+    require('weight=65535' in every and 'weight=0' in every, 'control weights written')
     t_rc, t_out = check_only(r.binary, r.d, every, 'fit')
     r.check('fit.check_ok', t_rc == 0 and 'configuration OK' in t_out, rc=t_rc, out=t_out[-400:])
-    fit = conf(tcp_extra=serve_tcp, udp_extra=serve_udp).replace(f'{H}:{B1}\n', f'{H}:{B1} weight=65535\n')
+    fit = conf(tcp_extra=serve_tcp, udp_extra=serve_udp)
+    fit = fit.replace(f'{H}:{S1}\n', f'{H}:{S1} weight=65535\n').replace(f'{H}:{B1}\n', f'{H}:{B1} weight=0\n')
+    require('weight=65535' in fit and 'weight=0' in fit, 'control weights written')
     t_rc, t_out = check_only(r.binary, r.d, fit, 'fit-start')
     r.check('fit.start_file_check_ok', t_rc == 0 and 'configuration OK' in t_out, rc=t_rc, out=t_out[-400:])
     px = Proxy(r.binary, r.d, fit, 'start-fit')
     require(px.wait_serving(), 'the largest values that fit serve: ' + px.text()[-600:])
     tcp, udp = new_keys(4, 6500)
-    r.check('fit.routes', tcp == ['s1'] * 4 and udp == ['b1'] * 4, tcp=tcp, udp=udp)
+    r.check('fit.routes', tcp == ['s1'] * 4 and udp == ['b1'] * 4, tcp=tcp, udp=udp, file=fit)
     rc = px.stop()
     r.check('fit.clean_stop', rc == 0, rc=rc)
 
@@ -382,12 +396,17 @@ def case_update_refused(r):
     r.check('refused.tcp_stream_kept', t1 == dict(backend='s1', echo_ok=True), got=t1)
     u = update(r.binary, r.d, conf(r.sock, stats=True), r.sock, 'same-after')
     r.check('control.identical_after', u['rc'] == 0 and u['out'] == 'unchanged generation=1', **u)
+    # An explicit weight=0 is read as 1, the weight A runs with.
+    u = update(r.binary, r.d, conf(r.sock, weight='0', stats=True), r.sock, 'zero-weight')
+    r.check('control.zero_weight_unchanged', u['rc'] == 0 and u['out'] == 'unchanged generation=1', **u)
+    tcp, udp = new_keys(3, 6700)
+    r.check('control.zero_weight_new_keys_on_a', tcp == ['s1'] * 3 and udp == ['b1'] * 3, tcp=tcp, udp=udp)
     m = metrics()
     r.check('refused.counted', m.get('zl4_policy_generation') == '1' and m.get('zl4_policy_updates{outcome="rejected"}') == str(len(BAD))
-            and m.get('zl4_policy_updates{outcome="applied"}') == '0' and m.get('zl4_policy_updates{outcome="unchanged"}') == '2', metrics=m)
+            and m.get('zl4_policy_updates{outcome="applied"}') == '0' and m.get('zl4_policy_updates{outcome="unchanged"}') == '3', metrics=m)
 
-    # The successful control: a valid A -> B.
-    u = update(r.binary, r.d, conf(r.sock, a=False, stats=True), r.sock, 'b')
+    # The successful control: a valid A -> B, with the largest weight.
+    u = update(r.binary, r.d, conf(r.sock, a=False, weight='65535', stats=True), r.sock, 'b')
     r.check('control.a_to_b_applied', u['rc'] == 0 and u['out'] == 'applied generation=2', **u)
     m = metrics()
     r.check('control.generation_2', m.get('zl4_policy_generation') == '2', metrics=m)
