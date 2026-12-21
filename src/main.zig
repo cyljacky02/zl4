@@ -463,6 +463,9 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // datagrams on them since, and an application gate cannot stop that.
     g_served = true;
     serving(&aux, owned_workers, cfg);
+    // The decision's worker counts, published before the stats gate opens:
+    // a scrape queued while staged gets them in its first answer.
+    shared.worker_counts.activated(owned_workers.started, owned_workers.serving());
     aux.activate();
     owned_workers.activate();
 

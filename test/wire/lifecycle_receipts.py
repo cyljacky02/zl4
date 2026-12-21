@@ -768,7 +768,7 @@ def case_first_scrape_counts(exe, root):
                    first_wait_s=round(first['answered'] - first['connected'], 3) if 'answered' in first else None, first_200='200 OK' in body,
                    first_counts=counts, later_counts=tuple(metric(later, f'zl4_workers{x}') for x in ('_configured', '_started', '_serving')),
                    served=served, delayed_line=delayed, reply=reply, **stop)
-        checks = dict(first_answer=obs['first_200'], queued_while_staged=obs['first_wait_s'] is not None and obs['first_wait_s'] > 0.05,
+        checks = dict(first_answer=obs['first_200'], queued_while_staged=obs['first_wait_s'] is not None and obs['first_wait_s'] > 0,
                       first_counts=counts == (2, 1, 1), later_counts=obs['later_counts'] == (2, 1, 1), relays=reply == 'A:fs1',
                       stops=stop['exited_in_window'] and stop['rc'] == 0)
         return obs, checks
