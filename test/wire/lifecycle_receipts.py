@@ -248,7 +248,7 @@ def case_stalled_activation(exe, root):
         px.drain()
         text = px.text()
         obs = dict(pipe_full_before=full, capacity=px.capacity, reply=reply, metrics_200='200 OK' in doc, pipe_depth_while_serving=depth, **stop,
-                   receipts=dict(serving='] serving: ' in text, shutting_down='shutting down' in text, dropped=re.findall(r'.*dropped.*', text)[:2]))
+                   receipts=dict(serving='] serving: ' in text, shutting_down='shutting down' in text, dropped=re.findall(r'.*log line\(s\) were dropped.*', text)[:2]))
         checks = dict(pipe_full_before=full == px.capacity, relays=reply == 'A:act1' and a.seen.count('act1') == 1, metrics_200=obs['metrics_200'],
                       stderr_unread_while_serving=depth == px.capacity, stops=stop['exited_in_window'] and stop['rc'] == 0, listener_withdrawn=stop['refused_after'])
         return obs, checks
@@ -270,7 +270,7 @@ def case_stalled_stop(exe, root):
         px.drain()
         text = px.text()
         obs = dict(served=served, reply=reply, pipe_full=full, capacity=px.capacity, **stop,
-                   receipts=dict(shutting_down='shutting down' in text, withdrawn='listeners withdrawn' in text, dropped=re.findall(r'.*dropped.*', text)[:2]))
+                   receipts=dict(shutting_down='shutting down' in text, withdrawn='listeners withdrawn' in text, dropped=re.findall(r'.*log line\(s\) were dropped.*', text)[:2]))
         checks = dict(served=served, relays=reply == 'A:stop1' and a.seen.count('stop1') == 1, pipe_full=full == px.capacity,
                       stops=stop['exited_in_window'] and stop['rc'] == 0, pipe_still_full_at_exit=stop['pipe_depth_at_exit'] == px.capacity,
                       listener_withdrawn=stop['refused_after'])
@@ -336,7 +336,7 @@ def case_stalled_then_read(exe, root):
         text = bytes(px.buf[mark:]).replace(b'~', b'').decode(errors='replace')
         order = [text.find(k) for k in ('policy update: applied generation=2', 'shutting down', 'listeners withdrawn')]
         obs = dict(served=served, pipe_full=full, cli_rc=cli.returncode, cli_out=cli.stdout.strip(), after=after, held_until_read=held,
-                   kept_line_arrived=kept, order=order, dropped=re.findall(r'.*dropped.*', text)[:2], **stop)
+                   kept_line_arrived=kept, order=order, dropped=re.findall(r'.*log line\(s\) were dropped.*', text)[:2], **stop)
         checks = dict(served=served, acknowledged=cli.returncode == 0 and cli.stdout.strip() == 'applied generation=2',
                       b_after=after == 'B:later1' and b.seen.count('later1') == 1, held_until_read=held, kept_line_arrived=kept,
                       in_order=all(i >= 0 for i in order) and order == sorted(order), nothing_dropped=not obs['dropped'],
