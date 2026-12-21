@@ -50,7 +50,8 @@ H = '127.0.0.1'
 T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
 CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial',
-         'overflow_pipe', 'overflow_socket', 'control_pipe', 'control_socket', 'partial_init_stalled', 'statx_refused', 'reopen_refused']
+         'overflow_pipe', 'overflow_socket', 'control_pipe', 'control_socket', 'partial_init_stalled', 'statx_refused', 'reopen_refused',
+         'first_scrape_counts']
 
 
 class Backend:
@@ -708,6 +709,71 @@ def case_statx_refused(exe, root):
 
 def case_reopen_refused(exe, root):
     return refused_detach(exe, root, 'openat', '/proc/self/fd/2', 'ENOENT', 'could not open a non-blocking description')
+
+
+def case_first_scrape_counts(exe, root):
+    """A scrape queued on the stats port while the run is staged gets the
+    endpoint's very first answer, and it already carries the activation's
+    worker counts. Controlled scheduling: a partial start (worker 1's clone
+    refused), and strace holds the main thread 1 s in its write of the
+    `partial start` line, which comes after the activation decision: an
+    answer given in that window must not say 0 started, 0 serving."""
+    a = Backend('A', A_PORT)
+    head = ['strace', '-qq', '-s', '64']
+    refuse = ['-e', 'inject=clone:error=EAGAIN:when=2']
+    text = conf(log='log err', workers=2)
+    log = root / 'trace-write.txt'
+    tr = Proxy(exe, root, text, 'first_scrape_trace', wrap=head + ['-o', str(log), '-e', 'trace=write,clone'] + refuse)
+    try:
+        tr.launch()
+        assert tr.wait_text('] serving: ', 5), tr.text()[-400:]
+        os.kill(tr.target_pid(), signal.SIGTERM)
+        tr.exited(3)
+    finally:
+        tr.close()
+    writes = [l for l in log.read_text().splitlines() if l.startswith('write(')]
+    k = next(i + 1 for i, l in enumerate(writes) if 'partial start' in l)
+    first = {}
+
+    def scraper():
+        end = clock() + 8
+        while clock() < end and 'body' not in first:
+            try:
+                c = s.create_connection((H, STATS), 0.2)
+            except OSError:
+                time.sleep(0.005)
+                continue
+            with c:
+                first['connected'] = clock()
+                c.settimeout(6)
+                c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+                first['body'] = c.makefile('rb').read().decode(errors='replace')
+                first['answered'] = clock()
+    hold = ['-e', f'inject=write:delay_enter=1000000:when={k}']
+    px = Proxy(exe, root, text, 'first_scrape_counts', wrap=head + ['-o', '/dev/null', '-e', 'trace=write,clone'] + refuse + hold)
+    th = threading.Thread(target=scraper, daemon=True)
+    try:
+        th.start()
+        px.launch()
+        th.join(10)
+        served = px.wait_text('] serving: ', 5)
+        delayed = px.wait_text('partial start', 5)
+        reply = trip('fs1')
+        later = scrape()
+        stop = stop_observed(px)
+        px.drain()
+        body = first.get('body', '')
+        counts = tuple(metric(body, f'zl4_workers{x}') for x in ('_configured', '_started', '_serving'))
+        obs = dict(write_index=k, writes=len(writes), connected_before_serving=bool(first) and first.get('connected', 1e18) - px.t0 < first.get('answered', 0) - px.t0,
+                   first_wait_s=round(first['answered'] - first['connected'], 3) if 'answered' in first else None, first_200='200 OK' in body,
+                   first_counts=counts, later_counts=tuple(metric(later, f'zl4_workers{x}') for x in ('_configured', '_started', '_serving')),
+                   served=served, delayed_line=delayed, reply=reply, **stop)
+        checks = dict(first_answer=obs['first_200'], queued_while_staged=obs['first_wait_s'] is not None and obs['first_wait_s'] > 0.05,
+                      first_counts=counts == (2, 1, 1), later_counts=obs['later_counts'] == (2, 1, 1), relays=reply == 'A:fs1',
+                      stops=stop['exited_in_window'] and stop['rc'] == 0)
+        return obs, checks
+    finally:
+        px.close()
 
 
 def identity(exe):
