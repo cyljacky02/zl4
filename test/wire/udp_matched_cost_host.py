@@ -135,3 +135,18 @@ def qdisc(dev):
         return None
     return dict(drops=q['drops'], backlog=q['backlog'], qlen=q['qlen'], packets=q['packets'], bytes=q['bytes'],
                 overlimits=q.get('overlimits'), requeues=q.get('requeues'))
+
+
+def other_cgroups_usec(scope):
+    """CPU of every top-level cgroup (all userspace outside the root),
+    minus this scope: other guest work. Read-only. Kernel threads live in the
+    root cgroup and are not in this sum (they enter the conservative bound)."""
+    tot = 0
+    for d in ROOT.iterdir():
+        if d.is_dir() and (d / 'cpu.stat').exists():
+            tot += cpu_usec(d)
+    return tot - cpu_usec(scope)
+
+
+def root_usec():
+    return cpu_usec(ROOT)

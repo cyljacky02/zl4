@@ -222,3 +222,21 @@ One arm64 guest, one kernel, loopback and one veth; blocks are paired
 repeats on one machine, not independent environments. Not release
 qualification, not a fairness or latency guarantee, not a production
 deadline. Sizes, rates and limits are lab geometry.
+
+## Amendment 1 (before any counted row): the noise instrument
+
+Committed after one **smoke** row and before the counted lane. The smoke row
+(`D`, product, block label `smoke-D`, retained, never counted) met every gate
+but was invalid by the v1 noise rule: guest non-idle 16.2 s, scope 11.53 s,
+softirq 1.9 s, so "unattributed minus softirq minus irq" was 2.77 s. That
+quantity includes the lab's own kernel-thread work (outside any child
+cgroup), which the idle-only calibration did not exercise; it does not
+measure other guest work. Only the **instrument** changes, for every arm:
+
+- Noise = CPU `usage_usec` of every other top-level cgroup (all userspace
+  outside the root cgroup) minus this scope, over the window. Threshold
+  unchanged: invalid above **1.5 s**. The v1 quantity is still recorded
+  (`v1_noise_s`) with the root cgroup's usage, and the conservative CPU bound
+  (proxy + guest non-idle - scope) is unchanged.
+- No gate, threshold, arm, schedule or verdict rule changes. The counted lane
+  uses a new run directory and this driver version only.
