@@ -160,40 +160,118 @@ def port_free(port, host=L4):
         s.close()
 
 
-def trace_facts(trace):
-    """From strace -f: threads created (clone with CLONE_THREAD, by result),
-    whether each exited before exit_group, and whether every inet socket bound
-    with success was closed before exit_group."""
-    lines = trace.splitlines()
-    pid_of = [ln.split(None, 1)[0] if ln[:1].isdigit() else '' for ln in lines]
-    end = next((i for i, ln in enumerate(lines) if 'exit_group(' in ln), len(lines))
-    threads, pending = [], set()
-    for i, ln in enumerate(lines):
-        if re.search(r'\bclone\(.*CLONE_THREAD', ln) and '<unfinished' in ln:
-            pending.add(pid_of[i])
+RELEVANT = ('bind', 'close', 'clone', 'exit', 'exit_group')
+
+
+def calls(trace):
+    """strace -f lines as whole calls, (index, tid, name, text), in order of
+    completion. A call another thread's line split (`<unfinished ...>`, then
+    `<... name resumed>`) is joined again by TID before anything is counted.
+    Returns the calls and how many relevant ones could not be joined: an
+    unfinished call never resumed, or a resumption with nothing pending."""
+    out, pending, unresolved = [], {}, 0
+    for i, ln in enumerate(trace.splitlines()):
+        m = re.match(r'(\d+)\s+(.*)$', ln)
+        if not m:
             continue
-        m = re.search(r'\bclone\(.*CLONE_THREAD.*\)\s+= (\d+)', ln)
-        if not m and pid_of[i] in pending and '<... clone resumed>' in ln:
-            pending.discard(pid_of[i])
-            m = re.search(r'\)\s+= (\d+)', ln)
-        if m:
-            threads.append(m.group(1))
-    exited = [t for t in threads if any(pid_of[i] == t and re.search(r'\bexit\(', lines[i]) for i in range(end))]
+        tid, rest = m.groups()
+        r = re.match(r'<\.\.\. (\w+) resumed>(.*)$', rest)
+        if r:
+            name, tail = r.groups()
+            head = pending.pop((tid, name), None)
+            if head is None:
+                unresolved += name in RELEVANT
+                continue
+            out.append((i, tid, name, head + tail))
+            continue
+        u = re.match(r'(\w+)\((.*) <unfinished \.\.\.>$', rest)
+        if u:
+            if u.group(1) in ('exit', 'exit_group'):  # never returns: the call is its start
+                out.append((i, tid, u.group(1), f'{u.group(1)}({u.group(2)}'))
+            else:
+                pending[(tid, u.group(1))] = f'{u.group(1)}({u.group(2)}'
+            continue
+        n = re.match(r'(\w+)\(', rest)
+        if n:
+            out.append((i, tid, n.group(1), rest))
+    unresolved += sum(1 for (_, name) in pending if name in RELEVANT)
+    return out, unresolved
+
+
+def trace_facts(trace):
+    """From strace -f, joined by TID (`calls`): threads created (clone with
+    CLONE_THREAD, by result) and whether each called exit before exit_group;
+    every inet socket whose bind succeeded and whether its descriptor's next
+    close completed with 0 before exit_group. A failed or missing close does
+    not count, and an unjoined bind, close or clone makes the facts unusable
+    (`unresolved`), which the checks treat as a failure."""
+    cs, unresolved = calls(trace)
+    end = next((i for i, (_, _, name, _) in enumerate(cs) if name == 'exit_group'), len(cs))
+    threads = [m.group(1) for _, _, name, text in cs[:end] if name == 'clone'
+               for m in [re.search(r'CLONE_THREAD.*\)\s+= (\d+)$', text.rstrip())] if m]
+    exited = [t for t in threads if any(tid == t and name == 'exit' for _, tid, name, _ in cs[:end])]
     bound = []
-    for i, ln in enumerate(lines[:end]):
-        m = re.search(r'bind\((\d+), \{sa_family=AF_INET6?,', ln)
-        if m and re.search(r'= 0$', ln.rstrip()):
-            bound.append((i, m.group(1)))
+    for k, (_, _, name, text) in enumerate(cs[:end]):
+        m = re.match(r'bind\((\d+), \{sa_family=AF_INET6?,', text)
+        if name == 'bind' and m and re.search(r'\)\s+= 0$', text.rstrip()):
+            bound.append((k, m.group(1)))
     closed = 0
-    for i, fd in bound:
-        for ln in lines[i + 1:end]:
-            if re.search(rf'\bclose\({fd}(\)\s+= 0|\s+<unfinished)', ln):
-                closed += 1
+    for k, fd in bound:
+        for _, _, name, text in cs[k + 1:end]:
+            if name == 'close' and re.match(rf'close\({fd}\)', text):
+                closed += bool(re.search(r'\)\s+= 0$', text.rstrip()))
                 break
-    refusals = [ln.split(None, 1)[1] for ln in lines if re.search(r'= -1 E[A-Z]+', ln) and
-                re.search(r'(clone|signalfd4|setsockopt|bind)\(', ln) and ln[:1].isdigit()]
+    refusals = [text for _, _, name, text in cs if name in ('clone', 'signalfd4', 'setsockopt', 'bind')
+                and re.search(r'= -1 E[A-Z]+', text)]
     return dict(threads=len(threads), threads_exited=len(exited), inet_bound=len(bound), inet_closed=closed,
-                exit_group=end < len(lines), refusals=refusals[:6])
+                exit_group=end < len(cs), unresolved=unresolved, refusals=refusals[:6])
+
+
+SELFTEST = [
+    # (name, trace, expected (inet_bound, inet_closed, unresolved, sockets_ok))
+    ('split close failing EBADF', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '101 close(7 <unfinished ...>\n101 <... close resumed>) = -1 EBADF (Bad file descriptor)\n101 exit_group(1) = ?\n',
+     (1, 0, 0, False)),
+    ('split bind, never closed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)} <unfinished ...>\n'
+     '102 close(9) = 0\n101 <... bind resumed>, 16) = 0\n101 exit_group(1) = ?\n', (1, 0, 0, False)),
+    ('bind never resumed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)} <unfinished ...>\n'
+     '102 exit_group(1) = ?\n', (0, 0, 1, False)),
+    ('close resumed with nothing pending', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 <... close resumed>) = 0\n101 exit_group(1) = ?\n', (1, 0, 1, False)),
+    ('close after exit_group', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '101 exit_group(1) = ?\n102 close(7) = 0\n', (1, 0, 0, False)),
+    ('split close by another thread, completed', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n'
+     '102 close(7 <unfinished ...>\n101 close(8) = 0\n102 <... close resumed>) = 0\n101 exit_group(1) = ?\n',
+     (1, 1, 0, True)),
+    ('plain bind and close', '101 bind(7, {sa_family=AF_INET6, sin6_port=htons(21000)}, 28) = 0\n101 close(7) = 0\n'
+     '101 exit_group(1) = ?\n', (1, 1, 0, True)),
+    ('exit_group left unfinished', '101 bind(7, {sa_family=AF_INET, sin_port=htons(21000)}, 16) = 0\n101 close(7) = 0\n'
+     '101 exit_group(1 <unfinished ...>\n', (1, 1, 0, True)),
+]
+
+
+def sockets_ok(facts):
+    return facts['exit_group'] and facts['unresolved'] == 0 and facts['inet_bound'] == facts['inet_closed']
+
+
+def selftest():
+    bad = []
+    for name, trace, want in SELFTEST:
+        f = trace_facts(trace)
+        got = (f['inet_bound'], f['inet_closed'], f['unresolved'], sockets_ok(f))
+        print(f"{'ok  ' if got == want else 'FAIL'} {name}: {got}")
+        if got != want:
+            bad.append(name)
+    # The runner's row validation (`validate`).
+    for raw, rc, want in (('{"case": "valid", "verdict": "pass"}', 0, 'pass'), ('{"case": "valid", "verdict": "pass"}', 1, 'error'),
+                          ('{"case": "valid", "verdict": "pass"}\n{"case": "valid", "verdict": "pass"}', 0, 'error'),
+                          ('', 0, 'error'), ('nope', 0, 'error'), ('{"case": "x", "verdict": "pass"}', 0, 'error'),
+                          ('{"case": "valid", "verdict": "fail"}', 1, 'fail')):
+        got = validate(raw, 'valid', '', rc)['verdict']
+        print(f"{'ok  ' if got == want else 'FAIL'} validate rc={rc} {raw[:40]!r}: {got}")
+        if got != want:
+            bad.append(f'validate {raw[:20]!r} rc={rc}')
+    return 1 if bad else 0
 
 
 def launch(root, name, text, strace_args=(), preexec_fn=None):
@@ -228,15 +306,17 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     obs = dict(rc=rc, seconds=secs, errors=err[-3:], **seen, backend_data=got.count('data'),
                backend_probes=got.count('probe'), trace=facts, ports_free=[port_free(p) for p in ports])
     checks = dict(
-        exited_by_itself=by_itself and isinstance(rc, int) and rc != 0,
+        # Status 1 with a `fatal:` line is zl4's controlled refusal; a crash
+        # or a signal is not one.
+        refused_with_status_1=by_itself and rc == 1 and any(line.startswith('[error] fatal: ') for line in err),
         names_facility_and_reason=any(all(x in line for x in words) for line in err),
         no_readiness_line='workers running' not in log,
         no_stats_line='stats endpoint on' not in log,
         no_metrics_answer=seen['metrics_200'] == 0,
         no_client_answered=seen['answered'] == 0,
         no_backend_effect=obs['backend_data'] == 0 and obs['backend_probes'] == 0,
-        threads_joined_before_exit=facts['exit_group'] and facts['threads'] == facts['threads_exited'],
-        sockets_closed_before_exit=facts['inet_bound'] == facts['inet_closed'],
+        threads_joined_before_exit=facts['exit_group'] and facts['unresolved'] == 0 and facts['threads'] == facts['threads_exited'],
+        sockets_closed_before_exit=sockets_ok(facts),
         ports_free_after=all(obs['ports_free']),
         traffic_was_offered=seen['tagged'] > 0 and seen['scrapes'] > 0,
     )
@@ -317,6 +397,42 @@ def with_retry(root, name, bad, words, retry_text=None, **kw):
 
 def case_stats_absent(root):
     return with_retry(root, 'stats_absent', conf(stats=f'{ABSENT}:{S}'), ['stats', 'ADDRNOTAVAIL'], ports=(P,))
+
+
+def case_stats_taken(root):
+    """The stats address itself held by a socket that is not zl4's: a plain
+    listening socket of this driver, which takes no zl4 claim. Released, the
+    very same address must serve on retry."""
+    holder = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    holder.bind((L4, S))
+    holder.listen(4)
+    if port_free(S):
+        raise RuntimeError('precondition: the held stats port is still bindable')
+    try:
+        obs, checks, _ = refused(root, 'stats_taken', conf(), ['stats', f'{L4}:{S}', 'ADDRINUSE'], ports=(P,))
+        # The holder still owns its port: the refused start took nothing from
+        # it. The scraper's connections queued on it are drained first.
+        holder.settimeout(0.05)
+        while True:
+            try:
+                holder.accept()[0].close()
+            except OSError:
+                break
+        holder.settimeout(1)
+        try:
+            probe = socket.create_connection((L4, S), timeout=1)
+            c, _ = holder.accept()
+            c.close()
+            probe.close()
+            checks['holder_still_owns_port'] = True
+        except OSError:
+            checks['holder_still_owns_port'] = False
+    finally:
+        holder.close()
+    checks['port_free_after_release'] = port_free(S)
+    again = serves(root, 'stats_taken-retry', conf())
+    checks.update({f'retry_{k}': v for k, v in served(again).items()})
+    return dict(refused=obs, retry=again), checks
 
 
 def case_stats_denied(root):
@@ -423,7 +539,30 @@ def case_tuning_denied(root):
     return obs, checks
 
 
-CASES = dict(valid=case_valid, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
+def validate(raw, case, label, rc):
+    """The runner's judgement of one driver invocation: exactly one JSON row
+    for `case`, and a passing verdict only with driver status 0. No row, extra
+    output, invalid JSON, another case or a status that contradicts the row
+    is an error row, never a pass."""
+    rc, lines = int(rc), raw.splitlines()
+
+    def bad(why):
+        return dict(case=case, label=label, verdict='error', error=why, driver_rc=rc, lines=len(lines))
+    if len(lines) != 1:
+        return bad(f'{len(lines)} output lines, want exactly 1 row (watchdog, crash or extra output)')
+    try:
+        r = json.loads(lines[0])
+    except ValueError:
+        return bad('invalid JSON row')
+    if not isinstance(r, dict) or r.get('case') != case or r.get('verdict') not in ('pass', 'fail', 'error'):
+        return bad('the row is not this case, or has no verdict')
+    if (r['verdict'] == 'pass') != (rc == 0):
+        r.update(verdict='error', error=f"driver status {rc} contradicts verdict {r['verdict']}")
+    r['driver_rc'] = rc
+    return r
+
+
+CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
              signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
              transparent=case_transparent, tuning_denied=case_tuning_denied)
 EXE = None
@@ -432,8 +571,13 @@ BACKENDS = None
 
 def main():
     global EXE, BACKENDS
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
+        return 0
+    if sys.argv[1:2] == ['--validate']:
+        print(json.dumps(validate(sys.stdin.read(), *sys.argv[2:5])))
         return 0
     if sys.argv[1:] == ['--summary']:
         for line in sys.stdin:

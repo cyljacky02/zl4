@@ -46,7 +46,8 @@ for c in "${cases[@]}"; do
   [ "$c" != transparent ] || caps=(--inh-caps=+net_admin --ambient-caps=+net_admin)
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
-  row=$("${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
+  rc=0
+  raw=$("${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
@@ -55,11 +56,17 @@ for c in "${cases[@]}"; do
       caps=("${@:1:$ncaps}"); shift "$ncaps"
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs "${caps[@]}" \
         env KEEP_DIR="$keep" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
-    ' _ "$(realpath "$out")" "${#caps[@]}" "${caps[@]}" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || true
-  # A watchdog kill or a crashed driver leaves no row: that is an error row.
-  [ -n "$row" ] || row="{\"case\": \"$c\", \"label\": \"$label\", \"verdict\": \"error\", \"error\": \"no row (watchdog or driver crash)\"}"
+    ' _ "$(realpath "$out")" "${#caps[@]}" "${caps[@]}" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
+  printf '%s\n' "$raw" > "$out/raw-$c.out"
+  # Exactly one JSON object for this case, and a passing verdict only with
+  # driver status 0. Anything else (no row, extra lines, invalid JSON, the
+  # wrong case, a status that contradicts the row) is an error row.
+  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
   printf '%s\n' "$row" >> "$out/rows.jsonl"
   printf '%s\n' "$row" | python3 -IB "$driver" --summary
   case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
 done
+# The rows file itself: one valid row per requested case, in order.
+n=$(wc -l < "$out/rows.jsonl")
+[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
 exit $fail
