@@ -155,7 +155,8 @@ fn note(buf: []u8) []const u8 {
 /// and counts it when the two do not fit.
 fn keep(bytes: []const u8) void {
     const room = ring_size - (tail - head);
-    if (room < (if (dropped > 0) 2 + note_max else 0) + 2 + bytes.len) {
+    const gap: usize = if (dropped > 0) 2 + note_max else 0;
+    if (room < gap + 2 + bytes.len) {
         dropped += 1;
         return;
     }
