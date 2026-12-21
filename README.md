@@ -1058,7 +1058,11 @@ Listener tuning is best-effort: `rcvbuf`, `sndbuf`, `nodelay`,
 `defer_accept`, `fastopen` and `notsent_lowat`. A refused one is one named
 warning, for example ``listen tcp 127.0.0.1:80: `fastopen 16` not applied:
 setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
-(best-effort tuning)``, and the socket serves without it.
+(best-effort tuning)``, and the socket serves without it. A listener's
+`rcvbuf`, `sndbuf` and (TCP) `notsent_lowat` are also asked on each flow's
+upstream socket, the same way; an adjustment or refusal there is named once
+per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
+per flow.
 
 What #177 does not change: what staging hides. The kernel still completes
 TCP handshakes and queues datagrams on a staged listener and on the bound
