@@ -342,6 +342,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .stats = .{ .reg = &registry, .addr = cfg.stats orelse .{}, .stop = &g_stop },
         .stop = &g_stop,
     };
+    // A refusal here returns with the inherited sockets untouched: no worker
+    // has taken a reference yet and nothing here sets an option on them. The
+    // caller's `defer inherited.release()` closes the run's own descriptors,
+    // a close and never a shutdown, so the holder's listeners keep serving.
     try aux.prepare(cfg);
 
     // Staged, not serving: a start refused here has relayed nothing (#176).
