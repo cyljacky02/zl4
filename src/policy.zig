@@ -14,13 +14,16 @@
 //! (listening sockets, workers, upstream bindings) is never touched.
 //!
 //! An update is staged in full — parsed, compiled, compared — before anything
-//! is written. A rejected update publishes nothing. An applied update raises
-//! one generation and is written per listener under that group's sequence
-//! lock (`upstream.Group.publishPolicy`), so a worker copies either the old
-//! or the new policy of a listener, never a mix. Existing TCP connections and
-//! UDP flows keep their backend: the policy decides new assignments only,
-//! and an update is not a drain, a termination, a migration or a rollback of
-//! admitted cohorts.
+//! is written, with its own allocations (page-backed, returned when it is
+//! applied or rejected). A rejected update publishes nothing. An applied one
+//! is written into the inactive slot of the run's one `upstream.Policy` and
+//! published by a single store: every listener moves to the new generation
+//! at once, and a worker never waits for the writer. If a worker is still
+//! counted in the inactive slot, the update is refused as busy, never written
+//! over it. A listener the update leaves as it was keeps its selection
+//! state. Existing TCP connections and UDP flows keep their backend: the
+//! policy decides new assignments only, and an update is not a drain, a
+//! termination, a migration or a rollback of admitted cohorts.
 //!
 //! Health evidence is per server and the server list cannot change live, so
 //! a check issued before an update and settled after it is evidence about
@@ -29,9 +32,13 @@
 //! another server's eligibility.
 //!
 //! Retained memory is fixed: one receive buffer of `max_update_bytes`, the
-//! two per-server policy fields in the shared state and one copy per worker.
-//! A candidate's own allocations are released once it is applied or
-//! rejected; no old generation is retained.
+//! policy's two slots (two `u16` per server) and one copy per worker. No
+//! earlier generation is retained.
+//!
+//! The socket is created mode 0600 before it is bound, in a directory owned
+//! by this user (or root) that nobody else may write. The `--update` client
+//! connects to it, so only that socket can answer, sends without blocking
+//! and waits at most 10 s for the answer.
 
 const std = @import("std");
 const linux = std.os.linux;
@@ -130,56 +137,60 @@ fn differs(comptime T: type, a: *const T, b: *const T, path: *Path) bool {
 }
 
 /// Stages `text` against the running plan and, if it is a supported change,
-/// publishes it to `groups` as generation `generation.* + 1`. Nothing is
-/// written unless every step passed. `workers_override` is the running
-/// process's `-w`, applied to the candidate as it was to the running plan.
+/// publishes it as the next generation of `pol`. Nothing is written unless
+/// every step passed. `workers_override` is the running process's `-w`,
+/// applied to the candidate as it was to the running plan. Never writes a
+/// process-wide setting: parsing records `log` without applying it.
 pub fn apply(
-    gpa: std.mem.Allocator,
     running: *const config.Config,
-    groups: []upstream.Group,
+    pol: *upstream.Policy,
     text: []const u8,
     workers_override: u32,
     host: plan.Host,
-    generation: *u64,
     reply: *Reply,
 ) Verdict {
-    // `log` sets the process's level while it is parsed: a candidate must
-    // not change it, applied or not.
-    const level = sys.level;
-    var candidate = config.parse(gpa, text) catch |e| {
-        sys.level = level;
-        reply.set("rejected generation={d} reason=the update does not parse ({s}); nothing was published", .{ generation.*, @errorName(e) });
+    const gen = pol.generation();
+    // Its own pages, returned to the kernel when it is released.
+    var candidate = config.parse(std.heap.page_allocator, text) catch |e| {
+        reply.set("rejected generation={d} reason=the update does not parse ({s}); nothing was published", .{ gen, @errorName(e) });
         return .rejected;
     };
-    sys.level = level;
     defer candidate.deinit();
     if (workers_override != 0) candidate.workers = workers_override;
     _ = plan.compile(&candidate, host) catch {
-        reply.set("rejected generation={d} reason=the plan refused the update (see the log); nothing was published", .{generation.*});
+        reply.set("rejected generation={d} reason=the plan refused the update (see the log); nothing was published", .{gen});
         return .rejected;
     };
     var path = Path{};
     if (differs(config.Config, running, &candidate, &path)) {
-        reply.set("rejected generation={d} reason={s} differs: only a server's weight and assign may change live; this change needs a restart; nothing was published", .{ generation.*, path.text() });
+        reply.set("rejected generation={d} reason={s} differs: only a server's weight and assign may change live; this change needs a restart; nothing was published", .{ gen, path.text() });
         return .rejected;
     }
-    // Shape equal: same listeners, same servers in the same order.
-    std.debug.assert(groups.len == candidate.listeners.len);
+    // Shape equal: the same flat server table, in the same order.
     var changed = false;
-    for (groups, candidate.listeners) |*g, *l| {
-        for (g.state, l.servers) |*st, s| {
-            if (st.weight.load(.monotonic) != s.weight or (st.assign.load(.monotonic) != 0) != s.assign) changed = true;
-        }
+    for (pol.current(), candidate.servers) |w, sv| {
+        if (w != (if (sv.assign) sv.weight else 0)) changed = true;
     }
     if (!changed) {
-        reply.set("unchanged generation={d}", .{generation.*});
+        reply.set("unchanged generation={d}", .{gen});
         return .unchanged;
     }
-    const next = generation.* + 1;
-    for (groups, candidate.listeners) |*g, *l| g.publishPolicy(l.servers, next);
-    generation.* = next;
-    reply.set("applied generation={d}", .{next});
-    return .applied;
+    // A worker copying the previous policy holds its slot for a few
+    // microseconds; one preempted there holds it longer. Asked again a few
+    // times, then refused rather than written over or waited for.
+    var tries: u8 = 0;
+    while (true) : (tries += 1) {
+        const next = pol.publish(candidate.servers) catch {
+            if (tries < 20) {
+                sys.sleepMs(1);
+                continue;
+            }
+            reply.set("rejected generation={d} reason=a worker is still reading the previous policy; nothing was published; submit again", .{gen});
+            return .rejected;
+        };
+        reply.set("applied generation={d}", .{next});
+        return .applied;
+    }
 }
 
 /// The running side of the update path: a Unix datagram socket the main
@@ -190,29 +201,49 @@ pub const Control = struct {
     path: [108:0]u8 = @splat(0),
     ino: u64 = 0,
     dev: u64 = 0,
-    gpa: std.mem.Allocator,
     running: *const config.Config,
-    groups: []upstream.Group,
+    policy: *upstream.Policy,
     workers_override: u32,
-    generation: u64 = 1,
     buf: []u8,
 
     pub const Error = error{ PolicySocketUnavailable, OutOfMemory };
 
     /// Binds `cfg.policy_socket`; null when the configuration has none. A
     /// file already at the path refuses the start: zl4 does not remove what
-    /// it did not create.
+    /// it did not create. So does a directory this user does not own, or one
+    /// others may write: they could replace the socket.
     pub fn open(gpa: std.mem.Allocator, running: *const config.Config, groups: []upstream.Group, workers_override: u32) Error!?Control {
         const p = running.policy_socket;
         if (p.len == 0) return null;
-        const buf = try gpa.alloc(u8, max_update_bytes + 1);
+        const pol = (if (groups.len > 0) groups[0].policy else null) orelse return null;
+        var self = Control{ .fd = -1, .running = running, .policy = pol, .workers_override = workers_override, .buf = undefined };
+        @memcpy(self.path[0..p.len], p);
+        // The directory: owned by this user or root, written by no one else.
+        const slash = std.mem.findScalarLast(u8, p, '/').?;
+        var dir: [108:0]u8 = @splat(0);
+        @memcpy(dir[0..@max(slash, 1)], p[0..@max(slash, 1)]);
+        var dst: linux.Statx = undefined;
+        const dsx = linux.errno(linux.statx(linux.AT.FDCWD, &dir, 0, .{ .UID = true, .MODE = true, .TYPE = true }, &dst));
+        const euid = linux.geteuid();
+        if (dsx != .SUCCESS or (dst.uid != euid and dst.uid != 0) or (dst.mode & 0o022) != 0) {
+            sys.err("policy_socket {s}: its directory must exist, belong to this user or root, and be writable by nobody else (statx {s}, owner {d}, mode {o}); anyone who can write there could replace the socket, so the start is refused", .{ p, ename(dsx), if (dsx == .SUCCESS) dst.uid else 0, if (dsx == .SUCCESS) dst.mode & 0o7777 else 0 });
+            return error.PolicySocketUnavailable;
+        }
+        self.buf = try gpa.alloc(u8, max_update_bytes + 1);
         const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
         if (linux.errno(rc) != .SUCCESS) {
             sys.err("policy_socket {s}: socket answered {s}; the update path is required by the configuration, so the start is refused", .{ p, ename(linux.errno(rc)) });
             return error.PolicySocketUnavailable;
         }
-        var self = Control{ .fd = @intCast(rc), .gpa = gpa, .running = running, .groups = groups, .workers_override = workers_override, .buf = buf };
-        @memcpy(self.path[0..p.len], p);
+        self.fd = @intCast(rc);
+        // 0600 from the moment the path exists: Linux takes the new socket
+        // file's mode from the socket's inode at bind.
+        const fch = linux.errno(linux.fchmod(self.fd, 0o600));
+        if (fch != .SUCCESS) {
+            sys.err("policy_socket {s}: fchmod answered {s}, so the socket could not be created private; the start is refused", .{ p, ename(fch) });
+            sys.closeFd(self.fd);
+            return error.PolicySocketUnavailable;
+        }
         var sa = linux.sockaddr.un{ .path = @splat(0) };
         @memcpy(sa.path[0..p.len], p);
         const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + p.len + 1);
@@ -225,20 +256,17 @@ pub const Control = struct {
                 sys.err("policy_socket {s}: bind answered {s}; the update path is required by the configuration, so the start is refused", .{ p, ename(bound) });
             return error.PolicySocketUnavailable;
         }
-        // Only this user may submit; the directory's permissions decide who
-        // can reach the path in the first place.
-        const ch = linux.errno(linux.fchmodat(linux.AT.FDCWD, &self.path, 0o600));
         var st: linux.Statx = undefined;
-        const sx = linux.errno(linux.statx(linux.AT.FDCWD, &self.path, 0, .{ .INO = true }, &st));
-        if (ch != .SUCCESS or sx != .SUCCESS) {
-            sys.err("policy_socket {s}: could not restrict or identify the socket (chmod {s}, statx {s}), so the start is refused", .{ p, ename(ch), ename(sx) });
-            _ = linux.unlinkat(linux.AT.FDCWD, &self.path, 0);
+        const sx = linux.errno(linux.statx(linux.AT.FDCWD, &self.path, linux.AT.SYMLINK_NOFOLLOW, .{ .INO = true, .UID = true, .MODE = true, .TYPE = true }, &st));
+        if (sx != .SUCCESS or st.uid != euid or (st.mode & 0o777) != 0o600) {
+            sys.err("policy_socket {s}: the bound socket is not this user's with mode 0600 (statx {s}), so the start is refused", .{ p, ename(sx) });
+            if (sx == .SUCCESS and st.uid == euid) _ = linux.unlinkat(linux.AT.FDCWD, &self.path, 0);
             sys.closeFd(self.fd);
             return error.PolicySocketUnavailable;
         }
         self.ino = st.ino;
         self.dev = (@as(u64, st.dev_major) << 32) | st.dev_minor;
-        sys.info("policy updates: accepted on {s} (mode 0600), at most {d} bytes each; a server's weight and assign may change live, anything else needs a restart; generation 1", .{ p, max_update_bytes });
+        sys.info("policy updates: accepted on {s} (mode 0600), at most {d} bytes each; a server's weight and assign may change live, anything else needs a restart; generation {d}", .{ p, max_update_bytes, pol.generation() });
         return self;
     }
 
@@ -264,9 +292,9 @@ pub const Control = struct {
             }
             var reply = Reply{};
             const verdict: Verdict = if (rc > max_update_bytes) blk: {
-                reply.set("rejected generation={d} reason=the update is larger than {d} bytes; nothing was published", .{ self.generation, max_update_bytes });
+                reply.set("rejected generation={d} reason=the update is larger than {d} bytes; nothing was published", .{ self.policy.generation(), max_update_bytes });
                 break :blk .rejected;
-            } else apply(self.gpa, self.running, self.groups, self.buf[0..rc], self.workers_override, .this(), &self.generation, &reply);
+            } else apply(self.running, self.policy, self.buf[0..rc], self.workers_override, .this(), &reply);
             switch (verdict) {
                 .applied => sys.info("policy update: {s}; new assignments use it from now on, existing TCP connections and UDP flows keep their backends", .{reply.text()}),
                 .unchanged => sys.info("policy update: {s}; nothing was published", .{reply.text()}),
@@ -290,53 +318,78 @@ pub const Control = struct {
 };
 
 /// `zl4 -c <file> --update <socket>`: submits `text` and prints the reply.
-/// 0 applied or unchanged, 1 rejected, 2 no answer.
+/// 0 applied or unchanged, 1 rejected, 2 not submitted or no answer. Never
+/// blocks: the send does not wait for room, and the answer is waited for at
+/// most 10 s. The socket is connected to the running zl4's, so the kernel
+/// delivers an answer from that socket only.
 pub fn submit(socket_path: []const u8, text: []const u8) u8 {
     if (socket_path.len == 0 or socket_path.len >= 108) {
-        sys.err("--update: bad socket path", .{});
+        sys.err("--update: bad socket path; nothing was submitted", .{});
         return 2;
     }
-    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    const rc = linux.socket(linux.AF.UNIX, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
     if (linux.errno(rc) != .SUCCESS) {
-        sys.err("--update: socket answered {s}", .{ename(linux.errno(rc))});
+        sys.err("--update: socket answered {s}; nothing was submitted", .{ename(linux.errno(rc))});
         return 2;
     }
     const fd: sys.fd_t = @intCast(rc);
     defer sys.closeFd(fd);
-    // An unnamed sender gets no reply: autobind an abstract name.
+    // A reply needs a name: autobind an abstract one.
     var mine = linux.sockaddr.un{ .path = @splat(0) };
     if (linux.errno(linux.bind(fd, @ptrCast(&mine), @sizeOf(linux.sa_family_t))) != .SUCCESS) {
-        sys.err("--update: could not bind a reply address", .{});
+        sys.err("--update: could not bind a reply address; nothing was submitted", .{});
         return 2;
     }
     var sa = linux.sockaddr.un{ .path = @splat(0) };
     @memcpy(sa.path[0..socket_path.len], socket_path);
     const len: linux.socklen_t = @intCast(@offsetOf(linux.sockaddr.un, "path") + socket_path.len + 1);
-    const sent = linux.sendto(fd, text.ptr, text.len, 0, @ptrCast(&sa), len);
-    if (linux.errno(sent) != .SUCCESS) {
-        sys.err("--update: sending to {s} answered {s}; nothing was submitted", .{ socket_path, ename(linux.errno(sent)) });
+    const conn = linux.errno(linux.connect(fd, @ptrCast(&sa), len));
+    if (conn != .SUCCESS) {
+        sys.err("--update: connecting to {s} answered {s}; nothing was submitted", .{ socket_path, ename(conn) });
         return 2;
     }
-    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-    var waited: u32 = 0;
-    while (waited < 10) : (waited += 1) {
-        const pr = linux.poll(&pfd, 1, 1000);
-        if (linux.errno(pr) == .SUCCESS and pr > 0) break;
-    } else {
-        sys.err("--update: no answer from {s} within 10 s; the update may or may not have been applied", .{socket_path});
-        return 2;
+    while (true) {
+        const sent = linux.sendto(fd, text.ptr, text.len, linux.MSG.DONTWAIT, null, 0);
+        switch (linux.errno(sent)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            .AGAIN => {
+                sys.err("--update: {s} has no room for the update (its queue is full); nothing was submitted", .{socket_path});
+                return 2;
+            },
+            else => |e| {
+                sys.err("--update: sending to {s} answered {s}; nothing was submitted", .{ socket_path, ename(e) });
+                return 2;
+            },
+        }
     }
+    const deadline = sys.nowMs() + 10_000;
     var buf: [512]u8 = undefined;
-    const got = linux.recvfrom(fd, &buf, buf.len, 0, null, null);
-    if (linux.errno(got) != .SUCCESS or got == 0) {
-        sys.err("--update: reading the answer failed; the update may or may not have been applied", .{});
+    while (true) {
+        const now = sys.nowMs();
+        if (now >= deadline) break;
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+        const pr = linux.poll(&pfd, 1, @intCast(@min(deadline - now, 1000)));
+        if (linux.errno(pr) != .SUCCESS or pr == 0) continue;
+        const got = linux.recvfrom(fd, &buf, buf.len, linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(got)) {
+            .SUCCESS => {},
+            .AGAIN, .INTR => continue,
+            else => |e| {
+                sys.err("--update: reading the answer answered {s}; the update was sent and may or may not have been applied", .{ename(e)});
+                return 2;
+            },
+        }
+        const answer = buf[0..got];
+        sys.writeAll(1, answer);
+        sys.writeAll(1, "\n");
+        if (std.mem.startsWith(u8, answer, "applied") or std.mem.startsWith(u8, answer, "unchanged")) return 0;
+        if (std.mem.startsWith(u8, answer, "rejected")) return 1;
+        sys.err("--update: the answer is not one zl4 gives; the update may or may not have been applied", .{});
         return 2;
     }
-    const answer = buf[0..got];
-    sys.writeAll(1, answer);
-    sys.writeAll(1, "\n");
-    if (std.mem.startsWith(u8, answer, "applied") or std.mem.startsWith(u8, answer, "unchanged")) return 0;
-    return 1;
+    sys.err("--update: no answer from {s} within 10 s; the update was sent and may or may not have been applied (the running zl4's log says)", .{socket_path});
+    return 2;
 }
 
 // ---------------------------------------------------------------------------
@@ -344,6 +397,7 @@ pub fn submit(socket_path: []const u8, text: []const u8) u8 {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+const pool = @import("pool.zig");
 
 const base_text =
     \\workers 1
@@ -379,8 +433,12 @@ const Fixture = struct {
         self.arena.deinit();
     }
 
-    fn submitText(self: *Fixture, text: []const u8, gen: *u64, reply: *Reply) Verdict {
-        return apply(testing.allocator, &self.cfg, self.groups, text, 0, .{ .cpus = 4 }, gen, reply);
+    fn pol(self: *Fixture) *upstream.Policy {
+        return self.groups[0].policy.?;
+    }
+
+    fn submitText(self: *Fixture, text: []const u8, reply: *Reply) Verdict {
+        return apply(&self.cfg, self.pol(), text, 0, .{ .cpus = 4 }, reply);
     }
 
     /// The backend new work on listener `lid` gets, through a worker's own
@@ -389,7 +447,7 @@ const Fixture = struct {
         var sel: upstream.Selector = .{};
         try sel.init(&self.groups[lid]);
         defer sel.deinit();
-        var rng = @import("pool.zig").Rng.init(7);
+        var rng = pool.Rng.init(7);
         const first = sel.pick(&rng, 0, upstream.NO_SERVER).?;
         for (0..16) |_| try testing.expectEqual(first, sel.pick(&rng, 0, upstream.NO_SERVER).?);
         return first;
@@ -402,36 +460,36 @@ fn replaced(comptime from: []const u8, comptime to: []const u8) []const u8 {
     return base_text[0..i] ++ to ++ base_text[i + from.len ..];
 }
 
-const policy_b = replaced(
-    "  server 127.0.0.1:9001\n  server 127.0.0.1:9002 assign=off",
-    "  server 127.0.0.1:9001 assign=off\n  server 127.0.0.1:9002",
-);
+const policy_b = blk: {
+    @setEvalBranchQuota(100_000);
+    const t = replaced("  server 127.0.0.1:9001\n  server 127.0.0.1:9002 assign=off", "  server 127.0.0.1:9001 assign=off\n  server 127.0.0.1:9002");
+    const i = std.mem.find(u8, t, "  server 127.0.0.1:9101\n  server 127.0.0.1:9102 assign=off").?;
+    const old = "  server 127.0.0.1:9101\n  server 127.0.0.1:9102 assign=off";
+    break :blk t[0..i] ++ "  server 127.0.0.1:9101 assign=off\n  server 127.0.0.1:9102" ++ t[i + old.len ..];
+};
 
 test "an identical update publishes nothing and keeps the generation" {
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
-    var gen: u64 = 1;
     var r = Reply{};
-    try testing.expectEqual(Verdict.unchanged, fx.submitText(base_text, &gen, &r));
-    try testing.expectEqual(@as(u64, 1), gen);
-    try testing.expectEqual(@as(u32, 1), fx.groups[0].version.load(.monotonic));
+    try testing.expectEqual(Verdict.unchanged, fx.submitText(base_text, &r));
+    try testing.expectEqual(@as(u64, 1), fx.pol().generation());
     try testing.expectEqual(@as(u16, 0), try fx.picks(0));
 }
 
-test "a weight and assign change moves new assignments only on its listener" {
+test "one update moves new assignments on every listener it changes, in one generation" {
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
-    var gen: u64 = 1;
     var r = Reply{};
     try testing.expectEqual(@as(u16, 0), try fx.picks(0));
-    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &gen, &r));
-    try testing.expectEqual(@as(u64, 2), gen);
-    try testing.expectEqualStrings("applied generation=2", r.text());
-    try testing.expectEqual(@as(u16, 1), try fx.picks(0));
     try testing.expectEqual(@as(u16, 0), try fx.picks(1));
-    try testing.expectEqual(@as(u64, 2), fx.groups[0].policy_gen.load(.monotonic));
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
+    try testing.expectEqualStrings("applied generation=2", r.text());
+    try testing.expectEqual(@as(u64, 2), fx.pol().generation());
+    try testing.expectEqual(@as(u16, 1), try fx.picks(0));
+    try testing.expectEqual(@as(u16, 1), try fx.picks(1));
 }
 
 test "unsupported live changes are rejected with the first difference, publishing nothing" {
@@ -448,43 +506,40 @@ test "unsupported live changes are rejected with the first difference, publishin
         .{ .text = replaced("workers 1", "workers 1\nlog debug"), .says = "log_level differs" },
         .{ .text = base_text[0 .. base_text.len - 20], .says = "does not parse" },
         .{ .text = replaced("127.0.0.1:9101", "127.0.0.1:9101 assign=off"), .says = "the plan refused" },
+        // A valid change on listener 0 with an unsupported one on listener 1.
+        .{ .text = replaced("  server 127.0.0.1:9001\n  server 127.0.0.1:9002 assign=off", "  server 127.0.0.1:9001 assign=off\n  server 127.0.0.1:9002") ++ "\nlisten udp 127.0.0.1:7009 {\n  server 127.0.0.1:9109\n}\n", .says = "listeners (count 2 -> 3)" },
     };
-    var gen: u64 = 1;
     @setEvalBranchQuota(100_000);
+    const before = sys.level;
     for (cases) |c| {
         var r = Reply{};
-        try testing.expectEqual(Verdict.rejected, fx.submitText(c.text, &gen, &r));
+        try testing.expectEqual(Verdict.rejected, fx.submitText(c.text, &r));
         if (std.mem.find(u8, r.text(), c.says) == null) {
             std.debug.print("reply: {s}\nwanted: {s}\n", .{ r.text(), c.says });
             return error.TestUnexpectedResult;
         }
-        try testing.expectEqual(@as(u64, 1), gen);
-        try testing.expectEqual(@as(u32, 1), fx.groups[0].version.load(.monotonic));
-        try testing.expectEqual(@as(u32, 1), fx.groups[1].version.load(.monotonic));
+        try testing.expectEqual(@as(u64, 1), fx.pol().generation());
+        try testing.expectEqual(@as(u16, 0), try fx.picks(0));
+        try testing.expectEqual(@as(u16, 0), try fx.picks(1));
     }
-    const mixed = comptime blk: {
-        @setEvalBranchQuota(100_000);
-        const t = policy_b;
-        const i = std.mem.find(u8, t, "127.0.0.1:9102 assign=off").?;
-        break :blk t[0..i] ++ "127.0.0.1:9103 assign=off" ++ t[i + "127.0.0.1:9102 assign=off".len ..];
-    };
-    var r = Reply{};
-    try testing.expectEqual(Verdict.rejected, fx.submitText(mixed, &gen, &r));
-    try testing.expectEqual(@as(u16, 0), try fx.picks(0));
-    try testing.expectEqual(@as(u32, 0), fx.groups[0].policy_seq.load(.monotonic));
-    try testing.expectEqual(@as(u64, 1), gen);
+    // Parsing a candidate, `log debug` included, never touched the level.
+    try testing.expectEqual(before, sys.level);
+}
+
+test "parsing records log without applying it" {
+    const before = sys.level;
+    var c = try config.parse(testing.allocator, "log debug\n" ++ base_text);
+    defer c.deinit();
+    try testing.expectEqual(sys.Level.debug, c.log_level.?);
+    try testing.expectEqual(before, sys.level);
 }
 
 test "health and policy are separate: an UP excluded server stays excluded, a DOWN one is not replaced by it" {
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
-    var gen: u64 = 1;
     var r = Reply{};
-    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &gen, &r));
-    // A late check result for server 0 (now assign=off) says UP: still
-    // excluded. One for server 1 says DOWN: selection fails open within the
-    // policy, never to the excluded server.
+    try testing.expectEqual(Verdict.applied, fx.submitText(policy_b, &r));
     fx.groups[0].setUp(0, true);
     fx.groups[0].setUp(1, false);
     try testing.expectEqual(@as(u16, 1), try fx.picks(0));
@@ -494,43 +549,95 @@ test "a comment or a moved line is not a shape change" {
     var fx: Fixture = undefined;
     try fx.init();
     defer fx.deinit();
-    var gen: u64 = 1;
     var r = Reply{};
-    try testing.expectEqual(Verdict.unchanged, fx.submitText("# a comment\n\n" ++ base_text, &gen, &r));
+    try testing.expectEqual(Verdict.unchanged, fx.submitText("# a comment\n\n" ++ base_text, &r));
 }
 
-test "a worker copying while policies are published sees one whole policy or the other" {
-    var servers: [8]config.Server = undefined;
-    var states: [8]upstream.ServerState = undefined;
-    for (&servers, &states, 0..) |*sv, *st, i| {
-        sv.* = .{ .addr = .{ .family = 2, .port = @intCast(1000 + i) }, .gid = @intCast(i), .weight = 1 };
-        st.* = .{};
-    }
-    var g = upstream.Group{ .servers = &servers, .state = &states, .balance = .round_robin };
-    g.initPolicy();
-    var a: [8]config.Server = servers;
-    var b: [8]config.Server = servers;
+fn fourServers(buf: *[4]config.Server) void {
+    for (buf, 0..) |*sv, i| sv.* = .{ .addr = .{ .family = 2, .port = @intCast(1000 + i) }, .gid = @intCast(i) };
+}
+
+test "the writer never overwrites a slot a reader holds, and the reader never waits" {
+    var servers: [4]config.Server = undefined;
+    fourServers(&servers);
+    var pol = try upstream.Policy.init(testing.allocator, &servers);
+    defer testing.allocator.free(pol.slots[0].ptr[0 .. 2 * servers.len]);
+    const held = pol.acquire(); // generation 1, a worker paused mid-copy
+    var next = servers;
+    next[0].weight = 5;
+    try testing.expectEqual(@as(u64, 2), try pol.publish(&next));
+    next[0].weight = 6;
+    try testing.expectError(error.SlotBusy, pol.publish(&next));
+    try testing.expectEqual(@as(u16, 1), held.weights[0]);
+    const fresh = pol.acquire(); // not blocked by the held one
+    try testing.expectEqual(@as(u64, 2), fresh.generation);
+    try testing.expectEqual(@as(u16, 5), fresh.weights[0]);
+    pol.release(fresh);
+    pol.release(held);
+    try testing.expectEqual(@as(u64, 3), try pol.publish(&next));
+}
+
+test "every listener a reader copies under one acquisition comes from the same publication" {
+    var servers: [4]config.Server = undefined;
+    fourServers(&servers);
+    var pol = try upstream.Policy.init(testing.allocator, &servers);
+    defer testing.allocator.free(pol.slots[0].ptr[0 .. 2 * servers.len]);
+    var a = servers;
+    var b = servers;
     for (&b) |*sv| sv.weight = 7;
     const Writer = struct {
-        fn run(grp: *upstream.Group, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool)) void {
-            var gen: u64 = 1;
-            while (!done.load(.acquire)) {
-                gen += 1;
-                grp.publishPolicy(if (gen & 1 == 0) pb else pa, gen);
+        fn run(p: *upstream.Policy, pa: []const config.Server, pb: []const config.Server, done: *std.atomic.Value(bool), n: *u64) void {
+            var i: u64 = 0;
+            while (!done.load(.acquire)) : (i += 1) {
+                _ = p.publish(if (i & 1 == 0) pb else pa) catch continue;
+                n.* += 1;
             }
         }
     };
     var done = std.atomic.Value(bool).init(false);
-    const t = try std.Thread.spawn(.{}, Writer.run, .{ &g, &a, &b, &done });
-    var copy: [8]u16 = undefined;
+    var published: u64 = 0;
+    const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &a, &b, &done, &published });
     var mixed: usize = 0;
     for (0..200_000) |_| {
-        g.copyPolicy(&copy);
-        for (copy[1..]) |w| {
-            if (w != copy[0]) mixed += 1;
-        }
+        const r = pol.acquire();
+        // listener 0 is gid 0..1, listener 1 is gid 2..3
+        const l0 = r.weights[0..2];
+        const l1 = r.weights[2..4];
+        if (l0[0] != l0[1] or l1[0] != l1[1] or l0[0] != l1[0]) mixed += 1;
+        pol.release(r);
     }
     done.store(true, .release);
     t.join();
     try testing.expectEqual(@as(usize, 0), mixed);
+    try testing.expect(published > 0);
+}
+
+test "an update leaves an unrelated listener's round robin where it was, and rebuilds a changed hash table" {
+    var servers: [4]config.Server = undefined;
+    fourServers(&servers);
+    var pol = try upstream.Policy.init(testing.allocator, &servers);
+    defer testing.allocator.free(pol.slots[0].ptr[0 .. 2 * servers.len]);
+    var states: [4]upstream.ServerState = @splat(.{});
+    var hashed = upstream.Group{ .servers = servers[0..2], .state = states[0..2], .balance = .hash, .policy = &pol, .first_gid = 0 };
+    var rr = upstream.Group{ .servers = servers[2..4], .state = states[2..4], .balance = .round_robin, .policy = &pol, .first_gid = 2 };
+    var hs: upstream.Selector = .{};
+    try hs.init(&hashed);
+    defer hs.deinit();
+    var rs: upstream.Selector = .{};
+    try rs.init(&rr);
+    defer rs.deinit();
+    var rng = pool.Rng.init(3);
+    var seq: [6]u16 = undefined;
+    for (seq[0..3]) |*x| x.* = rs.pick(&rng, 0, upstream.NO_SERVER).?;
+    var to_1: usize = 0;
+    for (0..2048) |k| to_1 += @intFromBool(hs.pick(&rng, k, upstream.NO_SERVER).? == 1);
+    var next = servers;
+    next[1].weight = 200; // the hash listener only
+    _ = try pol.publish(&next);
+    for (seq[3..]) |*x| x.* = rs.pick(&rng, 0, upstream.NO_SERVER).?;
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 0, 1, 0, 1 }, &seq);
+    var after_1: usize = 0;
+    for (0..2048) |k| after_1 += @intFromBool(hs.pick(&rng, k, upstream.NO_SERVER).? == 1);
+    try testing.expect(to_1 > 700 and to_1 < 1350);
+    try testing.expect(after_1 > 2000);
 }

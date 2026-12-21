@@ -258,8 +258,8 @@ pub const Config = struct {
     /// through which `zl4 --update` submits a routing-policy update. Empty:
     /// no update path, as before.
     policy_socket: []const u8 = "",
-    /// The level the file's `log` directive set; null without one. Read at
-    /// the start only.
+    /// The level the file's `log` directive asks for; null without one.
+    /// Applied by the start only, never by parsing.
     log_level: ?sys.Level = null,
     /// The `cell` blocks as written, then, after `plan.compile`, the run's
     /// cells: each declared one, and the implicit `default` when a listener
@@ -508,7 +508,10 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             if (val.len == 0 or val.len >= 108 or val[0] != '/') return error.BadValue;
             cfg.policy_socket = try alloc.dupe(u8, val);
         } else if (std.mem.eql(u8, tok, "log")) {
-            sys.level = if (std.mem.eql(u8, val, "debug"))
+            // Recorded, never applied here: a policy update parses a
+            // candidate on a serving process, whose workers read the level
+            // (#179). The start applies it (main.zig).
+            cfg.log_level = if (std.mem.eql(u8, val, "debug"))
                 .debug
             else if (std.mem.eql(u8, val, "info"))
                 .info
@@ -516,7 +519,6 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
                 .warn
             else
                 .err;
-            cfg.log_level = sys.level;
         } else {
             sys.err("unknown directive '{s}' near line {d}", .{ tok, lx.line });
             return error.BadSyntax;

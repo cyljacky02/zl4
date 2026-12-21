@@ -67,6 +67,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     var workers_override: u32 = 0;
     var evidence_dir: ?[]const u8 = null;
     var update_socket: ?[]const u8 = null;
+    var workers_given = false;
 
     var args = std.process.Args.Iterator.init(init.args);
     _ = args.skip(); // argv[0]
@@ -102,6 +103,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             };
         } else if (eq(a, "-w") or eq(a, "--workers")) {
             const v = args.next() orelse return 2;
+            workers_given = true;
             workers_override = std.fmt.parseInt(u32, v, 10) catch {
                 sys.err("bad worker count", .{});
                 return 2;
@@ -111,6 +113,14 @@ pub fn main(init: std.process.Init.Minimal) u8 {
             sys.writeAll(2, USAGE);
             return 2;
         }
+    }
+
+    // `--update` submits a file to a running zl4; `-t`, `-w` and
+    // `--evidence-dir` are a start's. Together they are refused, in any
+    // order, before anything is read or sent (#179).
+    if (update_socket != null and (test_only or workers_given or evidence_dir != null)) {
+        sys.err("--update submits the -c file to a running zl4 and cannot be combined with -t, -w or --evidence-dir; nothing was submitted. To check a file alone, run -t without --update", .{});
+        return 2;
     }
 
     const text = readFile(gpa, path) catch {
@@ -126,6 +136,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     };
     defer cfg.deinit();
     // Command line wins over the file's `log` directive.
+    if (cfg.log_level) |l| sys.level = l;
     if (verbose) sys.level = .debug;
     if (workers_override != 0) cfg.workers = workers_override;
     g_workers_override = workers_override;
