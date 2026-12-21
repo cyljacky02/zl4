@@ -73,9 +73,14 @@ Cases (one JSON row each):
                           reply reaches the B client on its tuple; then B and
                           A again, each serving.
 
-Prints one JSON row with --case. Verdict pass only if every check passed.
+Prints one JSON row with --case. Verdict pass only if every check passed and
+no observer thread (peer, check target, helper) died of an exception: that
+makes the row an error (`--fault peer_thread_error` is its negative control,
+on rollback_late). A UDP peer's thread ends quietly only when the driver
+withdraws the peer (`outage`).
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -188,26 +193,49 @@ class UdpBackend(threading.Thread):
         self.s.bind((H, port))
         self.port = port
         self.receipts = []  # (upstream tuple, payload) as this peer saw it
+        self.withdrawn = threading.Event()
 
     def run(self):
+        """Serves until `outage` withdraws the peer. A datagram always has a
+        sender, an empty one too; a receive that returns no sender is the
+        receive ended by shutdown(). The thread ends quietly only for the
+        withdrawal it was asked for: any other end, or any error, raises (and
+        fails the row closed, see OBSERVER_ERRORS)."""
         while True:
             try:
                 d, a = self.s.recvfrom(65536)
+                if a is None:
+                    if self.withdrawn.is_set():
+                        return
+                    raise RuntimeError(f'peer {self.name}: receive ended without a withdrawal')
+                self.seen += 1
+                self.receipts.append((f'{a[0]}:{a[1]}', d))
+                self.answer(d, a)
             except OSError:
-                return
-            self.seen += 1
-            self.receipts.append((f'{a[0]}:{a[1]}', d))
-            self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
+                if self.withdrawn.is_set():  # the socket went away under a withdrawal
+                    return
+                raise
+
+    def answer(self, d, a):
+        self.s.sendto(f'{self.name}|{a[0]}:{a[1]}|'.encode() + d, a)
 
     def outage(self):
-        # Wake the blocked receive first: a socket a thread still waits on
-        # stays bound after close().
+        """Deliberate withdrawal: declared first, then the blocked receive is
+        woken (a socket a thread still waits on stays bound after close()),
+        and the thread must have ended."""
+        self.withdrawn.set()
         try:
             self.s.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+        except OSError as e:
+            # Linux answers ENOTCONN for an unconnected UDP socket and still
+            # marks it shut down and wakes its receiver; anything else is not
+            # a withdrawal.
+            if e.errno != errno.ENOTCONN:
+                raise
         self.s.close()
         self.join(2)
+        if self.is_alive():
+            raise RuntimeError(f'peer {self.name} still running 2 s after its withdrawal')
 
 
 class CheckTarget(threading.Thread):
@@ -1151,20 +1179,13 @@ class BarrierUdpBackend(UdpBackend):
         super().__init__(name, port)
         self.got, self.release = threading.Event(), threading.Event()
 
-    def run(self):
-        while True:
-            try:
-                d, a = self.s.recvfrom(65536)
-            except OSError:
-                return
-            self.seen += 1
-            self.receipts.append((f'{a[0]}:{a[1]}', d))
+    def answer(self, d, a):
+        if d.startswith(b'hold:'):
+            self.got.set()
             msg = f'{self.name}|{a[0]}:{a[1]}|'.encode() + d
-            if d.startswith(b'hold:'):
-                self.got.set()
-                threading.Thread(target=self.answer_later, args=(msg, a), daemon=True).start()
-            else:
-                self.s.sendto(msg, a)
+            threading.Thread(target=self.answer_later, args=(msg, a), daemon=True).start()
+        else:
+            super().answer(d, a)
 
     def answer_later(self, msg, a):
         if self.release.wait(15):
