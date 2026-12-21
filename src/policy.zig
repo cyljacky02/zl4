@@ -441,7 +441,7 @@ test "unsupported live changes are rejected with the first difference, publishin
         .{ .text = replaced("workers 1", "workers 2"), .says = "workers differs" },
         .{ .text = replaced("listen udp 127.0.0.1:7002 {\n  balance round_robin", "listen udp 127.0.0.1:7002 {\n  balance hash"), .says = "listeners[1].balance differs" },
         .{ .text = base_text ++ "\nlisten udp 127.0.0.1:7009 {\n  server 127.0.0.1:9109\n}\n", .says = "listeners (count 2 -> 3)" },
-        .{ .text = replaced("  server 127.0.0.1:9101\n", ""), .says = "listeners[1].servers (count 2 -> 1)" },
+        .{ .text = replaced("  server 127.0.0.1:9102 assign=off\n", ""), .says = "listeners[1].servers (count 2 -> 1)" },
         .{ .text = replaced("workers 1", "workers 1\nlog debug"), .says = "log_level differs" },
         .{ .text = base_text[0 .. base_text.len - 20], .says = "does not parse" },
         .{ .text = replaced("127.0.0.1:9101", "127.0.0.1:9101 assign=off"), .says = "the plan refused" },
