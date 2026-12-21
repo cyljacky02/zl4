@@ -283,7 +283,10 @@ def launch(root, name, text, strace_args=(), preexec_fn=None):
     d = Path(root) / name
     d.mkdir()
     px = pw.Proxy(EXE, d, text)
-    px.launch(trace=TRACE, strace_args=strace_args, preexec_fn=preexec_fn)
+    # strace injects only into traced syscalls (a ppoll left untraced was
+    # never faulted: the first #178 follow-up RED was void for that reason).
+    trace = TRACE + ',ppoll' if any('inject=ppoll' in a for a in strace_args) else TRACE
+    px.launch(trace=trace, strace_args=strace_args, preexec_fn=preexec_fn)
     px.t0 = time.monotonic()
     return px
 
