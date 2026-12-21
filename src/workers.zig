@@ -1011,11 +1011,43 @@ fn exhaustedDescriptorsLeaveOneWorkerServing() !void {
     try sys.posix.setrlimit(.NOFILE, original);
     var output: [2048]u8 = undefined;
     if (wrk.evidence_enabled) {
-        _ = try logs.read(&output);
-        // Under this limit an evidence build's init opens more descriptors,
-        // so neither worker initializes: no worker, rather than a refused
-        // partial start (which `plan.membership` would also refuse).
-        try std.testing.expectError(error.NoWorkers, result);
+        const text = try logs.read(&output);
+        // Under this limit an evidence build's init opens more descriptors
+        // than are left, so at least one worker fails it. Which outcome
+        // follows is a race between the two threads, not a policy: a worker
+        // that fails closes what its init opened, and the other may then
+        // open its ring in the room just freed (observed: the failed worker
+        // closes fd 10, the survivor's io_uring_setup returns 10). Either way
+        // the start is refused before anything serves, and the refusal must
+        // match what actually staged: no worker initialized (NoWorkers), or
+        // one of two did and `plan.membership` refused the partial start.
+        // Success, or any other error, fails.
+        try std.testing.expect(std.mem.find(u8, text, "failed to start") == null);
+        try std.testing.expect(std.mem.find(u8, text, "thread spawn failed") == null);
+        var failed: usize = 0;
+        if (std.mem.find(u8, text, "[error] worker 0: ") != null) failed += 1;
+        if (std.mem.find(u8, text, "[error] worker 1: ") != null) failed += 1;
+        const refused_partial = "1 of 2 configured workers initialized (2 started), and this plan needs every worker it configured";
+        const released_staged = "start refused before serving: 1 staged worker(s) released their sockets";
+        if (result) |owned| {
+            _ = owned.finish();
+            return error.TestUnexpectedStart;
+        } else |e| switch (e) {
+            error.NoWorkers => {
+                try std.testing.expectEqual(@as(usize, 2), failed);
+                try std.testing.expect(std.mem.find(u8, text, "configured workers initialized") == null);
+                try std.testing.expect(std.mem.find(u8, text, "start refused before serving") == null);
+            },
+            error.PartialStartRefused => {
+                try std.testing.expectEqual(@as(usize, 1), failed);
+                try std.testing.expect(std.mem.find(u8, text, refused_partial) != null);
+                try std.testing.expect(std.mem.find(u8, text, released_staged) != null);
+            },
+            else => return e,
+        }
+        // Never activated: no partial-start warning, and no worker looped.
+        try std.testing.expect(std.mem.find(u8, text, "partial start:") == null);
+        for (fixture.shared.stats) |*stats| try std.testing.expectEqual(@as(u64, 0), stats.loop_iterations.get());
     } else {
         const owned = try result;
         var finished = false;
