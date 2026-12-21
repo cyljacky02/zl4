@@ -831,6 +831,43 @@ A worker whose ring becomes unusable stops the whole proxy: the other workers
 drain as for a signal, and the process then exits 1, not 0. Under systemd that
 is `Restart=on-failure` with `RestartPreventExitStatus=2`.
 
+### Required facilities at startup (#177)
+
+What the configuration asks for must work before zl4 serves, or the start is
+refused with status 1 and an `[error]` line that names the facility and the
+errno:
+
+- the stop signals (`signalfd`);
+- `stats`: its socket and the memory for the largest document it can render,
+  had before any worker is staged. A taken, privileged or absent address
+  refuses the start; it is never "stats endpoint disabled";
+- `health`: the checker's memory, had before any worker is staged, and its
+  thread;
+- the stats endpoint's thread;
+- the listening sockets' required options: `SO_REUSEADDR`, `SO_REUSEPORT`,
+  dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs
+  `CAP_NET_ADMIN` or `CAP_NET_RAW` in the network namespace) and wildcard
+  UDP's packet info.
+
+A refusal after the workers are staged releases them unserved (see
+"Shared-nothing workers"), joins the auxiliary threads and closes what they
+had. The auxiliary threads start gated: no probe is sent and no scrape is
+answered before activation, which also logs `stats endpoint on`.
+
+Listener tuning is best-effort: `rcvbuf`, `sndbuf`, `nodelay`,
+`defer_accept`, `fastopen` and `notsent_lowat`. A refused one is one named
+warning, for example ``listen tcp 127.0.0.1:80: `fastopen 16` not applied:
+setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
+(best-effort tuning)``, and the socket serves without it.
+
+What #177 does not change: the partial-start policy for workers that fail to
+start (described under "Shared-nothing workers"; one serving worker
+suffices outside evidence builds and `reuseport_steer cpu`), and what
+staging hides. The kernel still completes TCP handshakes and queues
+datagrams on a staged listener and on the bound stats socket before
+activation; a refused start resets them. A single activation decision and
+the ingress guarantee around it are #178's.
+
 ---
 
 ## Kernel requirements

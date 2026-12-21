@@ -1006,34 +1006,50 @@ pub const Server = struct {
     /// every later scrape and kept the process from exiting after SIGTERM
     /// (#109).
     client_timeout_ms: u32 = 2000,
+    /// The exposition storage `open` mapped when the document outgrows
+    /// `fixed_body` (#181's per-cell series); empty otherwise.
+    mapped: []align(sys.page_size) u8 = &.{},
 
-    /// Binds and listens on `addr`, on the caller's thread, so `main` can
-    /// order it before the control check slots (#171). On failure the
-    /// endpoint is disabled and `fd` stays -1.
-    pub fn bind(self: *Server) void {
-        self.fd = sys.makeListener(self.addr, .{
+    /// Bytes `serve` keeps on its own stack for the document.
+    const fixed_body = 64 * 1024;
+
+    /// Everything the endpoint needs, acquired on the caller's thread before
+    /// anything serves (#177): the listening socket, bound before the
+    /// control check slots (#171), and the storage for the largest document
+    /// `reg` can render. A configured endpoint that cannot have either is a
+    /// refused start, never a run without metrics. On error nothing is held,
+    /// and the log has said which and why.
+    pub fn open(self: *Server) (sys.Error || error{OutOfMemory})!void {
+        var b: [64]u8 = undefined;
+        const want = self.reg.bodyBytes();
+        if (want > fixed_body) {
+            self.mapped = sys.mapAnon(want) catch {
+                sys.err("stats endpoint {s}: no memory for a {d}-byte exposition; not opened", .{ self.addr.str(&b), want });
+                return error.OutOfMemory;
+            };
+        }
+        errdefer self.close();
+        self.fd = try sys.makeListener(self.addr, .{
+            .name = "stats endpoint",
             .stream = true,
             .backlog = 16,
             .reuseport = false,
             .nodelay = true,
-        }) catch {
-            sys.err("stats endpoint disabled: cannot bind", .{});
-            return;
-        };
-        var addr_buf: [64]u8 = undefined;
-        sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+        });
     }
 
+    /// Release what `open` acquired, once nothing serves on it. Repeatable.
     pub fn close(self: *Server) void {
-        if (self.fd < 0) return;
-        sys.closeFd(self.fd);
+        if (self.fd >= 0) sys.closeFd(self.fd);
         self.fd = -1;
+        if (self.mapped.len > 0) sys.unmap(self.mapped);
+        self.mapped = &.{};
     }
 
-    /// Serves the endpoint `bind` opened until `stop` is set, then closes it.
+    /// Serves the endpoint `open` acquired until `stop` is set. The owner
+    /// closes it after joining this thread.
     pub fn run(self: *Server) void {
         if (self.fd < 0) return;
-        defer self.close();
         self.serve();
     }
 
@@ -1049,20 +1065,11 @@ pub const Server = struct {
     /// after a descriptor is free again; the log says once per episode that
     /// accepts are refused and when they work again.
     fn serve(self: *Server) void {
-        var fixed: [64 * 1024]u8 = undefined;
-        var body: []u8 = &fixed;
+        var fixed: [fixed_body]u8 = undefined;
+        // Do not rely on mapAnon's huge-page rounding to hide a short
+        // estimate of the exposition size.
         const want = self.reg.bodyBytes();
-        var mapped: []align(sys.page_size) u8 = &.{};
-        if (want > fixed.len) {
-            mapped = sys.mapAnon(want) catch {
-                sys.err("stats endpoint disabled: no memory for a {d}-byte exposition", .{want});
-                return;
-            };
-            // Do not rely on mapAnon's huge-page rounding to hide a
-            // short estimate of the exposition size.
-            body = mapped[0..want];
-        }
-        defer if (mapped.len > 0) sys.unmap(mapped);
+        const body: []u8 = if (self.mapped.len > 0) self.mapped[0..@min(want, self.mapped.len)] else &fixed;
         var head: [256]u8 = undefined;
         var pause_ms: u32 = 0;
         var refused: u64 = 0;
@@ -1314,7 +1321,7 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     var stop = std.atomic.Value(bool).init(false);
     var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 100 };
 
-    // A loopback listener on a free port, where `run` would bind `addr`.
+    // A loopback listener on a free port, where `open` would bind `addr`.
     const ok = linux.E.SUCCESS;
     const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     try std.testing.expectEqual(ok, linux.errno(lrc));

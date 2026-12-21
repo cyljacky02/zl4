@@ -309,30 +309,51 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         return e;
     };
     defer held_control.close();
+    // Every allocation the metrics document needs (#181, #182), made before
+    // anything is staged: one that fails refuses the start with nothing to
+    // release but the claims.
     const cells = try listenerCells(gpa, run_plan);
+    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
+    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
+    const registry = metrics.Registry{
+        .workers = stats,
+        .start_ms = sys.nowMs(),
+        .cells = cells,
+        .groups = shared.groups,
+        .budgets = &shared.budgets,
+        .cell_names = cell_names,
+        .control = held_control.pools,
+    };
     if (wrk.evidence_enabled)
         sys.info("evidence: schema=1 events_per_worker={d} directory={s}; partial worker/cancel coverage, serialized at worker exit", .{ wrk.evidence_capacity, evidence_dir.? });
     sys.info("{s}: {d} workers, {d} x {d}B buffers per worker, max {d} conns, nofile={d}", .{
         VERSION, nworkers, cfg.buffers, cfg.buffer_size, cfg.max_conns, nofile,
     });
 
+    // --- auxiliaries (#177) -------------------------------------------------
+    // What the configuration asks for besides the workers and the stop
+    // signals is required: the health checker's allocations and the stats
+    // endpoint's socket and storage are had here, before any worker is
+    // staged, or the start is refused, naming which and why. The stats port
+    // is bound before any check slot, with the plan's listeners, so a slot's
+    // bind(0) cannot take it (#171).
+    var aux = Auxiliaries{
+        .checker = .{ .shared = &shared, .control = &held_control },
+        .stats = .{ .reg = &registry, .addr = cfg.stats orelse .{}, .stop = &g_stop },
+        .stop = &g_stop,
+    };
+    // A refusal here returns with the inherited sockets untouched: no worker
+    // has taken a reference yet and nothing here sets an option on them. The
+    // caller's `defer inherited.release()` closes the run's own descriptors,
+    // a close and never a shutdown, so the holder's listeners keep serving.
+    try aux.prepare(cfg);
+
     // Staged, not serving: a start refused here has relayed nothing (#176).
-    // Nothing between here and the shutdown below can fail: the workers and
-    // the auxiliaries borrow this frame until that sequence has joined them.
     const owned_workers = worker_set.Workers.stage(gpa, &shared) catch |e| {
+        aux.abandon();
         inherited.release();
         return e;
     };
-    // The stats endpoint is bound here too, before any slot: the plan's
-    // listeners and stats port go first, so a slot's bind(0) cannot take one
-    // of them. A stats port another socket holds disables the endpoint, as
-    // it always did.
-    var stats_server = metrics.Server{
-        .reg = undefined,
-        .addr = cfg.stats orelse .{},
-        .stop = &g_stop,
-    };
-    if (cfg.stats != null) stats_server.bind();
     // Held from here to the stop: no worker serves yet, so Data has not
     // taken what is free. What cannot be held now is said, and the checker
     // asks for it again.
@@ -346,36 +367,22 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     inherited.release();
 
     // --- auxiliary threads --------------------------------------------------
-    var checker = health.Checker{ .shared = &shared, .control = &held_control };
-    const health_thread = std.Thread.spawn(
-        .{ .stack_size = 256 * 1024 },
-        health.Checker.run,
-        .{&checker},
-    ) catch null;
-
-    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
-    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
-    const registry = metrics.Registry{
-        .workers = stats,
-        .start_ms = sys.nowMs(),
-        .cells = cells,
-        .groups = shared.groups,
-        .budgets = &shared.budgets,
-        .cell_names = cell_names,
-        .control = held_control.pools,
+    // Started gated: they probe and answer nothing until activation. A
+    // thread that cannot be started refuses the start; the staged workers
+    // are then released unserved, on their own threads (#176), and whatever
+    // the auxiliaries had is closed and joined.
+    aux.spawn() catch |e| {
+        _ = owned_workers.finish();
+        aux.abandon();
+        return e;
     };
-    stats_server.reg = &registry;
-    const stats_thread = if (stats_server.fd >= 0)
-        std.Thread.spawn(.{ .stack_size = 256 * 1024 }, metrics.Server.run, .{&stats_server}) catch blk: {
-            sys.err("stats endpoint disabled: no thread to serve it", .{});
-            stats_server.close();
-            break :blk null;
-        }
-    else
-        null;
 
     // --- activation ---------------------------------------------------------
-    // The workers serve from here, and say how many of the configured do.
+    // Nothing between here and the shutdown below can fail: the workers and
+    // the auxiliaries borrow this frame until that sequence has joined them.
+    // Metrics answer and checks begin, then the workers serve and say how
+    // many of the configured do.
+    aux.activate();
     owned_workers.activate();
 
     // --- wait for a signal --------------------------------------------------
@@ -383,8 +390,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     sys.info("shutting down", .{});
     owned_workers.stopAndJoin();
-    if (health_thread) |h| h.join();
-    if (stats_thread) |s| s.join();
+    aux.join();
     const completion = owned_workers.finish();
 
     metrics.logFinalCounters(&registry);
@@ -398,6 +404,103 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // memory instead of releasing it: not a clean stop either (#189).
     if (completion.unsettled > 0) return error.WorkerUnsettled;
 }
+
+/// The health checker and the stats endpoint, when the configuration asks
+/// for them (#177). Each one asked for is required: `prepare` acquires what
+/// can fail before any worker is staged, `spawn` starts their threads gated,
+/// and only `activate` lets them probe and answer. A start refused at any
+/// step calls `abandon`, which joins what was started and releases what was
+/// acquired. `self` must not move once `spawn` was called.
+const Auxiliaries = struct {
+    checker: health.Checker,
+    stats: metrics.Server,
+    stop: *const std.atomic.Value(bool),
+    gate: std.atomic.Value(Gate) = .init(.closed),
+    health_thread: ?std.Thread = null,
+    stats_thread: ?std.Thread = null,
+
+    const Gate = enum(u8) { closed, open, abandoned };
+
+    fn prepare(self: *Auxiliaries, cfg: *const config.Config) !void {
+        errdefer self.abandon();
+        const checked = health.Checker.checkedTargets(cfg);
+        if (checked > 0) self.checker.prepare() catch |e| {
+            sys.err("health checker: `health` asks for active checks of {d} server(s), and the checker could not be prepared ({s}), so the start is refused before anything is staged", .{ checked, @errorName(e) });
+            return e;
+        };
+        if (cfg.stats) |addr| {
+            var b: [64]u8 = undefined;
+            self.stats.open() catch |e| {
+                sys.err("stats {s} is configured and its endpoint could not be opened (above), so the start is refused before anything is staged", .{addr.str(&b)});
+                return e;
+            };
+        }
+    }
+
+    fn spawn(self: *Auxiliaries) !void {
+        const cfg = self.checker.shared.cfg;
+        var b: [64]u8 = undefined;
+        if (self.checker.targets.len > 0) {
+            self.health_thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, healthMain, .{self}) catch |e| {
+                sys.err("health checker: its thread could not be started ({s}); `health` asks for active checks of {d} server(s), so the start is refused before anything served", .{ @errorName(e), self.checker.targets.len });
+                return e;
+            };
+        }
+        if (cfg.stats) |addr| {
+            self.stats_thread = std.Thread.spawn(.{ .stack_size = 256 * 1024 }, statsMain, .{self}) catch |e| {
+                sys.err("stats endpoint {s}: its thread could not be started ({s}); `stats` asks for metrics, so the start is refused before anything served", .{ addr.str(&b), @errorName(e) });
+                return e;
+            };
+        }
+    }
+
+    fn activate(self: *Auxiliaries) void {
+        self.gate.store(.open, .release);
+        if (self.checker.shared.cfg.stats) |addr| {
+            var b: [64]u8 = undefined;
+            sys.info("stats endpoint on http://{s}/metrics", .{addr.str(&b)});
+        }
+    }
+
+    /// A start refused: nothing served. Joins and releases. Repeatable.
+    fn abandon(self: *Auxiliaries) void {
+        const held = self.stats.fd >= 0 or self.health_thread != null or self.stats_thread != null;
+        self.gate.store(.abandoned, .release);
+        self.join();
+        if (held) sys.info("start refused: the auxiliaries it had acquired are joined and closed; none served", .{});
+    }
+
+    /// After the stop flag is set or the gate abandoned: join, then release.
+    fn join(self: *Auxiliaries) void {
+        if (self.health_thread) |t| t.join();
+        if (self.stats_thread) |t| t.join();
+        self.health_thread = null;
+        self.stats_thread = null;
+        self.stats.close();
+        self.checker.release();
+    }
+
+    /// True once the gate opens; false when the start is abandoned or the
+    /// run stops first.
+    fn awaitActivation(self: *Auxiliaries) bool {
+        while (true) {
+            switch (self.gate.load(.acquire)) {
+                .open => return true,
+                .abandoned => return false,
+                .closed => if (self.stop.load(.acquire)) return false,
+            }
+            sys.sleepMs(2);
+        }
+    }
+
+    fn healthMain(self: *Auxiliaries) void {
+        if (self.awaitActivation()) self.checker.run();
+    }
+
+    fn statsMain(self: *Auxiliaries) void {
+        if (self.awaitActivation()) self.stats.run();
+    }
+};
 
 const Admitted = struct { claims: claim.Claims, nofile: u64 };
 
