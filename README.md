@@ -1062,7 +1062,9 @@ setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
 `rcvbuf`, `sndbuf` and (TCP) `notsent_lowat` are also asked on each flow's
 upstream socket, the same way; an adjustment or refusal there is named once
 per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
-per flow.
+per flow. "Once per run" is six process-wide atomic flags in `src/sys.zig`,
+an adjusted and a refused flag per knob, set by whichever worker meets the
+deviation first; ADR-0002 records them.
 
 What #177 does not change: what staging hides. The kernel still completes
 TCP handshakes and queues datagrams on a staged listener and on the bound
