@@ -3,6 +3,35 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-21: service contracts and comparison scope for #167
+
+These are requirements for the candidate, not claims about what a build
+already supports.
+
+- **UDP (#162, #173, #187).** Never deliver to a different recipient. Refuse
+  service when ownership cannot be established. Keep existing opaque flows
+  pinned; a DOWN observation alone does not authorize movement. Only an
+  explicit policy for a replaceable service may allow a move. Do not replay
+  work of uncertain execution. Reopen the supported envelope only with a
+  separately approved end-to-end lifetime and resource contract or a
+  verifiable identity supplied by cooperating peers.
+- **Startup and stop (#151, #166, #177–180, #191).** Configured health and
+  stats, signal handling and required socket semantics must work before
+  serving. Only named best-effort tuning may degrade, with a diagnostic.
+  Require full membership for plans relying on fixed capacity; retain
+  explicit partial-start reporting for other eligible plans. Keep the
+  cooperative endpoint claim. Keep the serving group stable for supported
+  policy updates. Bound unsuccessful stop independently of worker grace;
+  the process deadline is not set here. Reopen for an explicit degraded
+  mode, a stronger deployment fence or a different availability contract.
+- **Evidence (#184–185, #193).** Authorize one new predeclared local
+  comparison on existing lab resources: direct retention, socket tuning
+  and bounded detachment, plus a separate matched comparison of one and
+  two processes using the existing binary. Preserve the previous verdict.
+  No new engine, supervisor framework or shipping default is selected.
+  Reopen selection on matched peer and total-cost evidence. A release
+  workflow run still needs separate authorization on a frozen candidate.
+
 ## 2026-12-18: `proxy_protocol` is refused on a UDP listener
 
 - **Decision.** zl4 does not start when a `listen udp` block sets

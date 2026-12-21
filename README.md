@@ -261,16 +261,19 @@ The resources are reported on three lines, kept separate:
   `stats_listener` and `probe_targets` describe configured auxiliary demand,
   not open sockets or a reservation.
 - `resources acquired:` comes from a start only; `-t` says `none`. It reports
-  the running workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
+  the staged workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
   the descriptors open and free, and the namespace's automatic port range.
-  The descriptor snapshot precedes the stats listener and health probes.
+  The snapshot follows listener setup, the configured stats bind attempt
+  and acquisition of funded check slots. It precedes ordinary probes and
+  worker activation. It is not a readiness signal.
   If `/proc/self/fd` cannot be read, both counts are `unknown` and
   `descriptor_ceiling=limit_only`: only `RLIMIT_NOFILE` constrains the
   descriptor part of the calculation. The figures `tcp_relays_at_most`
   (two descriptors each) and `udp_sessions_at_most` (one descriptor and one
   source port each) are separate ceilings, not simultaneously available
   capacity. A warning follows when one is below the number of slots.
-  Other programs can still take source ports, so none is reserved.
+  Only acquired Control check slots hold ports for funded checks. Other
+  programs can still take unclaimed source ports.
 
 ---
 
