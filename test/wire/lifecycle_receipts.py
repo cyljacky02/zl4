@@ -39,6 +39,16 @@ Cases:
   log_err_partial     `log err`, worker 1's thread refused (strace inject):
                       `partial start` and `1/2 workers running` are written,
                       and the one worker relays.
+  upstream_tuning     `log err`, `rcvbuf`/`sndbuf` 3g on a TCP and a UDP
+                      listener and `notsent_lowat` 3g on the TCP one: every
+                      flow relays, every such setsockopt the kernel sees
+                      (strace) asks 2147483647, never a wrapped int, upstream
+                      sockets included; each upstream adjustment is named
+                      once per run however many flows; SIGTERM exits 0.
+  upstream_refused    `log err`, in-range `rcvbuf`/`sndbuf`/`notsent_lowat`
+                      on a TCP listener; after startup every setsockopt is
+                      refused (strace inject): every flow still relays, and
+                      each refused upstream knob is named once, not per flow.
 """
 import argparse, fcntl, hashlib, json, os, platform, re, select, signal, socket as s, subprocess as sp, sys, termios, struct, threading, time
 from pathlib import Path as P
@@ -51,7 +61,8 @@ T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
 CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial',
          'overflow_pipe', 'overflow_socket', 'control_pipe', 'control_socket', 'partial_init_stalled', 'statx_refused', 'reopen_refused',
-         'first_scrape_counts']
+         'first_scrape_counts', 'upstream_tuning', 'upstream_refused']
+U_PORT, UB_PORT = 24996, 24997
 
 
 class Backend:
@@ -828,6 +839,126 @@ def case_first_scrape_counts(exe, root):
         return obs, checks
     finally:
         px.close()
+
+
+class UdpEcho:
+    """Answers each datagram with `B:<payload>` and records it."""
+
+    def __init__(self, port):
+        self.seen = []
+        self.s = s.socket(s.AF_INET, s.SOCK_DGRAM)
+        self.s.bind((H, port))
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def run(self):
+        while True:
+            try:
+                d, peer = self.s.recvfrom(2048)
+            except OSError:
+                return
+            self.seen.append(d.decode())
+            self.s.sendto(b'B:' + d, peer)
+
+
+def udp_trip(tag, timeout=1.0):
+    """One datagram from a fresh source port (a new flow), and its reply."""
+    with s.socket(s.AF_INET, s.SOCK_DGRAM) as c:
+        c.settimeout(timeout)
+        try:
+            c.sendto(tag.encode(), (H, U_PORT))
+            return c.recv(2048).decode()
+        except OSError as e:
+            return f'error:{type(e).__name__}'
+
+
+TUNED = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (SO_RCVBUF|SO_SNDBUF|TCP_NOTSENT_LOWAT), \[(-?\d+)\], 4\) = (-?\d+)')
+
+
+def case_upstream_tuning(exe, root):
+    """Tuning above setsockopt's int on listeners and upstream sockets."""
+    a, b = Backend('A', A_PORT), UdpEcho(UB_PORT)
+    text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
+            f'listen tcp {H}:{T} {{\n  rcvbuf 3g\n  sndbuf 3g\n  notsent_lowat 3g\n  server {H}:{A_PORT}\n}}\n'
+            f'listen udp {H}:{U_PORT} {{\n  rcvbuf 3g\n  sndbuf 3g\n  server {H}:{UB_PORT}\n}}\n')
+    log = root / 'trace-setsockopt.txt'
+    px = Proxy(exe, root, text, 'upstream_tuning', wrap=['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt'])
+    n = 3
+    try:
+        px.launch()
+        up = px.wait_serving(5)
+        tcp = [trip(f'tt{i}') for i in range(n)]
+        udp = [udp_trip(f'ut{i}') for i in range(n)]
+        try:
+            stop = stop_observed(px)
+        except RuntimeError as e:  # zl4 already gone, strace with it
+            stop = dict(exited_in_window=False, rc=px.p.poll(), stop_error=str(e))
+        px.drain()
+        out = px.text()
+    finally:
+        px.close()
+    calls = [m.groups() for m in map(TUNED.search, log.read_text().splitlines()) if m]
+    asked = {o: [int(v) for k, v, _ in calls if k == o] for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT')}
+    upstream = [l for l in out.splitlines() if l.startswith('[warn ] upstream sockets:')]
+    obs = dict(up=up, tcp=tcp, udp=udp, asked={k: sorted(set(v)) for k, v in asked.items()}, counts={k: len(v) for k, v in asked.items()},
+               refused=[c for c in calls if c[2] != '0'], upstream_lines=upstream, panic=[l for l in out.splitlines() if ' panic: ' in l][:1],
+               tail=out.splitlines()[-4:], **stop)
+    # Listener sockets: TCP 3 options, UDP 2; each TCP flow 3, each UDP flow 2.
+    want = dict(SO_RCVBUF=2 + 2 * n, SO_SNDBUF=2 + 2 * n, TCP_NOTSENT_LOWAT=1 + n)
+    checks = dict(relays_tcp=all(r == f'A:tt{i}' for i, r in enumerate(tcp)) and all(a.seen.count(f'tt{i}') == 1 for i in range(n)),
+                  relays_udp=all(r == f'B:ut{i}' for i, r in enumerate(udp)) and all(b.seen.count(f'ut{i}') == 1 for i in range(n)),
+                  every_flow_asked=all(obs['counts'][k] >= v for k, v in want.items()),
+                  only_int_max_asked=all(v == [2147483647] for v in obs['asked'].values()),
+                  upstream_named_once=sorted(l.split('`')[1].split()[0] for l in upstream) == ['notsent_lowat', 'rcvbuf', 'sndbuf']
+                  and all('3221225472` adjusted' in l and '2147483647' in l for l in upstream),
+                  stops=stop['exited_in_window'] and stop['rc'] == 0)
+    return obs, checks
+
+
+def case_upstream_refused(exe, root):
+    """Upstream tuning refused by the kernel, flow after flow."""
+    a = Backend('A', A_PORT)
+    text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
+            f'listen tcp {H}:{T} {{\n  rcvbuf 64k\n  sndbuf 64k\n  notsent_lowat 16k\n  server {H}:{A_PORT}\n}}\n')
+    # Startup's own setsockopt calls, from a plain traced start: injection
+    # begins after them, whether strace counts per process or per thread.
+    log = root / 'trace-startup.txt'
+    px = Proxy(exe, root, text, 'startup', wrap=['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt'])
+    try:
+        px.launch()
+        assert px.wait_text('] serving: ', 5), px.text()[-400:]
+        os.kill(px.target_pid(), signal.SIGTERM)
+        px.exited(3)
+    finally:
+        px.close()
+    k = sum('setsockopt(' in l for l in log.read_text().splitlines()) + 1
+    log = root / 'trace-setsockopt.txt'
+    wrap = ['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt', '-e', f'inject=setsockopt:error=ENOPROTOOPT:when={k}+']
+    px = Proxy(exe, root, text, 'upstream_refused', wrap=wrap)
+    n = 12
+    try:
+        px.launch()
+        up = px.wait_text('] serving: ', 5)
+        tcp = [trip(f'rf{i}') for i in range(n)]
+        try:
+            stop = stop_observed(px)
+        except RuntimeError as e:
+            stop = dict(exited_in_window=False, rc=px.p.poll(), stop_error=str(e))
+        px.drain()
+        out = px.text()
+    finally:
+        px.close()
+    trace = log.read_text().splitlines()
+    injected = [m.group(1) for m in map(TUNED.search, trace) if m and m.group(3) == '-1']
+    upstream = [l for l in out.splitlines() if l.startswith('[warn ] upstream sockets:')]
+    obs = dict(k=k, up=up, tcp=tcp, injected={o: injected.count(o) for o in ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT')},
+               upstream_lines=upstream, not_opened=[l for l in out.splitlines() if 'not opened' in l][:1], tail=out.splitlines()[-3:], **stop)
+    checks = dict(served=up and not obs['not_opened'],
+                  relays=all(r == f'A:rf{i}' for i, r in enumerate(tcp)) and all(a.seen.count(f'rf{i}') == 1 for i in range(n)),
+                  refused_flow_after_flow=all(v >= 2 for v in obs['injected'].values()),
+                  each_named_once=sorted(l.split('`')[1] for l in upstream) == ['notsent_lowat 16384', 'rcvbuf 65536', 'sndbuf 65536']
+                  and all('not applied' in l and 'ENOPROTOOPT' not in l and 'NOPROTOOPT (errno 92)' in l for l in upstream),
+                  stops=stop['exited_in_window'] and stop['rc'] == 0)
+    return obs, checks
 
 
 def identity(exe):
