@@ -842,10 +842,15 @@ once that accepts are refused and once when they work again, and answers a
 queued scrape at most one pause after a descriptor is free. A stop is seen
 within 50 ms of a pause.
 
-The endpoint answers one client at a time. A client that sends nothing, or
-stops reading, holds it for at most 2 s per wait; a stop ends that wait
-within 200 ms, so no client delays the exit. Waits use poll(2) on a
-nonblocking socket and need no socket option the kernel could refuse. A
+The endpoint answers one client at a time. It waits up to 2 s for a
+client's request (one that sends nothing still gets the document), then
+gives the whole answer one 2 s budget, by the monotonic clock, however
+slowly the client reads; partial writes do not renew it. Waits use poll(2)
+on a nonblocking socket, which needs no socket option the kernel could
+refuse, in slices of at most 200 ms; the stop flag is checked between
+slices and before every write, and once the stats thread sees it, it drops
+the client. That bounds the stats thread's own wait after a stop, not how
+soon the thread is scheduled or the process exits. A
 client's silence or departure is not logged; a scrape zl4 itself fails to
 answer (a failed poll, read or write) is logged as an error once, and again
 when a scrape is answered.

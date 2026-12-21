@@ -1032,14 +1032,16 @@ pub const Server = struct {
     addr: sys.Addr,
     stop: *std.atomic.Value(bool),
     fd: sys.fd_t = -1,
-    /// Bound on each wait for a client to send its request or to take more
-    /// of the answer. One thread serves one client at a time, so a client
-    /// that connects and sends nothing, or stops reading, delays later
-    /// scrapes by this much per wait and no more (#109). The waits are
-    /// poll(2) on a nonblocking socket, which needs no socket option the
-    /// kernel could refuse (#177), and each looks at `stop` at least every
-    /// STOP_LOOK_MS: a stop ends the client's service there, so no client
-    /// holds the thread, or `main`'s join of it, past the stop.
+    /// Bound on the wait for a client's request, and separately on writing
+    /// the whole answer, however the client paces its reads. One thread
+    /// serves one client at a time, so a client that sends nothing, or reads
+    /// slowly or not at all, delays later scrapes by at most twice this
+    /// (#109). The waits are poll(2) on a nonblocking socket, which needs no
+    /// socket option the kernel could refuse (#177), in slices of at most
+    /// STOP_LOOK_MS with `stop` checked between them and before every
+    /// write: once the stats thread sees the stop it drops the client. That
+    /// bounds the stats thread's own wait, not the scheduling of the thread
+    /// or the process's exit.
     client_timeout_ms: u32 = 2000,
     /// The exposition storage `open` mapped when the document outgrows
     /// `fixed_body` (#181's per-cell series); empty otherwise.
@@ -1179,12 +1181,14 @@ pub const Server = struct {
     };
 
     /// One scrape on the accepted, nonblocking `cfd`: the request read (or
-    /// one bound waited for it; a client that sends nothing still gets the
-    /// document), then the document written, each wait bounded by
-    /// `client_timeout_ms` and ended by `stop`.
+    /// `client_timeout_ms` waited for it; a client that sends nothing still
+    /// gets the document), then the document written within one budget of
+    /// `client_timeout_ms` in all, by the monotonic clock: a client that
+    /// takes it a little at a time does not renew the budget with each part.
+    /// `stop` is checked before every write and between poll slices.
     fn answer(self: *Server, cfd: sys.fd_t, body: []u8, head: *[256]u8) Answer {
         // Drain (and ignore) the request; we only serve one document.
-        switch (awaitClient(self.stop, cfd, linux.POLL.IN, self.client_timeout_ms)) {
+        switch (awaitClient(self.stop, cfd, linux.POLL.IN, sys.nowMs() + self.client_timeout_ms)) {
             .ready, .timed_out => {},
             .stopped => return .stopped,
             .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
@@ -1202,9 +1206,12 @@ pub const Server = struct {
         const payload = render(self.reg, body);
         // About 110 bytes and the length's digits: it always fits `head`.
         const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
+        const end = sys.nowMs() + self.client_timeout_ms;
         for ([_][]const u8{ hdr, payload }) |part| {
             var off: usize = 0;
             while (off < part.len) {
+                if (self.stop.load(.acquire)) return .stopped;
+                if (sys.nowMs() >= end) return .client;
                 const rc = linux.write(cfd, part.ptr + off, part.len - off);
                 switch (linux.errno(rc)) {
                     .SUCCESS => {
@@ -1212,7 +1219,7 @@ pub const Server = struct {
                         off += rc;
                     },
                     .INTR => {},
-                    .AGAIN => switch (awaitClient(self.stop, cfd, linux.POLL.OUT, self.client_timeout_ms)) {
+                    .AGAIN => switch (awaitClient(self.stop, cfd, linux.POLL.OUT, end)) {
                         .ready => {},
                         .timed_out => return .client,
                         .stopped => return .stopped,
@@ -1233,10 +1240,10 @@ const STOP_LOOK_MS: u32 = 200;
 
 const Wait = union(enum) { ready, timed_out, stopped, failed: linux.E };
 
-/// Waits up to `ms` for `events` (or an error or hangup) on `fd`, in polls
-/// of at most STOP_LOOK_MS with `stop` checked between them.
-fn awaitClient(stop: *const std.atomic.Value(bool), fd: sys.fd_t, events: i16, ms: u32) Wait {
-    const end = sys.nowMs() + ms;
+/// Waits until `end` (sys.nowMs) at most for `events` (or an error or
+/// hangup) on `fd`, in polls of at most STOP_LOOK_MS with `stop` checked
+/// between them.
+fn awaitClient(stop: *const std.atomic.Value(bool), fd: sys.fd_t, events: i16, end: u64) Wait {
     while (true) {
         if (stop.load(.acquire)) return .stopped;
         const now = sys.nowMs();
@@ -1271,7 +1278,6 @@ fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: u32) bool {
     }
     return !stop.load(.acquire);
 }
-
 
 test "Stats stays a whole number of cache lines" {
     // `_pad` is hand-computed from the field count, so adding a counter without
@@ -1548,6 +1554,13 @@ test "stats endpoint: a stop ends the wait for a silent client at once, not afte
             done.store(true, .release);
         }
     }.run, .{ &server, &joined });
+    // Joined on every path, a failed connect included; on the measured path
+    // only after the stop, with the silent client still open.
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
     const silent = try testClient(sa);
     // Closed only after the join: a server still waiting for it would then
     // be released by the stop alone, or not at all.
@@ -1561,7 +1574,136 @@ test "stats endpoint: a stop ends the wait for a silent client at once, not afte
     const took = sys.nowMs() - t0;
     // A server that ignores the stop is joined after its 10 s bound.
     thread.join();
+    thread_joined = true;
     try std.testing.expect(took <= 2 * STOP_LOOK_MS + 100);
+}
+
+/// A connected loopback pair for `Server.answer`: the server's end is
+/// nonblocking, as `serve` accepts it, and both ends have small buffers, so
+/// a large document is written in many parts as `trickle` takes it.
+const TestPair = struct {
+    server: sys.fd_t,
+    client: sys.fd_t,
+
+    fn open() !TestPair {
+        const ok = linux.E.SUCCESS;
+        const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try std.testing.expectEqual(ok, linux.errno(lrc));
+        const lfd: sys.fd_t = @intCast(lrc);
+        defer sys.closeFd(lfd);
+        var sa: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+        try std.testing.expectEqual(ok, linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+        var salen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        try std.testing.expectEqual(ok, linux.errno(linux.getsockname(lfd, @ptrCast(&sa), &salen)));
+        try std.testing.expectEqual(ok, linux.errno(linux.listen(lfd, 1)));
+        const crc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try std.testing.expectEqual(ok, linux.errno(crc));
+        const cfd: sys.fd_t = @intCast(crc);
+        errdefer sys.closeFd(cfd);
+        try testBuffer(cfd, linux.SO.RCVBUF, 8192);
+        try std.testing.expectEqual(ok, linux.errno(linux.connect(cfd, &sa, @sizeOf(linux.sockaddr.in))));
+        const arc = linux.accept4(lfd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+        try std.testing.expectEqual(ok, linux.errno(arc));
+        const sfd: sys.fd_t = @intCast(arc);
+        try testBuffer(sfd, linux.SO.SNDBUF, 8192);
+        return .{ .server = sfd, .client = cfd };
+    }
+
+    fn testBuffer(fd: sys.fd_t, opt: u32, bytes: i32) !void {
+        const rc = linux.setsockopt(fd, sys.SOL_SOCKET, opt, @ptrCast(&bytes), @sizeOf(i32));
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    }
+
+    /// Sends a request, then reads `chunk` bytes every `every_ms` until EOF
+    /// or `for_ms`, so each wait of the writer sees progress well within any
+    /// bound above `every_ms`. Returns the bytes read.
+    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, total: *usize) void {
+        sys.writeAll(fd, "GET /metrics HTTP/1.1\r\n\r\n");
+        var buf: [4096]u8 = undefined;
+        const end = sys.nowMs() + for_ms;
+        while (sys.nowMs() < end) {
+            const rc = linux.read(fd, &buf, @min(chunk, buf.len));
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) return else {
+                    total.* += rc;
+                },
+                .INTR => continue,
+                else => return,
+            }
+            sys.sleepMs(every_ms);
+        }
+    }
+};
+
+/// A registry whose document is several times the pair's buffers.
+fn testLargeRegistry(workers: []Stats, cells: []ListenerCell) Registry {
+    for (cells, 0..) |*c, i| c.* = .{ .proto = "tcp", .listener = if (i % 2 == 0) "192.0.2.255:65535" else "198.51.100.255:65534", .cell = "a-cell-with-a-long-name" };
+    return .{ .workers = workers, .start_ms = sys.nowMs(), .cells = cells };
+}
+
+test "stats endpoint: an answer has one write budget in all, however the client paces its reads" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    var cells: [1200]ListenerCell = undefined;
+    const reg = testLargeRegistry(&workers, &cells);
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 500 };
+    const body = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(body);
+    // Precondition: at 512 bytes per 10 ms through 8 KiB buffers the whole
+    // document takes the client about 2 s, four budgets, while the writer
+    // waits under 300 ms for each part (measured on 6.18 loopback).
+    try std.testing.expect(render(&reg, body).len >= 96 * 1024);
+    var head: [256]u8 = undefined;
+
+    const pair = try TestPair.open();
+    defer sys.closeFd(pair.client);
+    defer sys.closeFd(pair.server);
+    var got: usize = 0;
+    const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
+    defer reader.join();
+    const t0 = sys.nowMs();
+    const outcome = server.answer(pair.server, body, &head);
+    const took = sys.nowMs() - t0;
+    // Ends the reader: it sees EOF once what was sent is read.
+    _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    try std.testing.expect(outcome == .client);
+    try std.testing.expect(took <= 500 + STOP_LOOK_MS);
+}
+
+test "stats endpoint: a stop ends an answer being written, between its partial writes" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    var cells: [1200]ListenerCell = undefined;
+    const reg = testLargeRegistry(&workers, &cells);
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 10_000 };
+    const body = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(render(&reg, body).len >= 96 * 1024);
+    var head: [256]u8 = undefined;
+
+    const pair = try TestPair.open();
+    defer sys.closeFd(pair.client);
+    defer sys.closeFd(pair.server);
+    var got: usize = 0;
+    const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
+    defer reader.join();
+    const stopper = try std.Thread.spawn(.{}, struct {
+        fn run(s: *std.atomic.Value(bool)) void {
+            sys.sleepMs(150);
+            s.store(true, .release);
+        }
+    }.run, .{&stop});
+    defer stopper.join();
+    const t0 = sys.nowMs();
+    const outcome = server.answer(pair.server, body, &head);
+    const took = sys.nowMs() - t0;
+    _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    try std.testing.expect(outcome == .stopped);
+    try std.testing.expect(took <= 150 + STOP_LOOK_MS + 100);
 }
 
 test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {

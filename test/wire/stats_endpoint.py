@@ -26,6 +26,17 @@ Contract:
   refusal and its reason once, and no scrape is answered while it lasts.
   Restoring the limit answers the queued scrape and later ones with real
   counters, and the log says accepts work again.
+- client_io_failure: a seccomp filter answers the stats endpoint's request
+  read (`read` of exactly 1024 bytes, which nothing else in a run asks
+  for) with EIO. The run serves and relays exactly; no scrape gets a
+  document; one `[error]` line names the read and EIO however many scrapes
+  fail; the stop is clean. (A static filter cannot lift the fault, so the
+  recovery line is not reached here.)
+
+Every answer counted as a scrape is a complete HTTP/1.x 200 document: a
+Content-Length header, exactly that many body bytes before the server's
+close, and a `zl4_conns_accepted` sample (`document`, checked offline by
+--selftest against truncated, unsized and status-only answers).
 """
 import json
 import os
@@ -71,28 +82,80 @@ def relay(name, n=12):
     return exact
 
 
-def scraped_delta(port, name, n=12):
-    """Two scrapes around n tagged relays: statuses, relays echoed exactly,
-    and the rise of zl4_conns_accepted between the scrapes."""
-    m0 = ax.http_get(port, timeout=1)
-    exact = relay(name, n)
-    m1 = ax.http_get(port, timeout=1)
-    delta = None
-    if m0[0] == 200 and m1[0] == 200:
-        delta = ax.metric(m1[1], 'zl4_conns_accepted') - ax.metric(m0[1], 'zl4_conns_accepted')
-    return dict(metrics=[m0[0], m1[0]], exact=exact, accepted_delta=delta)
+def document(raw):
+    """(200, body) when `raw`, everything read up to the server's close, is
+    one complete HTTP/1.x 200 answer: a Content-Length header, exactly that
+    many body bytes, and a zl4_conns_accepted sample. (None, why) otherwise."""
+    head, sep, body = raw.partition(b'\r\n\r\n')
+    if not sep:
+        return None, 'no end of headers'
+    m = re.match(rb'HTTP/1\.[01] 200 ', head)
+    if not m:
+        return None, 'not a 200 status line'
+    n = re.search(rb'(?im)^content-length:\s*(\d+)\s*$', head)
+    if not n:
+        return None, 'no Content-Length'
+    if len(body) != int(n.group(1)):
+        return None, f'body {len(body)} bytes, Content-Length {int(n.group(1))}'
+    text = body.decode(errors='replace')
+    if not re.search(r'^zl4_conns_accepted \d+(\.\d+)?$', text, re.M):
+        return None, 'no zl4_conns_accepted sample'
+    return 200, text
 
 
-def scrape(port, secs):
-    """Status of one GET /metrics that waits up to `secs` for the answer."""
+def read_to_close(c):
+    data = b''
+    while True:
+        got = c.recv(65536)
+        if not got:
+            return data
+        data += got
+
+
+def scrape(port, secs=2):
+    """One GET /metrics read to the server's close, waiting up to `secs`
+    for each read: `document`'s (status, body or why)."""
     try:
         with socket.create_connection((L4, port), timeout=1) as c:
             c.settimeout(secs)
             c.sendall(b'GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n')
-            m = re.match(rb'HTTP/1\.[01] (\d+)', c.recv(64))
-            return int(m.group(1)) if m else None
-    except OSError:
-        return None
+            return document(read_to_close(c))
+    except OSError as e:
+        return None, type(e).__name__
+
+
+def scraped_delta(port, name, n=12):
+    """Two complete scrapes around n tagged relays: statuses, relays echoed
+    exactly, and the rise of zl4_conns_accepted between the scrapes."""
+    m0 = scrape(port)
+    exact = relay(name, n)
+    m1 = scrape(port)
+    delta = None
+    if m0[0] == 200 and m1[0] == 200:
+        delta = ax.metric(m1[1], 'zl4_conns_accepted') - ax.metric(m0[1], 'zl4_conns_accepted')
+    return dict(metrics=[m0[0], m1[0]], exact=exact, accepted_delta=delta,
+                why=[m[1] for m in (m0, m1) if m[0] != 200][:2])
+
+
+SELFTEST = [
+    ('complete', b'HTTP/1.1 200 OK\r\nContent-Length: 22\r\n\r\nzl4_conns_accepted 12\n', 200),
+    ('status only', b'HTTP/1.1 200 OK\r\nContent', None),
+    ('truncated body', b'HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('body past length', b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('no Content-Length', b'HTTP/1.1 200 OK\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('no metric', b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello\n', None),
+    ('not 200', b'HTTP/1.1 503 X\r\nContent-Length: 22\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('empty', b'', None),
+]
+
+
+def selftest():
+    bad = 0
+    for name, raw, want in SELFTEST:
+        got = document(raw)[0]
+        print(f"{'ok  ' if got == want else 'FAIL'} document {name}: {got}")
+        bad += got != want
+    return 1 if bad else 0
 
 
 def socket_inodes(pid):
@@ -208,7 +271,7 @@ def case_timeouts_refused(root):
     serving = wait_serving(px)
     obs = dict(serving=serving, filter_precondition=pre)
     if serving:
-        scrapes = [ax.http_get(ax.S, timeout=1)[0] for _ in range(3)]
+        scrapes = [scrape(ax.S)[0] for _ in range(3)]
         obs['scrapes'] = scrapes
         obs.update(scraped_delta(ax.S, 'timeouts_refused'))
     else:
@@ -240,7 +303,7 @@ def silent_run(root, name, silent):
     obs = dict(serving=serving)
     idle = None
     if serving:
-        obs['before'] = ax.http_get(ax.S, timeout=1)[0]
+        obs['before'] = scrape(ax.S)[0]
         if silent:
             idle = socket.create_connection((L4, ax.S), timeout=1)  # sends nothing, reads nothing
             cport = idle.getsockname()[1]
@@ -250,7 +313,7 @@ def silent_run(root, name, silent):
             obs['silent_accepted'] = acc
             t = time.monotonic()
             # Answered once the silent client's own bound (2 s) has passed.
-            obs['scrape_meanwhile'] = scrape(ax.S, 4)
+            obs['scrape_meanwhile'] = scrape(ax.S, 4)[0]
             obs['scrape_meanwhile_s'] = round(time.monotonic() - t, 3)
             # The silent client is accepted again: the server is in its wait
             # for that client when the stop arrives.
@@ -315,37 +378,81 @@ def case_accept_retry(root):
     log_during = px.text()
     resource.prlimit(px.pid, resource.RLIMIT_NOFILE, (soft, hard))
     queued.settimeout(2)
-    data = b''
     try:
-        while True:
-            got = queued.recv(65536)
-            if not got:
-                break
-            data += got
+        obs['queued_answer'] = document(read_to_close(queued))
     except OSError as e:
-        obs['queued_error'] = type(e).__name__
+        obs['queued_answer'] = (None, type(e).__name__)
     queued.close()
-    obs['queued_answer'] = data[:15].decode(errors='replace')
     obs['after'] = scraped_delta(ax.S, 'accept_retry-after')
     obs['rc'] = px.stop()
     log = px.text()
     refusals = [ln for ln in log.splitlines() if 'stats endpoint' in ln and 'accept' in ln and 'MFILE' in ln]
     again = [ln for ln in log.splitlines() if 'stats endpoint' in ln and 'accepting again' in ln]
     obs.update(refusal_lines=refusals[:3], again_lines=again[:3])
+    obs['queued_answer'] = [obs['queued_answer'][0], obs['queued_answer'][1][:80] if obs['queued_answer'][0] != 200 else 'complete']
     checks = dict(serves=True, before_real=obs['before']['accepted_delta'] == 12,
                   no_answer_during=during == [], refusal_named_once_during=len(
                       [ln for ln in log_during.splitlines() if 'stats endpoint' in ln and 'MFILE' in ln]) == 1,
-                  queued_scrape_answered=obs['queued_answer'].startswith('HTTP/1.1 200'),
+                  queued_scrape_answered=obs['queued_answer'][0] == 200,
                   after_real=obs['after']['metrics'] == [200, 200] and obs['after']['accepted_delta'] == 12,
                   says_accepting_again=len(again) == 1, clean_exit=obs['rc'] == 0)
     return obs, checks
 
 
+def seccomp_read_eio():
+    """preexec_fn installing a filter that answers read(fd, buf, 1024) with
+    EIO, and nothing else."""
+    import ctypes
+    import struct
+    m = os.uname().machine
+    arch = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[m]
+    nr = {'aarch64': 63, 'x86_64': 0}[m]
+    ld, jeq, ret = 0x20, 0x15, 0x06
+    prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
+            (ld, 0, 0, 0), (jeq, 0, 3, nr),
+            (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, 1024),
+            (ret, 0, 0, 0x00050000 | 5), (ret, 0, 0, 0x7fff0000)]
+    raw = b''.join(struct.pack('HBBI', *f) for f in prog)
+    buf = ctypes.create_string_buffer(raw)
+
+    class Fprog(ctypes.Structure):
+        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
+    fp = Fprog(len(prog), ctypes.addressof(buf))
+    libc = ctypes.CDLL(None, use_errno=True)
+    nr_seccomp = {'aarch64': 277, 'x86_64': 317}[m]
+
+    def install():
+        if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(fp)) != 0:
+            os._exit(98)
+    install.keep = (buf, fp)
+    return install
+
+
+def case_client_io_failure(root):
+    px = launch(root, 'client_io_failure', ax.conf(health=False), preexec_fn=seccomp_read_eio())
+    serving = wait_serving(px)
+    obs = dict(serving=serving)
+    if serving:
+        obs['scrapes'] = [scrape(ax.S)[0] for _ in range(3)]
+        obs['exact'] = relay('client_io_failure')
+        obs['scrapes_after'] = [scrape(ax.S)[0] for _ in range(2)]
+    obs['rc'] = px.stop()
+    log = px.text()
+    named = [ln for ln in log.splitlines() if ln.startswith('[error] stats endpoint') and 'read' in ln and '(IO)' in ln]
+    obs.update(errors=pw.errors(log)[-3:], named=named[:3])
+    checks = dict(serves=serving, no_document=obs.get('scrapes') == [None] * 3 and obs.get('scrapes_after') == [None] * 2,
+                  relays_exact=obs.get('exact') == 12, one_named_error=len(named) == 1,
+                  no_other_error=len(pw.errors(log)) == 1, clean_exit=obs['rc'] == 0)
+    return obs, checks
+
+
 CASES = dict(port_zero=case_port_zero, timeouts_refused=case_timeouts_refused, silent_stop=case_silent_stop,
-             accept_retry=case_accept_retry)
+             accept_retry=case_accept_retry, client_io_failure=case_client_io_failure)
 
 
 def main():
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
         return 0
