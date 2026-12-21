@@ -711,14 +711,15 @@ def case_reopen_refused(exe, root):
     return refused_detach(exe, root, 'openat', '/proc/self/fd/2', 'ENOENT', 'could not open a non-blocking description')
 
 
-WRITE_LINE = re.compile(r'^(\d+\.\d+) write\(\d+, "(.*?)"(?:\.\.\.)?, \d+\) = (-?\d+) <(\d+\.\d+)>$')
+WRITE_LINE = re.compile(r'^(\d+\.\d+) write\(\d+, "(.*?)"(?:\.\.\.)?, \d+\) = (-?\d+) \(DELAYED\) <(\d+\.\d+)>$')
 
 
 def held_writes(log, ks, kp):
     """From the retained strace of the real run (main thread only, -ttt -T):
     the held serving-receipt write and partial-start write, as (start, end)
     in CLOCK_REALTIME seconds, or None unless both are found at the injected
-    indices, name what they should and were each held about a second."""
+    indices, name what they should, carry strace's (DELAYED) mark and were
+    each held about a second."""
     writes = [l for l in log.read_text().splitlines() if ' write(' in l]
     if len(writes) < kp:
         return None
@@ -733,14 +734,15 @@ def held_writes(log, ks, kp):
 
 
 def bracketed(conn, first_byte, held):
-    """The scrape connected before the serving receipt's held write began
-    (before the decision could open the stats gate) and its first byte came
-    after that write ended and before the held partial-start write ended:
-    the queued scrape got the gate's first answer, inside the window."""
+    """The scrape's connection was established before the serving receipt's
+    held write returned, so before main could open the stats gate (the gate
+    opens after that write), and its first byte came after that write
+    returned and before the held partial-start write returned: a queued
+    scrape got the gate's first answer, inside the window."""
     if held is None or conn is None or first_byte is None:
         return False
     (s0, s1), (p0, p1) = held
-    return conn < s0 and s1 <= first_byte <= p1 and s1 <= p0
+    return conn < s1 and s1 <= first_byte <= p1 and s1 <= p0
 
 
 def scrape_timed(timeout=6):
@@ -767,7 +769,7 @@ def case_first_scrape_counts(exe, root):
     each of two consecutive writes, the serving receipt (before the stats
     gate opens) and the `partial start` line (after it, before the workers'
     gate). The real run's strace is kept (-ttt -T) and the scrape must be
-    bracketed by it: connected before the first hold began, first byte
+    bracketed by it: connected before the first hold ended, first byte
     between the end of the first hold and the end of the second. A scrape
     made after both holds is the negative: the same bracket must reject it.
     Anything unparsed or out of order fails closed."""
@@ -794,7 +796,7 @@ def case_first_scrape_counts(exe, root):
         while clock() < end and 'body' not in first:
             conn, byte, body = scrape_timed()
             if conn is None:
-                time.sleep(0.005)
+                time.sleep(0.001)
                 continue
             first.update(connected=conn, first_byte=byte, body=body or '')
     real = root / 'trace-real.txt'
