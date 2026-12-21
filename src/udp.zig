@@ -957,6 +957,9 @@ const Relay = struct {
         self.lc.servers = &self.servers;
         self.group.servers = &self.servers;
         self.group.state = &self.states;
+        // The second server joins outside the plan, so the plan's policy
+        // table (#179) does not cover it: the configured weights decide.
+        self.group.policy = null;
         self.group.balance = .round_robin;
         self.group.passive_fail = 2;
         const l = &self.listeners[0];

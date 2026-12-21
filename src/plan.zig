@@ -298,6 +298,9 @@ pub const Plan = struct {
         const groups = try gpa.alloc(upstream.Group, cfg.listeners.len);
         const states = try gpa.alignedAlloc(upstream.ServerState, .@"64", cfg.servers.len);
         for (states) |*s| s.* = .{};
+        // The routing policy for new assignments, both slots, for the run.
+        const pol = try gpa.create(upstream.Policy);
+        pol.* = try upstream.Policy.init(gpa, cfg.servers);
         for (cfg.listeners, groups) |*l, *g| {
             const first = l.servers[0].gid;
             g.* = .{
@@ -310,6 +313,8 @@ pub const Plan = struct {
                 .fresh_bound_ms = upstream.freshnessBoundMs(l.health),
             };
             g.setLabel(l);
+            g.policy = pol;
+            g.first_gid = first;
             // What the checker learns about each server, for /metrics (#169).
             if (l.health.enabled) {
                 const ev = try gpa.alloc(upstream.Evidence, l.servers.len);
@@ -501,6 +506,15 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
         refused = true;
     }
     if (!endpointsDisjoint(cfg)) refused = true;
+    for (cfg.listeners) |*l| {
+        var assignable = false;
+        for (l.servers) |s| assignable = assignable or s.assign;
+        if (!assignable and l.servers.len > 0) {
+            var buf: [64]u8 = undefined;
+            sys.err("listen {s} {s}: every server has assign=off, so no new client could be assigned a backend", .{ @tagName(l.proto), l.label(&buf) });
+            refused = true;
+        }
+    }
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
     if (!(cellsHold(cfg) catch {
         sys.err("out of memory resolving the cells", .{});
