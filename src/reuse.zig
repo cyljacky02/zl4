@@ -492,11 +492,11 @@ pub const Table = extern struct {
         // An empty file that this run did not make was left by one that then
         // ran without a table: no less unknown than a half-written one.
         const fresh = made and st.size == 0;
-        // All of it now: a store that tmpfs has no page for kills the process.
-        if (st.size == 0) {
-            const e = linux.errno(linux.fallocate(fd, 0, 0, @sizeOf(Table)));
-            if (e != .SUCCESS) return no(path, sys.errnoName(e));
-        } else if (st.size != @sizeOf(Table)) return no(path, "not of the size this version writes; remove it");
+        if (st.size != 0 and st.size != @sizeOf(Table)) return no(path, "not of the size this version writes; remove it");
+        // Every page of it now, whoever made it: a store that tmpfs has no
+        // page for kills the process.
+        const e = linux.errno(linux.fallocate(fd, 0, 0, @sizeOf(Table)));
+        if (e != .SUCCESS) return no(path, sys.errnoName(e));
         const mem = posix.mmap(null, @sizeOf(Table), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch
             return no(path, "it could not be mapped");
         const t: *Table = @ptrCast(mem.ptr);
@@ -855,6 +855,25 @@ test "a table is trusted only as this version wrote it for this namespace; other
     try testing.expectEqual(@as(u64, 1), t.magic);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(file, @sizeOf(Table) + 1)));
     try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a, false).table);
+}
+
+test "a table found with a hole in it is filled before any store can meet it" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
+    t.inUse(four(5));
+    var st: linux.Statx = undefined;
+    const whole = (@sizeOf(Table) + 511) / 512;
+    // PUNCH_HOLE | KEEP_SIZE over the ports from 1024 on.
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.fallocate(file, 2 | 1, 4096 * 3, @sizeOf(Table) - 4096 * 3)));
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(file, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &st)));
+    try testing.expect(st.blocks < whole);
+    const again = Table.adopt(file, "t", 7, boot_a, false);
+    try testing.expectEqual(@as(?[]const u8, null), again.why);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.statx(file, "", linux.AT.EMPTY_PATH, .{ .BLOCKS = true }, &st)));
+    try testing.expect(st.blocks >= whole);
+    try testing.expectEqual(@as(u64, 1_000), again.table.?.restLeft(four(5), 1_000));
 }
 
 /// A directory on tmpfs for one test's table.
