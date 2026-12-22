@@ -107,7 +107,8 @@ def install_notify(names):
 class Supervisor(threading.Thread):
     """Answers the notified calls as `rule(name, tid)` says: None lets the
     call go on, an errno refuses it, a float delays it by that many seconds,
-    'hold' never answers. `held` maps each held thread to its call."""
+    'hold' never answers. `held` maps each held thread to its call, and a
+    rule may look at the call's `args`."""
 
     def __init__(self, fd, rule):
         super().__init__(daemon=True)
@@ -132,6 +133,7 @@ class Supervisor(threading.Thread):
                     continue
                 return
             nid, tid, _flags, nr = struct.unpack_from('=QIIi', notif.raw, 0)
+            self.args = struct.unpack_from('=6Q', notif.raw, 32)
             how = self.rule(self.by_nr[nr], tid)
             if how == 'hold':
                 self.held[tid] = nid
@@ -935,12 +937,13 @@ def main_asleep(r):
 
 @case(3)
 def main_cannot_poll(r):
-    """Main's poll of the stop signals is refused from some moment on: it goes
-    on serving and says so (#177), and never reads the stop. Another thread
-    sees it, so the run still ends at its deadline, undrained."""
+    """Main's wait for the stop signals, its poll of two descriptors, is
+    refused from some moment on: it goes on serving and says so (#177), and
+    never reads the stop. Another thread sees it, so the run still ends at its
+    deadline, undrained."""
     r.config()
     z = r.serving(notify=('poll',))
-    z.sup.rule = lambda name, t: errno.EPERM if t == z.pid else None
+    z.sup.rule = lambda name, t: errno.EPERM if t == z.pid and z.sup.args[1] == 2 else None
     if z.until('poll on the signalfd failed with PERM', 3) is None:
         raise RuntimeError('main\'s poll was not refused')
     r.relay()

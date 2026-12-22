@@ -676,7 +676,7 @@ def case_accept_early(root):
 
     t = threading.Thread(target=early, daemon=True)
     t.start()
-    px = launch(root, 'accept_early', ax.conf(health=False), trace_extra='accept4',
+    px = ax.launch(root, 'accept_early', ax.conf(health=False), trace_extra='accept4',
                 strace_args=['-e', 'inject=accept4:delay_enter=1000000:when=1'])
     serving = wait_serving(px)
     t.join(10)
