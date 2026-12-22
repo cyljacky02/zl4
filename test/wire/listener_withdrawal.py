@@ -1020,7 +1020,7 @@ def main():
         row.update(verdict='error', error=f'{type(e).__name__}: {e}', trace=traceback.format_exc()[-1500:])
     row['seconds'] = round(time.monotonic() - t0, 2)
     print(json.dumps(row, default=str))
-    return 0
+    return 0 if row['verdict'] == 'pass' else 1
 
 
 if __name__ == '__main__':
