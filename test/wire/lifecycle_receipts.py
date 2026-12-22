@@ -288,7 +288,9 @@ class Proxy:
         return False
 
     def wait_serving(self, timeout=5):
-        """Without reading stderr: until a tagged trip relays."""
+        """Without reading stderr: until the port takes a connection. The run
+        may still be staged then, and a client of a worker that does not
+        start is reset: a partial start's case waits for the activation."""
         end = clock() + timeout
         while clock() < end and self.p.poll() is None:
             if refused():
@@ -486,7 +488,7 @@ def case_log_err_partial(exe, root):
     px = Proxy(exe, root, conf(log='log err', workers=2), 'log_err_partial', wrap=wrap)
     try:
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_text('] serving: ', 5)
         replies = [trip(f'part{i}') for i in range(4)]
         doc = scrape()
         stop = stop_observed(px)
@@ -687,7 +689,7 @@ def case_partial_init_stalled(exe, root):
     try:
         full = px.fill()
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_serving(5) and metric(scrape(5.0), 'zl4_workers_serving') == 1  # answered only once activated
         replies = [trip(f'pi{i}', 2.0) for i in range(6)]
         doc = scrape(2.0)
         counts = {k: metric(doc, f'zl4_workers{k}') for k in ('', '_configured', '_started', '_serving')}
