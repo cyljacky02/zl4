@@ -1,18 +1,19 @@
 """Offline controls of the wire runners' verdicts (#167).
 
-Every runner under test/wire/*.sh is run through its real entry point (bash,
-sudo, unshare, setpriv, timeout) with its driver replaced by a stub that
-prints a planted output and exits with a planted status. No proxy runs; the
-binary is a stub that only answers -V. Each planted output must fail the
-runner (nonzero status), except the well-formed passing control, which must
-pass it, so a runner that fails everything is caught too.
+Every runner under test/wire/*.sh, and bench/wire/credit.sh, is run through
+its real entry point (bash, sudo, unshare, setpriv, timeout) with its driver
+replaced by a stub that prints a planted output and exits with a planted
+status. No proxy runs; the binary is a stub that only answers -V. Each planted
+output must fail the runner (nonzero status), except the well-formed passing
+control, which must pass it, so a runner that fails everything is caught too.
 
   python3 verdict_mutations.py WIRE_DIR OUT_DIR [runner...]
 
-WIRE_DIR is the test/wire tree under test (an older copy is the negative
-control); OUT_DIR must not exist. Linux guest only, passwordless sudo. Takes
-no lock: the caller holds one `flock -x` on the timing lock for the whole
-table and every runner runs with ZL4_TIMING_LOCK=none (no nested locks).
+WIRE_DIR is the test/wire tree under test, with bench/wire beside it as in
+the repository (an older copy is the negative control); OUT_DIR must not
+exist. Linux guest only, passwordless sudo. Takes no lock: the caller holds one
+`flock -x` on the timing lock for the whole table and every runner runs with
+ZL4_TIMING_LOCK=none (no nested locks).
 Prints one line per runner and mutation, writes OUT_DIR/results.jsonl, exits
 1 if any outcome is not the expected one.
 
@@ -62,6 +63,7 @@ def ok_row(ident, checks):
 
 
 # name: (script, driver, argv(bin, out) -> list, how the result is kept, template row or None)
+#   dir: where in the tree the script and driver are, default test/wire.
 #   kept: 'dir' (OUT/rows.jsonl written by the runner), 'file' (the runner
 #   appends to OUT/rows.jsonl), 'stdout' (the runner's stdout), 'ledger'.
 def specs(case_of):
@@ -118,6 +120,9 @@ def specs(case_of):
         'udp_blocked': dict(script='udp_blocked.sh', driver='udp_blocked.py', kept='file',
                             argv=lambda b, o: [b, f'{o}/rows.jsonl', 'stop'], env={},
                             row=dict(verdict_row('stop', BOOL), ok=True)),
+        'credit': dict(script='credit.sh', driver='credit.py', dir='bench/wire', kept='file',
+                       argv=lambda b, o: [f'{o}/rows.jsonl', b, 'zero', '--label', 'mut'], env={},
+                       row=dict(scenario='zero', label='mut', verdict='pass', violations=[], checks=BOOL)),
         'udp_retention': dict(script='udp_retention.sh', driver='udp_retention.py', kept='file',
                               argv=lambda b, o: [f'{o}/rows.jsonl', b, 'B', 'burst', '--label', 'mut'], env={},
                               row=dict(arm='B', scenario='burst', label='mut', role='requirement', verdict='pass',
@@ -264,8 +269,13 @@ def main(argv):
     for name, sp_ in table.items():
         if only and name not in only:
             continue
-        scratch = out / 'scratch' / name
+        # The same layout as the tree under test: credit.sh finds the judge
+        # in test/wire from bench/wire.
+        scratch = out / 'scratch' / name / 'test' / 'wire'
         shutil.copytree(wire, scratch, ignore=shutil.ignore_patterns('__pycache__'))
+        if 'dir' in sp_:
+            scratch = out / 'scratch' / name / sp_['dir']
+            shutil.copytree(wire.parents[1] / sp_['dir'], scratch, ignore=shutil.ignore_patterns('__pycache__'))
         (scratch / '.real').mkdir()
         shutil.move(str(scratch / sp_['driver']), scratch / '.real' / sp_['driver'])
         (scratch / sp_['driver']).write_text(STUB)
