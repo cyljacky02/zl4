@@ -83,7 +83,7 @@ HELD_SENDS = 12
 # Case -> (the refusal's reason, the errno socket(2) answers).
 CASES = {'socket': ('socket', errno.EPERM), 'memory': ('memory', errno.ENOBUFS), 'descriptors': ('descriptors', None),
          'submission': ('submission', None), 'pending': ('socket', errno.EPERM)}
-MOVE = tuple(MOVE_REASONS) + ('cell_flows', 'budget', 'reuse_distance', 'retiring', 'recovery')
+MOVE = tuple(MOVE_REASONS) + ('cell_flows', 'budget', 'retiring', 'recovery')
 FLOW = tuple(FLOW_REASONS) + ('cell_flows', 'reuse_distance')
 PLAIN = ('udp_sessions_opened', 'udp_sessions_active', 'udp_sessions_moved', 'udp_moves_attempted', 'udp_moves_deferred',
          'udp_moves_failed', 'udp_dropped', 'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
