@@ -20,6 +20,8 @@ sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import process_wire as pw  # noqa: E402
 
+# The lane's own suites; a laboratory's timed ones are not in it.
+LANE = {n: pw.SUITES[n] for n in pw.chosen('')}
 K, KERNEL = '6.12.115', '6.12.115-0612115-generic'
 REV, SHA, BOOT = '0123456789abcdef' * 2 + '01234567', 'ab' * 32, '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b'
 IDENT = dict(note=pw.NOTE, revision=REV, sha256=SHA, arch='x86_64', binary_arch='x86_64', kernel=KERNEL, boot_id=BOOT, lab=None,
@@ -41,12 +43,12 @@ def lane(root):
     d.mkdir(parents=True)
     write(d / 'identity.json', IDENT)
     with open(d / 'status.jsonl', 'w') as f:
-        for name, s in pw.SUITES.items():
+        for name, s in LANE.items():
             f.write(json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                     rcs={sid or name: int(s.fails) for sid, _, _ in s.steps})) + '\n')
             (d / name / 'run').mkdir(parents=True)
             (d / name / 'run/rows.jsonl').write_text(''.join(json.dumps(row(s, r)) + '\n' for r in s.rows))
-    write(d / 'complete.json', dict(suites=list(pw.SUITES)))
+    write(d / 'complete.json', dict(suites=list(LANE)))
     return d
 
 
@@ -76,7 +78,7 @@ def ident(d, **kw):
 
 def died(d, after):
     """The guest died while a later suite ran."""
-    names = list(pw.SUITES)
+    names = list(LANE)
     path = d / 'status.jsonl'
     path.write_text(''.join(ln + '\n' for ln in path.read_text().splitlines()[:after]))
     for n in names[after:]:
@@ -84,7 +86,7 @@ def died(d, after):
     (d / 'complete.json').unlink()
 
 
-ALL = len(pw.SUITES)
+ALL = len(LANE)
 CASES = {
     'known-good': (lambda d: None, []),
     'missing suite': (lambda d: (shutil.rmtree(d / 'cell_wire'), drop_status(d, 'cell_wire')), ['cell_wire: 0 runs of this suite, want 1']),
@@ -133,7 +135,7 @@ CASES = {
         verdict='fail', checks={'not_a_pass': False}, driver_rc=1, failed=['not_a_pass'])), ['negative_policy_faults: vip_spoof: fail: not_a_pass']),
     'wrong kernel': (lambda d: (ident(d, kernel='6.18.60-061860-generic'),
                                 [edit_rows(d, n, lambda r: [x | dict(kernel='6.18.60-061860-generic') if 'kernel' in x else x for x in r])
-                                 for n in pw.SUITES]),
+                                 for n in LANE]),
                      ['wrong kernel: booted 6.18.60-061860-generic, not 6.12.115']),
     'row from another kernel': (lambda d: edit_rows(d, 'plan_wire', first(kernel='6.18.60-061860-generic')),
                                 [f'plan_wire: dual_tcp: ran with kernel 6.18.60-061860-generic, not {KERNEL}']),
@@ -145,15 +147,15 @@ CASES = {
         [f"lifecycle_receipts: stalled_activation: ran with sha256 {'cd' * 32}, not {SHA}"]),
     'digest mismatch': (lambda d: ident(d, sha256='cd' * 32, problems=['digest mismatch: x']),
                         ['digest mismatch: x', f"the lane's sha256 is {'cd' * 32}, not {SHA}"]
-                        + [f'{n}: {r}: ran with sha256 {SHA}, not ' + 'cd' * 32 for n, s in pw.SUITES.items()
+                        + [f'{n}: {r}: ran with sha256 {SHA}, not ' + 'cd' * 32 for n, s in LANE.items()
                            for r in s.rows if ('sha256', SHA) in pw.attested(row(s, r))]),
     'wrong architecture': (lambda d: ident(d, arch='aarch64'), ["the lane's arch is aarch64, not x86_64"]),
     'another revision': (lambda d: ident(d, revision='f' * 40), [f"the lane's revision is {'f' * 40}, not {REV}"]),
     'absent tool': (lambda d: (ident(d, problems=['missing tool: strace']), died(d, 0), (d / 'status.jsonl').unlink()),
                     ['missing tool: strace', 'no readable suite status: FileNotFoundError', 'the lane did not finish: the guest or its script died first']
-                    + [f'{n}: 0 runs of this suite, want 1' for n in pw.SUITES]),
+                    + [f'{n}: 0 runs of this suite, want 1' for n in LANE]),
     'guest died': (lambda d: died(d, ALL - 1), ['the lane did not finish: the guest or its script died first']
-                   + [f'{n}: 0 runs of this suite, want 1' for n in list(pw.SUITES)[ALL - 1:]]),
+                   + [f'{n}: 0 runs of this suite, want 1' for n in list(LANE)[ALL - 1:]]),
     'guest never booted': (lambda d: shutil.rmtree(d), ['no identity of the guest: it did not boot, or died at once (FileNotFoundError)']),
     'lab lane': (lambda d: ident(d, lab=['credit', '']), ["the lane's lab is ['credit', ''], not None"]),
     'non-release build': (lambda d: ident(d, version=IDENT['version'] + ' -Dcpu=native'),

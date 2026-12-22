@@ -34,7 +34,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--fields 'binary_version boot_id cleanup dir driver_nofile fault kernel logs machine netns
-    observer_errors:empty role uid'
+    observer_errors:empty role timed uid'
   --details 'ack active adapter admitted after after_refusal after_retry alive answered args at
     bad:empty before connections count counts datagrams deltas down_after_s during err exchanges
     extra:empty first first_stop_rc got h1 h2 held_state i_down i_pub inside io_errors kinds log
@@ -79,6 +79,13 @@ for c in "${cases[@]}"; do
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
+      if [[ $* == *" --case together "* ]]; then
+        sysctl -q -w net.ipv4.ip_local_port_range="40000 40255"
+        # Replies of the busy listener leave at 256 kbit/s, the rest at once.
+        tc qdisc add dev lo root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
+        tc qdisc add dev lo parent 1:4 tbf rate 256kbit burst 1540 limit 1048576
+        tc filter add dev lo parent 1: protocol ip u32 match ip protocol 17 0xff match ip sport 7801 0xffff flowid 1:4
+      fi
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
     ' "$driver" --bin "$bin" --case "$c" --label "$label" ${fault:+--fault "$fault"} > "$raw" 2>> "$out/stderr.log" || rc=$?

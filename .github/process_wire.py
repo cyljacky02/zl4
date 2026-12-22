@@ -30,6 +30,7 @@ is the runner's own `wire_shape`, read from the runner (`declared`), or the
 shape given here; `verify` holds every kept row to it again. Rows a suite
 requires are named below; a runner's further rows run and must pass too.
 
+A suite marked laboratory only is in no lane of test.yml: it runs by name.
 For a lab guest, `run` and `verify` also take --only SUITE,... and
 --lab-suffix TEXT, what the lab's own build prints after its commit. Both
 print LAB, neither verdict passes for the other's, and test.yml may use
@@ -93,7 +94,8 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own=''):
+                 fails=False, shape=None, own='', lab=False):
+        self.lab = lab      # timed: only a laboratory guest runs it, by --only
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
@@ -118,6 +120,13 @@ def appended(script, steps, rows=None, minutes=10, **kw):
     """A runner that appends one judged row per call to a file it is given."""
     return Suite(script, rows or ' '.join(i for i, _ in steps),
                  [(i, ['bash', f'test/wire/{script}'] + argv, {}) for i, argv in steps], minutes=minutes, **kw)
+
+
+def faults(table, **kw):
+    """policy_update.py's cases with a fault planted, which must fail."""
+    return Suite('policy_update.sh', ' '.join(table),
+                 [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
+                  for f, (case, _) in table.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW, fails=True, **kw)
 
 
 def budget(names, rows, **kw):
@@ -205,6 +214,14 @@ POLICY_FAULTS = {
     'status_contradicts': ('socket_exists', r'driver status 1'),
     'extra_row': ('socket_exists', r'2 output lines'),
 }
+# The same of `together`, its one run of all of #167's groups: a fault for
+# each group, in their order there.
+TOGETHER_FAULTS = {f: ('together', reason) for f, reason in {
+    'port_left': r'admission\.every_new_flow_refused', 'no_outage': r'health\.outage_seen',
+    'worked_twice': r'movement\.under_the_limit', 'second_serves': r'startup\.second_start_refused',
+    'update_withheld': r'updates\.to_b', 'no_budget': r'isolation\.shed_in_its_cell',
+    'cut_reply': r'wire\.busy_replies_whole', 'squatter': r'shutdown\.successor_serves',
+    'other_digest': r'evidence\.image_is_the_named_binary'}.items()}
 SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
@@ -233,11 +250,8 @@ SUITES = {
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
         adapter='mutations', shape=CHECKS_ONLY, minutes=12),
-    'negative_policy_faults': Suite(
-        'policy_update.sh', ' '.join(POLICY_FAULTS),
-        [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
-         for f, (case, _) in POLICY_FAULTS.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW,
-        minutes=8, fails=True),
+    'negative_policy_faults': faults(POLICY_FAULTS, minutes=8),
+    'negative_together': faults(TOGETHER_FAULTS, minutes=6),
     'negative_cell_budget_off': budget(BUDGET_NEGATIVES, '@OUT@/judged.jsonl', adapter='counterexamples',
                                        shape=COUNTEREXAMPLE_ROW, minutes=8, fails=True),
     'driver_selftests': Suite(
@@ -278,6 +292,9 @@ SUITES = {
     'policy_update': runner('policy_update.sh', '''restart_counterexample identical a_to_b rejected health_delay
         socket_exists cli_exclusive unrelated_rr_state hash_weights memory_churn client_bounded socket_dir_untrusted
         rollback_cohorts held_retirement rollback_late identical_traffic rejected_traffic held_borrow'''),
+    # #193: the nine groups of #167 in one run of one process.
+    'together': Suite('policy_update.sh policy_update.py', 'together', [
+        (None, ['bash', 'test/wire/policy_update.sh', '@BIN@', '@OUT@/run', '@LABEL@', 'together'], {})], minutes=3),
     'policy_send_refusal': runner('policy_send_refusal.sh', 'send_refusal', lists=False),
     'selector_state': runner('selector_state.sh', 'excluded_health dormant_weights fail_open_publication concurrent_flip'),
     'cell_wire': runner('cell_wire.sh', '''cells_serve default_cell cells_scopes cells_ephemeral cells_capacity
@@ -327,7 +344,7 @@ SUITES = {
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
     # The product moves no flow, so #172's driver runs its pinned mode: its
-    # move cases need the movement adapter, which is not in this tree.
+    # move cases need the movement adapter (`adapter_moves`).
     'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
                                 rows='full-first nonfull-first', own='order'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
@@ -350,6 +367,15 @@ SUITES = {
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
+
+    # Moves. The product makes none: these need #172's labelled adapter build
+    # (docs/research/data/2026-12-22-issue172-tip/) and are run by name with
+    # its --lab-suffix, `together` beside them.
+    'adapter_moves': appended('udp_move_transactional.sh', [('moves', ['@BIN@', ROWS, '--wildcard', 'full-first', 'nonfull-first',
+                                                                       'connect-failure'])],
+                              rows='full-first nonfull-first connect-failure', own='order', lab=True),
+    'adapter_refusals': appended('udp_move_refusals.sh', [('refusals', ['@BIN@', ROWS])],
+                                 rows='socket memory descriptors submission pending', lab=True),
 }
 
 # Runners that are not a suite of this lane, and why.
@@ -358,8 +384,6 @@ EXCLUDED = {
     'cell_budget_regress.sh': 'a lab wrapper of suites already here',
     'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
-    'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
-                            'negative_driver_outputs still covers its verdicts',
 }
 
 
@@ -397,7 +421,7 @@ def adapt_mutations(steps, out):
 def adapt_policy_faults(steps, out):
     rows = []
     for st in steps:
-        case, reason = POLICY_FAULTS[st['id']]
+        case, reason = (POLICY_FAULTS | TOGETHER_FAULTS)[st['id']]
         path = out / 'run' / st['id'] / 'rows.jsonl'
         got = [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
         said = ' '.join([str(got[0].get('error') or '')] + [str(x) for x in got[0].get('failed') or []]) if got else ''
@@ -775,7 +799,7 @@ def suite_problems(lane, name, st, ident):
 
 
 def chosen(only):
-    names = only.split(',') if only else list(SUITES)
+    names = only.split(',') if only else [n for n, s in SUITES.items() if not s.lab]
     for n in names:
         if n not in SUITES:
             raise SystemExit(f'no suite {n}')
@@ -854,7 +878,7 @@ def main():
         for b in bad:
             print(f'::error::process-wire plan: {b}')
         for name, s in SUITES.items():
-            print(f'{name:28} {len(s.rows):3} required rows')
+            print(f'{name:28} {len(s.rows):3} required rows{", laboratory only" if s.lab else ""}')
         for name, why in EXCLUDED.items():
             print(f'{name:28} excluded: {why}')
         return 1 if bad else 0
