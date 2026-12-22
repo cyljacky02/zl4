@@ -295,7 +295,7 @@ def selftest():
     return 1 if bad else 0
 
 
-def launch(root, name, text, strace_args=(), preexec_fn=None, trace_poll=False):
+def launch(root, name, text, strace_args=(), preexec_fn=None, trace_poll=False, trace_extra=''):
     d = Path(root) / name
     d.mkdir()
     px = pw.Proxy(EXE, d, text)
@@ -303,12 +303,16 @@ def launch(root, name, text, strace_args=(), preexec_fn=None, trace_poll=False):
     # never faulted: the first #178 follow-up RED was void for that reason).
     # `trace_poll` traces it with nothing injected (the decision calibration).
     trace = TRACE + f',{POLL}' if trace_poll or any(a.startswith(f'inject={POLL}:') for a in strace_args) else TRACE
+    # `trace_extra`: more syscalls to trace, the faulted one of a case
+    # included, so the trace can show the fault met the intended call.
+    trace += f',{trace_extra}' if trace_extra else ''
     px.launch(trace=trace, strace_args=strace_args, preexec_fn=preexec_fn)
     px.t0 = time.monotonic()
     return px
 
 
-def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, S), stop_signal_at=None):
+def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, S), stop_signal_at=None, trace_poll=False,
+            trace_extra=''):
     """An attempt that must be refused, under tagged traffic and scrapes.
     With `stop_signal_at`, SIGTERM goes to the proxy (by its pidfd) that
     many seconds after launch, while it is staged: it must then stop
@@ -317,7 +321,7 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     before = len(events(a)), len(events(b))
     w = Watch(name)
     time.sleep(0.05)
-    px = launch(root, name, text, strace_args, preexec_fn)
+    px = launch(root, name, text, strace_args, preexec_fn, trace_poll, trace_extra)
     signalled = None
     if stop_signal_at is not None:
         time.sleep(stop_signal_at)
@@ -339,7 +343,7 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     got = [e[1] for e in events(a)[before[0]:]] + [e[1] for e in events(b)[before[1]:]]
     obs = dict(rc=rc, seconds=secs, errors=err[-3:], **seen, backend_data=got.count('data'),
                backend_probes=got.count('probe'), trace=facts, ports_free=[port_free(p) for p in ports],
-               decision=decision_polls(raw))
+               decision=decision_polls(raw), trace_file=str(px.trace), pid=px.pid)
     if signalled is not None:
         obs['signalled_while_staged'] = signalled
     checks = dict(
@@ -365,10 +369,10 @@ def refused(root, name, text, words, strace_args=(), preexec_fn=None, ports=(P, 
     return obs, checks, log
 
 
-def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=False, trace_poll=False):
+def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=False, trace_poll=False, trace_extra=''):
     """An attempt that must serve: exact echoes, metrics, probes, clean stop."""
     a, b = BACKENDS
-    px = launch(root, name, text, strace_args, preexec_fn, trace_poll)
+    px = launch(root, name, text, strace_args, preexec_fn, trace_poll, trace_extra)
     end = time.monotonic() + 6
     while 'workers running' not in px.text() and time.monotonic() < end and px.p.poll() is None:
         time.sleep(0.01)
@@ -402,7 +406,7 @@ def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=F
     raw = px.trace.read_text()
     obs.update(rc=rc, stop_seconds=round(time.monotonic() - t, 3), warns=[ln for ln in px.text().splitlines() if ln.startswith('[warn')],
                errors=pw.errors(px.text())[-3:], stats_line='stats endpoint on' in px.text(),
-               trace=trace_facts(raw), decision=decision_polls(raw))
+               trace=trace_facts(raw), decision=decision_polls(raw), trace_file=str(px.trace), pid=px.pid)
     if full:
         idle.close()
         stream.close()
@@ -504,9 +508,10 @@ def case_signals_refused(root):
 
 # #178: the activation decision reads the stop signals once more. Zig's
 # `linux.poll` is the `poll` syscall where the arch has one (x86_64) and
-# `ppoll` where it has not (aarch64). The main thread's first zero-timeout
-# poll on the signalfd is `StopSignals.open`'s probe, its second the
-# decision's. Other polls of the main thread come before or between them
+# `ppoll` where it has not (aarch64). `StopSignals.open`'s probe is the
+# wait's own poll (two descriptors, the second -1, and the wait's timeout);
+# the main thread's first zero-timeout one-descriptor poll on the signalfd
+# after it is the decision's. Other polls of the main thread come before or between them
 # (the stats endpoint's start-up test of a scrape's client I/O), and strace
 # counts `when` per thread over every call of the syscall, so each case
 # first calibrates: an unmodified run of the same configuration with the
@@ -522,8 +527,9 @@ DECISION_RESULT = {'fault': r'^-1 EPERM \(.*\(INJECTED\)$', 'unreadable': r'^1 .
 
 
 def decision_polls(trace, name=None):
-    """The main thread's polls on its signalfd (the thread and descriptor of
-    the successful `signalfd4`), in order: zero timeout, injected, result;
+    """The main thread's one-descriptor polls on its signalfd (the thread and
+    descriptor of the successful `signalfd4`), in order: zero timeout,
+    injected, result; its first two-descriptor poll there (`open`'s probe);
     and how many calls of that syscall were injected anywhere."""
     name = name or POLL
     cs, _ = calls(trace)
@@ -533,7 +539,7 @@ def decision_polls(trace, name=None):
         if m:
             sfd, main = m.group(1), tid
             break
-    polls, injected, main_injected, ordinal, injected_ordinals = [], 0, 0, 0, []
+    polls, injected, main_injected, ordinal, injected_ordinals, probe = [], 0, 0, 0, [], None
     for _, tid, n, text in cs:
         if n != name:
             continue
@@ -544,6 +550,10 @@ def decision_polls(trace, name=None):
             ordinal += 1  # this call's `when` for strace
             if inj:
                 injected_ordinals.append(ordinal)
+        if sfd is not None and tid == main and probe is None and \
+                re.match(rf'{name}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd=-1[^\]]*\], 2, ', text):
+            probe = dict(injected=inj, ordinal=ordinal)
+            continue
         if sfd is None or tid != main or not text.startswith(f'{name}([{{fd={sfd}, events=POLLIN}}], 1, '):
             continue
         if name == 'ppoll':
@@ -552,39 +562,41 @@ def decision_polls(trace, name=None):
             zero = text.startswith(f'poll([{{fd={sfd}, events=POLLIN}}], 1, 0)')
         res = re.search(r'\)\s+= (.*)$', text.rstrip())
         polls.append(dict(zero=zero, injected=inj, result=res.group(1) if res else None, ordinal=ordinal))
-    zeros = [q['ordinal'] for q in polls if q['zero']]
-    return dict(syscall=name, signalfd=sfd, main=main, polls=polls[:4], injected_total=injected,
+    zeros = [q['ordinal'] for q in polls if q['zero'] and probe is not None and q['ordinal'] > probe['ordinal']]
+    return dict(syscall=name, signalfd=sfd, main=main, probe=probe, polls=polls[:4], injected_total=injected,
                 injected_main=main_injected, injected_ordinals=injected_ordinals,
-                main_polls=ordinal, decision_ordinal=zeros[1] if len(zeros) >= 2 else None)
+                main_polls=ordinal, decision_ordinal=zeros[0] if zeros else None)
 
 
 def calibrated(d):
     """The decision poll's ordinal from an unmodified run's `decision_polls`:
-    a probe and a decision poll, both zero-timeout on the signalfd and
-    nothing injected anywhere. None when the trace does not show that."""
-    p = d['polls']
-    ok = (d['signalfd'] is not None and d['injected_total'] == 0 and len(p) >= 2 and p[0]['zero'] and p[1]['zero']
-          and d['decision_ordinal'] == p[1]['ordinal'])
+    the probe (two descriptors), then the decision poll as the first
+    one-descriptor poll on the signalfd, zero-timeout, and nothing injected
+    anywhere. None when the trace does not show that."""
+    p, pr = d['polls'], d.get('probe')
+    ok = (d['signalfd'] is not None and d['injected_total'] == 0 and pr is not None and len(p) >= 1 and p[0]['zero']
+          and p[0]['ordinal'] > pr['ordinal'] and d['decision_ordinal'] == p[0]['ordinal'])
     return d['decision_ordinal'] if ok else None
 
 
 def decision_injected(d, scenario):
     """Exactly one injection on the main thread, and it is the decision's
-    poll: the second zero-timeout poll on the signalfd, after an uninjected
-    probe, answering as `scenario` expects; for `eintr`, a third
-    zero-timeout poll, uninjected (the retry). strace counts `when` per
-    thread, so a thread that lives long enough to poll twice is injected
-    too: only a run that serves (`eintr`) gets there, and its other
-    injections are EINTR, reported in the row (`injected_total`); a refused
-    run must show none."""
-    p = d['polls']
+    poll: the first one-descriptor poll on the signalfd, zero-timeout,
+    after an uninjected probe, answering as `scenario` expects; for
+    `eintr`, a second such poll, uninjected (the retry). strace counts
+    `when` per thread, so a thread that lives long enough to poll twice is
+    injected too: only a run that serves (`eintr`) gets there, and its
+    other injections are EINTR, reported in the row (`injected_total`); a
+    refused run must show none."""
+    p, pr = d['polls'], d.get('probe')
     others = d['injected_total'] - d['injected_main']
-    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and len(p) >= 2
-          and d.get('injected_ordinals') == [p[1].get('ordinal')] and (others == 0 or scenario == 'eintr') and len(p) >= 2
-          and p[0]['zero'] and not p[0]['injected'] and p[1]['zero'] and p[1]['injected']
-          and re.search(DECISION_RESULT[scenario], p[1]['result'] or '') is not None)
+    ok = (d['signalfd'] is not None and d['injected_main'] == 1 and pr is not None and not pr['injected'] and len(p) >= 1
+          and p[0]['ordinal'] > pr['ordinal']
+          and d.get('injected_ordinals') == [p[0].get('ordinal')] and (others == 0 or scenario == 'eintr')
+          and p[0]['zero'] and p[0]['injected']
+          and re.search(DECISION_RESULT[scenario], p[0]['result'] or '') is not None)
     if scenario == 'eintr':
-        ok = ok and len(p) >= 3 and p[2]['zero'] and not p[2]['injected']
+        ok = ok and len(p) >= 2 and p[1]['zero'] and not p[1]['injected']
     return bool(ok)
 
 
@@ -596,70 +608,77 @@ def need_poll():
 _SIG = '{pid} signalfd4(-1, [INT QUIT TERM], 8, SFD_CLOEXEC) = 5\n'
 _PP = '{pid} ppoll([{{fd={fd}, events=POLLIN}}], 1, {{tv_sec=0, tv_nsec={ns}}}, NULL, 8) = {res}\n'
 _PX = '{pid} poll([{{fd={fd}, events=POLLIN}}], 1, {ms}) = {res}\n'
+# `StopSignals.open`'s probe, the wait's own poll: written as a poll whose
+# timeout is 'P' in the builders below.
+_PP2 = '{pid} ppoll([{{fd={fd}, events=POLLIN}}, {{fd=-1}}], 2, {{tv_sec=0, tv_nsec=200000000}}, NULL, 8) = {res}\n'
+_PX2 = '{pid} poll([{{fd={fd}, events=POLLIN}}, {{fd=-1}}], 2, 200) = {res}\n'
 EPERM_I, EINTR_I = '-1 EPERM (Operation not permitted) (INJECTED)', '-1 EINTR (Interrupted system call) (INJECTED)'
 
 
 def _arm(*polls, pid=101):
     """An aarch64 trace: signalfd 5 on `pid`, then (pid, fd, ns, result) ppolls."""
-    return _SIG.format(pid=pid) + ''.join(_PP.format(pid=p, fd=f, ns=n, res=r) for p, f, n, r in polls)
+    return _SIG.format(pid=pid) + ''.join((_PP2 if n == 'P' else _PP).format(pid=p, fd=f, ns=n, res=r) for p, f, n, r in polls)
 
 
 def _x86(*polls, pid=101):
-    return _SIG.format(pid=pid) + ''.join(_PX.format(pid=p, fd=f, ms=m, res=r) for p, f, m, r in polls)
+    return _SIG.format(pid=pid) + ''.join((_PX2 if m == 'P' else _PX).format(pid=p, fd=f, ms=m, res=r) for p, f, m, r in polls)
 
 
 T0 = '0 (Timeout)'
 DECISION_SELFTEST = [
     # (name, trace, syscall, scenario, expected decision_injected)
-    ('arm fault, as on the floor', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', True),
-    ('arm unreadable', _arm((101, 5, 0, T0), (101, 5, 0, '1 (left {tv_sec=0, tv_nsec=0}) (INJECTED)')), 'ppoll', 'unreadable', True),
-    ('arm eintr then retry', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', True),
-    ('x86 fault', _x86((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', True),
-    ('x86 unreadable', _x86((101, 5, 0, T0), (101, 5, 0, '1 (INJECTED)')), 'poll', 'unreadable', True),
-    ('x86 eintr then retry', _x86((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'poll', 'eintr', True),
-    ('absent injection', _arm((101, 5, 0, T0), (101, 5, 0, T0)), 'ppoll', 'fault', False),
-    ('x86 trace read as ppoll (wrong syscall)', _x86((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', False),
-    ('arm trace read as poll (wrong syscall)', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', False),
-    ('injected on a worker thread', _arm((101, 5, 0, T0), (102, 7, 50000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
-    ('injected into the open probe', _arm((101, 5, 0, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
-    ('injected on another descriptor', _arm((101, 5, 0, T0), (101, 9, 0, EPERM_I)), 'ppoll', 'fault', False),
-    ('injected into a waiting poll', _arm((101, 5, 0, T0), (101, 5, 200000000, EPERM_I)), 'ppoll', 'fault', False),
-    ('x86 injected into a waiting poll', _x86((101, 5, 0, T0), (101, 5, 200, EPERM_I)), 'poll', 'fault', False),
-    ('a refused run with another thread injected', _arm((101, 5, 0, T0), (101, 5, 0, EPERM_I), (102, 7, 0, EPERM_I)), 'ppoll', 'fault', False),
-    ('two injections on the main thread', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', False),
-    ('eintr, a serving aux thread injected too (as on the floor)', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0), (103, 6, 200000000, EINTR_I)), 'ppoll', 'eintr', True),
-    ('eintr never retried', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', 'eintr', False),
-    ('wrong result for the scenario', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('arm fault, as on the floor', _arm((101, 5, 'P', T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', True),
+    ('arm unreadable', _arm((101, 5, 'P', T0), (101, 5, 0, '1 (left {tv_sec=0, tv_nsec=0}) (INJECTED)')), 'ppoll', 'unreadable', True),
+    ('arm eintr then retry', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', True),
+    ('x86 fault', _x86((101, 5, 'P', T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', True),
+    ('x86 unreadable', _x86((101, 5, 'P', T0), (101, 5, 0, '1 (INJECTED)')), 'poll', 'unreadable', True),
+    ('x86 eintr then retry', _x86((101, 5, 'P', T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'poll', 'eintr', True),
+    ('absent injection', _arm((101, 5, 'P', T0), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('x86 trace read as ppoll (wrong syscall)', _x86((101, 5, 'P', T0), (101, 5, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('arm trace read as poll (wrong syscall)', _arm((101, 5, 'P', T0), (101, 5, 0, EPERM_I)), 'poll', 'fault', False),
+    ('injected on a worker thread', _arm((101, 5, 'P', T0), (102, 7, 50000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('injected into the open probe', _arm((101, 5, 'P', EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+    ('injected on another descriptor', _arm((101, 5, 'P', T0), (101, 9, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('injected into a waiting poll', _arm((101, 5, 'P', T0), (101, 5, 200000000, EPERM_I)), 'ppoll', 'fault', False),
+    ('x86 injected into a waiting poll', _x86((101, 5, 'P', T0), (101, 5, 200, EPERM_I)), 'poll', 'fault', False),
+    ('a refused run with another thread injected', _arm((101, 5, 'P', T0), (101, 5, 0, EPERM_I), (102, 7, 0, EPERM_I)), 'ppoll', 'fault', False),
+    ('two injections on the main thread', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'eintr', False),
+    ('eintr, a serving aux thread injected too (as on the floor)', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0), (103, 6, 200000000, EINTR_I)), 'ppoll', 'eintr', True),
+    ('eintr never retried', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I)), 'ppoll', 'eintr', False),
+    ('wrong result for the scenario', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
     ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) + _PP.format(pid=101, fd=5, ns=0, res=EPERM_I), 'ppoll', 'fault', False),
     # The main thread polls other descriptors before and between (as with
     # the stats endpoint's start-up test, fd 7): the decision is still its
-    # second zero-timeout signalfd poll, at whatever ordinal.
+    # first zero-timeout one-descriptor signalfd poll after the probe, at
+    # whatever ordinal.
     ('arm fault, extra polls before and between',
-     _arm((101, 9, 0, T0), (101, 5, 0, T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
+     _arm((101, 9, 0, T0), (101, 5, 'P', T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
           (101, 5, 0, EPERM_I)), 'ppoll', 'fault', True),
     ('x86 eintr, extra polls before and between',
-     _x86((101, 9, 0, T0), (101, 5, 0, T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, EINTR_I), (101, 5, 0, T0)),
+     _x86((101, 9, 0, T0), (101, 5, 'P', T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, EINTR_I), (101, 5, 0, T0)),
      'poll', 'eintr', True),
     ('arm injected into the poll between (the old when=2, as on the merge)',
-     _arm((101, 5, 0, T0), (101, 7, 200000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
+     _arm((101, 5, 'P', T0), (101, 7, 200000000, EPERM_I), (101, 5, 0, T0)), 'ppoll', 'fault', False),
     ('x86 injected into the poll between',
-     _x86((101, 5, 0, T0), (101, 7, 200, EPERM_I), (101, 5, 0, T0)), 'poll', 'fault', False),
+     _x86((101, 5, 'P', T0), (101, 7, 200, EPERM_I), (101, 5, 0, T0)), 'poll', 'fault', False),
 ]
 
 # (name, unmodified trace, syscall, expected calibrated ordinal)
 ORDINAL_SELFTEST = [
-    ('arm, nothing between', _arm((101, 5, 0, T0), (101, 5, 0, T0)), 'ppoll', 2),
+    ('arm, nothing between', _arm((101, 5, 'P', T0), (101, 5, 0, T0)), 'ppoll', 2),
     ('arm, stats test between, as on the merge',
-     _arm((101, 5, 0, T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
+     _arm((101, 5, 'P', T0), (101, 7, 200000000, '1 ([{fd=7, revents=POLLIN}], left {tv_sec=0, tv_nsec=199999000})'),
           (101, 5, 0, T0)), 'ppoll', 3),
     ('x86, polls before and between, a worker polling meanwhile',
-     _x86((101, 9, 0, T0), (101, 5, 0, T0), (102, 5, 0, T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, T0)),
+     _x86((101, 9, 0, T0), (101, 5, 'P', T0), (102, 5, 0, T0), (101, 7, 200, '1 ([{fd=7, revents=POLLIN}])'), (101, 5, 0, T0)),
      'poll', 4),
     ('a waiting signalfd poll between: not the shape the cases verify',
-     _arm((101, 5, 0, T0), (101, 5, 200000000, T0), (101, 5, 0, T0)), 'ppoll', None),
-    ('only the probe', _arm((101, 5, 0, T0), (101, 7, 0, T0)), 'ppoll', None),
-    ('something injected: not a calibration', _arm((101, 5, 0, T0), (101, 5, 0, EINTR_I)), 'ppoll', None),
+     _arm((101, 5, 'P', T0), (101, 5, 200000000, T0), (101, 5, 0, T0)), 'ppoll', None),
+    ('only the probe', _arm((101, 5, 'P', T0), (101, 7, 0, T0)), 'ppoll', None),
+    ('something injected: not a calibration', _arm((101, 5, 'P', T0), (101, 5, 0, EINTR_I)), 'ppoll', None),
     ('no signalfd', _PP.format(pid=101, fd=5, ns=0, res=T0) * 2, 'ppoll', None),
+    ('a one-descriptor probe, as before #177 asked the wait\'s shape: no probe',
+     _arm((101, 5, 0, T0), (101, 5, 0, T0)), 'ppoll', None),
 ]
 
 
@@ -805,6 +824,164 @@ def case_tuning_denied(root):
     return obs, checks
 
 
+# Syscall numbers for the seccomp filters below: Zig's `linux.poll` is
+# `ppoll` on aarch64 and `poll` on x86_64 (POLL_BY_ARCH).
+SYSCALL_NR = dict(seccomp={'aarch64': 277, 'x86_64': 317}, connect={'aarch64': 203, 'x86_64': 42},
+                  accept4={'aarch64': 242, 'x86_64': 288}, read={'aarch64': 63, 'x86_64': 0},
+                  write={'aarch64': 64, 'x86_64': 1}, poll={'aarch64': 73, 'x86_64': 7})
+RET_ERRNO, RET_USER_NOTIF, RET_ALLOW = 0x00050000, 0x7fc00000, 0x7fff0000
+EPERM, EIO, EPIPE = 1, 5, 32
+
+
+def seccomp_arg(call, action, arg=None, value=None, listener=None):
+    """preexec_fn installing a filter that answers `call` with `action`,
+    only where argument `arg` (its low 32 bits) is `value` when given, and
+    lets everything else through. With `listener` (a socket), the filter's
+    user-notification descriptor is sent over it."""
+    m = os.uname().machine
+    arch = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[m]
+    ld, jeq, ret = 0x20, 0x15, 0x06
+    prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000), (ld, 0, 0, 0)]
+    if arg is None:
+        prog += [(jeq, 0, 1, SYSCALL_NR[call][m]), (ret, 0, 0, action), (ret, 0, 0, RET_ALLOW)]
+    else:
+        prog += [(jeq, 0, 3, SYSCALL_NR[call][m]), (ld, 0, 0, 16 + 8 * arg), (jeq, 0, 1, value),
+                 (ret, 0, 0, action), (ret, 0, 0, RET_ALLOW)]
+    raw = b''.join(struct.pack('HBBI', *f) for f in prog)
+    buf = ctypes.create_string_buffer(raw)
+
+    class Fprog(ctypes.Structure):
+        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
+    fp = Fprog(len(prog), ctypes.addressof(buf))
+    libc = ctypes.CDLL(None, use_errno=True)
+    flags = 1 << 3 if listener else 0  # SECCOMP_FILTER_FLAG_NEW_LISTENER
+
+    def install():
+        if libc.prctl(38, 1, 0, 0, 0) != 0:
+            os._exit(98)
+        fd = libc.syscall(SYSCALL_NR['seccomp'][m], 1, flags, ctypes.byref(fp))
+        if fd < 0:
+            os._exit(98)
+        if listener:
+            socket.send_fds(listener, [b'L'], [fd])
+            os.close(fd)
+    install.keep = (buf, fp)
+    return install
+
+
+def stop_signal_polls(trace):
+    """The main thread's two-descriptor polls whose first descriptor is its
+    signalfd (the wait's shape, and #177's start-up probe of it), each
+    call's result in order; and the one-descriptor polls of any thread that
+    returned an error."""
+    cs, _ = calls(trace)
+    sfd = main = None
+    for _, tid, n, text in cs:
+        m = re.search(r'\)\s+= (\d+)$', text.rstrip()) if n == 'signalfd4' else None
+        if m:
+            sfd, main = m.group(1), tid
+            break
+    two, one_refused = [], []
+    for _, tid, n, text in cs:
+        if n != POLL:
+            continue
+        res = re.search(r'\)\s+= (.*)$', text.rstrip())
+        res = res.group(1) if res else None
+        if re.match(rf'{POLL}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd=-?\d+[^\]]*\], 2, ', text) and tid == main:
+            two.append(res)
+        elif re.search(r'\], 1, ', text) and res and res.startswith('-1 E'):
+            one_refused.append(text[:120])
+    return dict(signalfd=sfd, main=main, two_fd=two[:6], two_fd_n=len(two), one_fd_refused=one_refused[:3])
+
+
+def case_signals_wait_refused(root):
+    """From exec, a seccomp filter answers EPERM to every poll of two
+    descriptors, the shape of the stop signals' wait (the signalfd and the
+    policy socket, or -1), and to nothing else. A run could never read a stop
+    signal, so the start is refused before serving, named; a retry without
+    the filter serves."""
+    need_poll()
+    install = seccomp_arg('poll', RET_ERRNO | EPERM, arg=1, value=2)
+    out, checks = with_retry(root, 'signals_wait_refused', conf(health=False), ['signalfd', 'poll', 'PERM'],
+                             retry_text=conf(health=False), preexec_fn=install, trace_poll=True)
+    p = stop_signal_polls(Path(out['refused']['trace_file']).read_text())
+    out['refused']['stop_signal_polls'] = p
+    checks['two_fd_poll_refused_in_trace'] = p['two_fd_n'] >= 1 and (p['two_fd'][0] or '').startswith('-1 EPERM')
+    checks['no_one_fd_poll_refused'] = p['one_fd_refused'] == []
+    return out, checks
+
+
+def case_signals_wait_fault(root):
+    """After the serving receipt, a seccomp user-notification supervisor
+    answers the stop signals' two-descriptor poll with EPERM for 1.2 s, then
+    lets it through again. Meanwhile the run serves; the log names the
+    failed wait once (not once per poll), and says when it works again; the
+    run's stop policy is unchanged, and SIGTERM after the fault stops it with
+    status 0."""
+    need_poll()
+    import stats_endpoint as se  # its Supervisor; imported here, it imports this module
+    parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    sup = se.Supervisor(parent)
+    sup.errno = EPERM
+    try:
+        px = launch(root, 'signals_wait_fault', conf(health=False), trace_poll=True,
+                    preexec_fn=seccomp_arg('poll', RET_USER_NOTIF, arg=1, value=2, listener=child))
+    finally:
+        child.close()
+    sup.pid = px.pid
+    obs = {}
+    try:
+        end = time.monotonic() + 6
+        while '] serving:' not in px.text() and time.monotonic() < end and px.p.poll() is None:
+            time.sleep(0.01)
+        obs['serving'] = '] serving:' in px.text()
+        if obs['serving']:
+            time.sleep(0.3)
+            obs['before'] = dict(sup.counts)
+            sup.fault = True
+            t = time.monotonic()
+            exact = 0
+            for k in range(12):
+                tag = f'signals_wait_fault-d{k}'
+                exact += pw.exchange('tcp', L4, P, tag)[0] in (f'A:{tag}', f'B:{tag}')
+            obs['during_scrape'] = http_get(S)[0]
+            time.sleep(max(0, 1.2 - (time.monotonic() - t)))
+            obs['during_exact'] = exact
+            obs['during'] = dict(sup.counts)
+            obs['log_during'] = [ln for ln in px.text().splitlines() if 'signalfd' in ln][-3:]
+            sup.fault = False
+            time.sleep(0.6)
+            obs['after'] = dict(sup.counts)
+        t = time.monotonic()
+        obs['rc'] = px.stop(wait=5)
+        obs['stop_seconds'] = round(time.monotonic() - t, 3)
+    finally:
+        sup.done.set()
+        sup.thread.join(2)
+        obs['supervisor'] = dict(joined=not sup.thread.is_alive(), error=sup.error)
+        parent.close()
+        if sup.fd is not None:
+            os.close(sup.fd)
+    log = px.text()
+    named = [ln for ln in log.splitlines() if 'signalfd' in ln and 'PERM' in ln]
+    again = [ln for ln in log.splitlines() if 'signalfd' in ln and 'again' in ln]
+    obs.update(named=named[:3], again=again[:3], errors=pw.errors(log)[-3:])
+    b, d, a = (obs.get(k) or {} for k in ('before', 'during', 'after'))
+    checks = dict(supervised=sup.fd is not None and px.pid is not None,
+                  supervisor_alive_throughout=obs['supervisor'] == dict(joined=True, error=None),
+                  serves=obs['serving'],
+                  supervisor_passed_before=b.get('continued', 0) >= 1 and b.get('faulted') == 0,
+                  supervisor_faulted_during=d.get('faulted', 0) >= 3,
+                  relays_exact_during=obs.get('during_exact') == 12,
+                  metrics_during=obs.get('during_scrape') == 200,
+                  named_during=len([ln for ln in obs.get('log_during', []) if 'PERM' in ln]) == 1,
+                  named_once=len(named) == 1,
+                  says_again=len(again) == 1,
+                  supervisor_passed_after=a.get('continued', 0) > d.get('continued', 0) and a.get('faulted') == d.get('faulted'),
+                  stop_status_0=obs.get('rc') == 0, stop_within_1_5s=obs.get('stop_seconds', 9) <= 1.5)
+    return obs, checks
+
+
 validate = pw.validate_row  # the runner's judgement of one driver invocation
 
 
@@ -812,7 +989,8 @@ CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_s
              signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
              transparent=case_transparent, tuning_denied=case_tuning_denied,
              decision_poll_fault=case_decision_poll_fault, decision_poll_unreadable=case_decision_poll_unreadable,
-             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged)
+             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged,
+             signals_wait_refused=case_signals_wait_refused, signals_wait_fault=case_signals_wait_fault)
 EXE = None
 BACKENDS = None
 

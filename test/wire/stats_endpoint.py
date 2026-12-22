@@ -437,37 +437,7 @@ def seccomp_read_1024(action, listener=None):
     """preexec_fn installing a filter that answers read(fd, buf, 1024) with
     `action` and lets everything else through. With `listener` (a socket),
     the filter's user-notification descriptor is sent over it."""
-    import ctypes
-    import struct
-    m = os.uname().machine
-    arch = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[m]
-    nr = {'aarch64': 63, 'x86_64': 0}[m]
-    ld, jeq, ret = 0x20, 0x15, 0x06
-    prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
-            (ld, 0, 0, 0), (jeq, 0, 3, nr),
-            (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, 1024),
-            (ret, 0, 0, action), (ret, 0, 0, 0x7fff0000)]
-    raw = b''.join(struct.pack('HBBI', *f) for f in prog)
-    buf = ctypes.create_string_buffer(raw)
-
-    class Fprog(ctypes.Structure):
-        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
-    fp = Fprog(len(prog), ctypes.addressof(buf))
-    libc = ctypes.CDLL(None, use_errno=True)
-    nr_seccomp = {'aarch64': 277, 'x86_64': 317}[m]
-    flags = SECCOMP_FILTER_FLAG_NEW_LISTENER if listener else 0
-
-    def install():
-        if libc.prctl(38, 1, 0, 0, 0) != 0:
-            os._exit(98)
-        fd = libc.syscall(nr_seccomp, 1, flags, ctypes.byref(fp))
-        if fd < 0:
-            os._exit(98)
-        if listener:
-            socket.send_fds(listener, [b'L'], [fd])
-            os.close(fd)
-    install.keep = (buf, fp)
-    return install
+    return ax.seccomp_arg('read', action, arg=2, value=1024, listener=listener)
 
 
 class Supervisor:
@@ -478,6 +448,8 @@ class Supervisor:
     def __init__(self, sock):
         self.sock, self.fd, self.pid, self.fault = sock, None, None, False
         self.counts = dict(continued=0, faulted=0, other=0)
+        # What a faulted call answers (EIO unless a case says otherwise).
+        self.errno = 5
         self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -527,7 +499,7 @@ class Supervisor:
             fault = mine and self.fault
             key = 'faulted' if fault else 'continued' if mine else 'other'
             self.counts[key] += 1
-            resp = struct.pack('QqiI', nid, 0, -5 if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
+            resp = struct.pack('QqiI', nid, 0, -self.errno if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
             try:
                 fcntl.ioctl(self.fd, NOTIF_SEND, resp)
             except OSError:

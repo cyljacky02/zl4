@@ -1054,7 +1054,13 @@ descriptor, says so, and its ring's reference lasts until the process exits.
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
 could end the process, and that drains nothing. A seccomp profile written for
-zl4 must allow `signalfd4`.
+zl4 must allow `signalfd4`, and `poll` or `ppoll`: the start asks the very
+poll the wait makes (two descriptors, 200 ms), so a profile that refuses it
+refuses the start; this costs the start up to 200 ms. If that poll fails
+later, while zl4 serves, no stop signal is read until it works again: the
+log says so once, with the errno, and once more when it works again. zl4
+keeps serving meanwhile and asks again every 200 ms; it does not exit on
+its own for that.
 
 ### Exit status
 
@@ -1074,7 +1080,7 @@ What the configuration asks for must work before zl4 serves, or the start is
 refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
-- the stop signals (`signalfd`);
+- the stop signals (`signalfd`, and the poll that waits for them);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of
