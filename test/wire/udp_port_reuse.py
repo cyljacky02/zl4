@@ -167,15 +167,19 @@ class Peers:
 
     def serve(self, wait=0.0):
         """Answer what waits at the backend and read what waits at clients."""
-        by = {c: k for k, c in self.clients.items()}
-        for s in select.select([self.back, *by], [], [], wait)[0]:
+        by = {c.fileno(): (k, c) for k, c in self.clients.items()} | {self.back.fileno(): (0, self.back)}
+        ready = select.poll()
+        for fd in by:
+            ready.register(fd, select.POLLIN)
+        for fd, _ in ready.poll(wait * 1e3):
+            k, s = by[fd]
             while True:
                 try:
                     d, extra, _, peer = s.recvmsg(2048, 64)
                 except BlockingIOError:
                     break
                 if s is not self.back:
-                    self.got[by[s]].append(d.decode())
+                    self.got[k].append(d.decode())
                     continue
                 sec, ns = struct.unpack('qq', extra[0][2])
                 arrived = now() - (time.time() - sec - ns / 1e9)
@@ -298,11 +302,14 @@ def silent(a, td, row, check):
         until(lambda: scrape()['udp_sessions_active'] == 0, 3, 'the flow ends')
         time.sleep(0.05)  # the few ms by which a clock may be behind
         waits.append(round(now() - ended, 2))
-        check(f'its port is free at once, and nothing rests ({len(waits)})', scrape()['udp_ports_resting'] == 0 and
-              bound(PORTS[0]) == [])
-    check('no flow was refused', scrape()[REFUSED] == 0)
-    early = p.early(1.0)
-    check('and none got the port before the distance', early == [] and len(p.seen) == 3, early=early)
+        free = scrape()['udp_ports_resting'] == 0 and bound(PORTS[0]) == []
+        check(f'its port is free at once, and nothing rests ({len(waits)})', free)
+        if not free:
+            break
+    else:
+        check('no flow was refused', scrape()[REFUSED] == 0)
+        early = p.early(1.0)
+        check('and none got the port before the distance', early == [] and len(p.seen) == 3, early=early)
     row.update(idle_ended_after_s=waits, exit=z.stop())
     check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
 
@@ -409,7 +416,7 @@ def untrusted(a, td, row, check):
         check('the start says that it cannot trust the table, and what follows', len(said) == 1 and '[warn ]' in said[0] and
               'reuse_distance' in said[0] and str(made[0]) in said[0], said=said)
         p = Peers()
-        while now() < up + q - 0.3:
+        while now() < up + q - 0.3 and not p.seen:
             k = p.client()
             p.ask(k)
             p.answered(k, 0.1)
