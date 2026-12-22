@@ -530,6 +530,15 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
     };
 }
 
+/// Why no socket could be had, as a refusal's reason.
+fn noSocket(e: sys.FlowSocketError) metrics.UdpMoveRefusal {
+    return switch (e) {
+        error.DescriptorsUnavailable => .descriptors,
+        error.MemoryUnavailable => .memory,
+        error.Sys => .socket,
+    };
+}
+
 /// No local source port or address for the binding: `refuse`, and the count
 /// #168's readers use. While ports of ended flows rest, on any worker, it is
 /// their rest that leaves none: the reuse distance's refusal, and no
@@ -629,13 +638,9 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // (`.socket`) is logged by `sys.fail`, once per refused datagram. The
     // flow's next datagram asks again.
     const opts: sys.UpstreamOpts = .{ .sndbuf = l.cfg.sndbuf, .rcvbuf = l.cfg.rcvbuf };
-    var fd = if (drawn) |d| d.socket(family, opts) else sys.makeDatagramUpstream(server.addr.family, opts) catch |e| return refuse(w, moving, switch (e) {
-        error.DescriptorsUnavailable => .descriptors,
-        error.MemoryUnavailable => .memory,
-        error.Sys => .socket,
-    });
+    var fd = if (drawn) |d| d.socket(family, opts) else sys.makeDatagramUpstream(server.addr.family, opts) catch |e| return refuse(w, moving, noSocket(e));
     // Synchronous: no submission has named this descriptor yet.
-    errdefer if (drawn) |d| d.rollback(w, family) else sys.closeFd(fd);
+    errdefer if (drawn) |d| d.rollback(w, family) else if (fd >= 0) sys.closeFd(fd);
     // A connected datagram socket gives us source filtering and a plain recv
     // for the return path. The session exists only once that connect has
     // succeeded: before it, nothing is published, acquired or counted, and a
@@ -664,10 +669,14 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         }
     };
     // The kernel gives no port away that this run holds, but it may give one
-    // an earlier run used too recently. Then `fd` is another socket, or none.
+    // an earlier run used too recently. Then `fd` is another socket, or none
+    // (-1).
     // The search this took is rested for like the kernel's own. A held socket
     // has a port that had rested when it was bound.
-    const port = if (drawn) |d| d.port(family) else w.ports.settle(&fd, server.addr, opts);
+    const port = if (drawn) |d| d.port(family) else w.ports.settle(&fd, server.addr, opts) catch |e| {
+        searches.asked(began, sys.nowNs(), true); // the ports were there
+        return refuse(w, moving, noSocket(e));
+    };
     if (drawn == null) searches.asked(began, sys.nowNs(), port != null);
     if (port == null) return refuse(w, moving, .reuse_distance);
     // A replacement goes only to a backend that is up. The view fails open
@@ -2535,6 +2544,32 @@ fn movesDuringPortRest(r: *Relay) !void {
     recovery.retry(&r.w);
     try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
     try std.testing.expectEqual(recovery.Shortage.none, p.unavailableReason());
+}
+
+// #187. The first port the kernel offers is too young, and its socket keeps the
+// last descriptor while it rests: what the flow is short of is a descriptor.
+test "a flow whose second try for a source port finds no descriptor is refused for that" {
+    try Relay.inChild(60_000, secondTryWithoutDescriptor);
+}
+
+fn secondTryWithoutDescriptor(r: *Relay) !void {
+    const table = try std.heap.page_allocator.create(reuse.Table);
+    @memset(std.mem.asBytes(table), 0);
+    // Every port in use by a run that is gone.
+    for (&table.ports[0]) |*p| p.store(std.math.maxInt(u64), .monotonic);
+    r.shared.ports = .{ .after_ms = 60_000, .table = table };
+    try r.w.ports.init(&r.shared.ports);
+    var limit: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
+    const tight: linux.rlimit = .{ .cur = @intCast(try lowestFreeFd() + 1), .max = limit.max };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+    const got = admitSession(&r.w, 0, try sys.localAddr(r.client), &.{}, null);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &limit)));
+    try std.testing.expectError(error.Deferred, got);
+    try std.testing.expectEqual(@as(u32, 1), r.w.ports.count());
+    try std.testing.expectEqual(@as(u64, 0), r.stats.udp_flows_refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_flows_refused.get(.descriptors));
+    try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
 }
 
 // #187 meets #173. The worker's share of resting ports is full, of Data's

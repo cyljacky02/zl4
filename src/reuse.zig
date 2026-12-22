@@ -269,19 +269,25 @@ pub const Ports = struct {
     /// Each port found too young keeps its socket, resting for what is left,
     /// and the kernel is asked for another. Null, with `fd` -1, when none was
     /// found in `tries`: what was turned down is not offered again, so the
-    /// flows after this one get further.
-    pub fn settle(self: *Ports, fd: *sys.fd_t, addr: sys.Addr, opts: sys.UpstreamOpts) ?u16 {
+    /// flows after this one get further. An error, with `fd` -1 as well, when
+    /// what the next try lacked was something else than a port.
+    pub fn settle(self: *Ports, fd: *sys.fd_t, addr: sys.Addr, opts: sys.UpstreamOpts) sys.FlowSocketError!?u16 {
         for (0..tries) |n| {
             if (n > 0) {
                 if (self.full()) return null;
-                fd.* = sys.makeDatagramUpstream(addr.family, opts) catch return null;
-                sys.connectDatagram(fd.*, addr) catch break;
+                const next = try sys.makeDatagramUpstream(addr.family, opts);
+                sys.connectDatagram(next, addr) catch |e| {
+                    sys.closeFd(next);
+                    return switch (e) {
+                        error.PortsUnavailable, error.SourceUnavailable => null,
+                        error.DescriptorsUnavailable, error.MemoryUnavailable, error.Sys => |other| other,
+                    };
+                };
+                fd.* = next;
             }
             if (self.accept(fd.*, .open)) |port| return port;
             fd.* = -1;
         }
-        if (fd.* >= 0) sys.closeFd(fd.*);
-        fd.* = -1;
         return null;
     }
 
@@ -738,7 +744,7 @@ test "a run turns down the ports an earlier one used too recently or never gave 
         var fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
         try sys.bind(fd, .{ .family = sys.Addr.AF_INET, .port = port }); // as if the kernel chose it
         try sys.connectDatagram(fd, lab.addr);
-        const got = next.settle(&fd, lab.addr, .{}).?;
+        const got = (try next.settle(&fd, lab.addr, .{})).?;
         try testing.expect(got != young and got != lost);
         try testing.expectEqual(got, portOf(fd).?);
         try testing.expectEqual(@as(u32, @intCast(n)), next.count());
@@ -756,7 +762,7 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     // with no socket, and what it was offered rests.
     for (&t.ports[0]) |*p| p.store(Table.bootNs(), .monotonic);
     var fd = try lab.flow();
-    try testing.expectEqual(@as(?u16, null), next.settle(&fd, lab.addr, .{}));
+    try testing.expectEqual(@as(?u16, null), try next.settle(&fd, lab.addr, .{}));
     try testing.expectEqual(@as(sys.fd_t, -1), fd);
     try testing.expectEqual(@as(u32, Ports.tries), next.count());
 }
