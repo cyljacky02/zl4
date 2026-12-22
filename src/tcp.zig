@@ -1337,6 +1337,30 @@ test "relay: closing cancels each operation by its user_data, closes both socket
     try t.expectNoSqe();
 }
 
+// #185. io_uring waits for a full socket by polling it, and gives up after 128
+// wakes that led to nothing: the send, or the receive, then ends EAGAIN with
+// nothing moved. Taken for a socket error, that closed a relay with a healthy,
+// slow peer and cut its stream short.
+test "relay: a send or a receive the kernel gives back with EAGAIN is asked for again, and the relay stays" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const bid = t.arrive(r.recv(0), "data", true);
+    const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+    t.fail(s.user_data, .AGAIN, 0);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    const again = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+    try t.expectReleased(&.{});
+    t.fail(r.recv(1), .AGAIN, 0);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    try std.testing.expectEqual(r.recv(1), (try t.expectSqe(.RECV)).user_data);
+    t.complete(again.user_data, 4, 0);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].io_errors.get());
+}
+
 // ADR-0006, #21: a zero-copy send carries its slot in its user_data, so the
 // cancel must echo it. And a send that still owes its notification keeps
 // the connection, and the buffer, until that notification arrives.
