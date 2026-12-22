@@ -22,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # `failed` that the row and a check may carry.
 wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version held_at buffers_held strays_sent
     request_after_strays_ms client_got client_got_again ledger asked requests_at_backend replies strays_at_client
-    sessions flows unanswered log'
+    sessions flows unanswered refused listener_drops log'
   --details 'got again rejected ledger dropped strays other replies opened wrong unanswered exit')
 driver="$here/udp_early_datagram.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}

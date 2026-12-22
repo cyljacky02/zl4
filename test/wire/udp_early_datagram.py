@@ -158,11 +158,15 @@ def flood(conn, lo, hi):
 
 def churn(conn, k, secs, rate):
     """One request and one reply per flow, 24 flows at a time and `rate` a
-    second at most, each from an address and port never used before."""
+    second at most, each from an address and port never used before. What a
+    stall of this process kept it from offering is not made up for: a burst
+    of it would ask for more ports than have rested (#187), and flows refused
+    for that are not this case's question."""
     ep, live, n, bad, lost = select.epoll(), {}, 0, 0, 0
     began = now()
     end = began + secs
     while now() < end or live:
+        began = max(began, now() - n / rate - 0.02)
         while len(live) < 24 and n < (now() - began) * rate and now() < end:
             n += 1
             s = udp(3500 + (n >> 16), f'127.{64 + k}.{(n >> 8) & 255}.{n & 255}')
@@ -317,7 +321,9 @@ def at_once_case(a, row, check):
     m = settled()
     acc = account(m)
     n, bad, lost = map(sum, zip(*res))
-    row.update(flows=n, unanswered=lost, ledger=acc, sessions=m['udp_sessions_opened'])
+    row.update(flows=n, unanswered=lost, ledger=acc, sessions=m['udp_sessions_opened'],
+               refused={k.split('"')[1]: v for k, v in m.items() if k.startswith('udp_flows_refused{') and v},
+               listener_drops=m.get('udp_kernel_drops_observed{direction="up"}'))
     require(n >= 50000, f'enough flows: {n}')
     check('no reply is taken for an early datagram', acc['rejected'] == {}, rejected=acc['rejected'])
     check('every reply is its own flow\'s, whole', bad == 0, wrong=bad)
