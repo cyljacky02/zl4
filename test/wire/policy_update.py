@@ -2758,7 +2758,9 @@ class Together:
         t0 = time.monotonic()
         u = update(self.r.binary, self.r.d, conf(self.r.sock, a=a, **self.kw) if isinstance(a, bool) else a, self.r.sock, name)
         self.windows[name] = (t0, time.monotonic())
-        self.shed.append(sum(changed('zl4_cell_shed', self.m0, metrics()).values()))
+        m = metrics()
+        self.shed.append(sum(changed('zl4_cell_shed', self.m0, m).values()))
+        self.level.append(m['zl4_cell_buffers_held{cell="busy"}'])
         self.check(f'updates.{name}', u['rc'] == rc and says in u['out'], want=says, **u)
 
     def tcp_keys(self, name, port, want, n=6):
@@ -2813,7 +2815,7 @@ class Together:
             d, up = self.ul.recvfrom(100)
             require(d == b'owed-%d' % i, 'a request whose reply the driver owes')
             self.owed.append((c, up))
-        self.windows, self.shed = {}, [0]
+        self.windows, self.shed, self.level = {}, [0], []
         self.beat = Beat('beat', r, {p: v['upstream'] for p, v in self.before.items()}, self.bx['upstream'])
         self.switch = sys.getswitchinterval()
         sys.setswitchinterval(0.0002)
@@ -2974,7 +2976,8 @@ class Together:
                    counts=counts, seen=lost)
         self.check('isolation.shed_only_in_its_cell', shed and all('cell="busy"' in k for k in shed)
                    and sum(shed.values()) == sum(lost.values()) and all('"budget"' in k for k in lost), seen=shed)
-        self.check('isolation.overloaded_through_every_update', len(self.shed) == 4 and self.shed == sorted(set(self.shed)), seen=self.shed)
+        self.check('isolation.overloaded_through_every_update', len(self.shed) == 4 and 0 < self.shed[1] < self.shed[3]
+                   and all(h >= 30 for h in self.level), seen=[self.shed, self.level])
         self.check('isolation.within_its_budget', m['zl4_cell_buffers_peak{cell="busy"}'] <= 40, seen=m['zl4_cell_buffers_peak{cell="busy"}'], want=40)
         # The reply owed since before the pressure, to the client that asked.
         c, up = self.owed[0]
