@@ -12,6 +12,7 @@ datagram.
 | `udp_reply_identity.py` | The driver. Phases `wire`, `refusal`, `pressure`. One JSON record per check. |
 | `udp_reply_identity_reference.py` | A second, independent relay (Python, `IP_PKTINFO`/`IPV6_PKTINFO`) that the gate must pass. `--plant NAME` injects one defect. Not a product. |
 | `udp_reply_identity_selftest.py WORKDIR` | The gate's own controls: the clean relay must pass; each of seven plants must fail for its stated reason. |
+| `udp_blocked.sh ZL4 OUT.jsonl [CASE...]` | A supplement, judged on its own: replies blocked on the return path at relief, session expiry and SIGTERM, and the documented UDP cutoff at a stop (#190). `FAULT=` plants a fault that must fail. |
 
 Lab scripts and the original counterexamples: `docs/research/data/2026-12-20-issue186-wire-gate/`.
 The [integrated candidate record](../../docs/research/data/2026-12-20-issue186-wire-gate/candidate/README.md)
