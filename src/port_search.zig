@@ -40,10 +40,16 @@
 //! established relay to a seventh of its rate. (Long before the end it is slow
 //! for another reason, which `sys.searchEveryPort` removes.) But its ports are
 //! taken per destination, and the ring makes the connect, where it cannot be
-//! timed. So what is kept is which backends the last connect found no port
-//! for, and those, however many, share one question every `CONNECT_REST_MS`.
-//! A backend with ports left is never held for another's, and one that a port
-//! is found for is asked freely again.
+//! timed. So what is kept is, for each backend the last connect found no port
+//! for, when it may be asked for again. Those times are given out
+//! `CONNECT_REST_MS` apart, in the order the backends were asked, so however
+//! many there are they cost one question every `CONNECT_REST_MS`, and the turn
+//! that comes up belongs to the one asked longest ago. It keeps that turn until
+//! a connect to it comes: were the turn whoever's came first, a busy backend
+//! that stays without ports would take every one, and a quiet one whose ports
+//! are back would never be asked. The price is that quiet ones may each ask
+//! once at the same moment. A backend with ports left is never held for
+//! another's, and one that a port is found for is asked freely again.
 
 const std = @import("std");
 
@@ -88,25 +94,18 @@ pub const CONNECT_REST_MS = 25;
 
 /// A worker's TCP connects to the backends without a port, together.
 pub const Connects = struct {
-    /// When one may ask again, on the worker's millisecond clock.
-    ask_at: u64 = 0,
+    /// The last turn given out, on the worker's millisecond clock.
+    last_turn: u64 = 0,
 
-    /// Whether a connect may be made to a backend the last one found a port
-    /// for, or none (`portless`).
-    pub fn mayAsk(self: *const Connects, portless: bool, now_ms: u64) bool {
-        return !portless or now_ms >= self.ask_at;
-    }
-
-    /// The ring took a connect to such a backend, which is the question: the
-    /// next comes a rest later, whatever this one finds. One the ring refused
-    /// asked nothing and takes nobody's turn.
-    pub fn asked(self: *Connects, portless: bool, now_ms: u64) void {
-        if (portless) self.ask_at = now_ms + CONNECT_REST_MS;
-    }
-
-    /// The kernel found no port for a connect.
-    pub fn refused(self: *Connects, now_ms: u64) void {
-        self.ask_at = now_ms + CONNECT_REST_MS;
+    /// Give a backend its next turn, in `ask_at`: a rest behind the last one
+    /// given out. When the ring has taken a connect to one without a port,
+    /// whatever that will find, and when a connect found none. One that has
+    /// its turn still to come keeps it. A connect the ring refused asked
+    /// nothing, and its backend's turn stands.
+    pub fn rest(self: *Connects, ask_at: *u64, now_ms: u64) void {
+        if (ask_at.* > now_ms) return;
+        self.last_turn = @max(self.last_turn, now_ms) + CONNECT_REST_MS;
+        ask_at.* = self.last_turn;
     }
 };
 
@@ -177,18 +176,24 @@ test "while ports are short, finding one takes at most a quarter of the time, an
     }
 }
 
-test "backends without a port share one question a rest; one with ports is never held" {
+test "backends without a port are asked for in turn, a rest apart, and a busy one takes no other's turn" {
     var c: Connects = .{};
-    c.refused(1000);
-    try std.testing.expect(c.mayAsk(false, 1000));
-    try std.testing.expect(!c.mayAsk(true, 1000));
-    try std.testing.expect(!c.mayAsk(true, 1024));
-    try std.testing.expect(c.mayAsk(true, 1025));
-    // The next, for this backend or another, in the same lap: allowed until
-    // the ring has taken one.
-    try std.testing.expect(c.mayAsk(true, 1025));
-    c.asked(true, 1025);
-    try std.testing.expect(!c.mayAsk(true, 1025));
-    try std.testing.expect(c.mayAsk(false, 1025));
-    try std.testing.expect(c.mayAsk(true, 1050));
+    var busy: u64 = 0;
+    var quiet: u64 = 0;
+    c.rest(&busy, 1000);
+    try std.testing.expectEqual(@as(u64, 1025), busy);
+    // Refused again before its turn: nothing changes.
+    c.rest(&busy, 1010);
+    try std.testing.expectEqual(@as(u64, 1025), busy);
+    c.rest(&quiet, 1010);
+    try std.testing.expectEqual(@as(u64, 1050), quiet);
+    // The busy one is asked for whenever it may be, for a second.
+    var asked: u32 = 0;
+    for (1010..2010) |now| {
+        if (now < busy) continue;
+        c.rest(&busy, now);
+        asked += 1;
+    }
+    try std.testing.expect(asked >= 38 and asked <= 40);
+    try std.testing.expectEqual(@as(u64, 1050), quiet);
 }

@@ -4019,8 +4019,7 @@ fn refusedConnectsShareTheRest(fx: *Fixture) !void {
         try std.testing.expect(c.state == .connecting and c.refused and !c.connect_armed);
     }
     // The last connect made before them found no port, a rest ago.
-    fx.listeners[0].sel.portless[0] = true;
-    w.connect_searches.refused(w.now);
+    w.connect_searches.rest(&fx.listeners[0].sel.port_ask_at[0], w.now);
     w.now += @import("port_search.zig").CONNECT_REST_MS;
 
     try fx.ringAccepts();

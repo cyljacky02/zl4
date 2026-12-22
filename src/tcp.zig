@@ -306,7 +306,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     // one stalls every flow this worker has. It is asked again only now and
     // then, and a connect in between is refused as the kernel would have
     // refused it (port_search.zig).
-    if (!w.connect_searches.mayAsk(l.sel.portless[bi], w.now)) return connectRefused(w, ci);
+    if (w.now < l.sel.port_ask_at[bi]) return connectRefused(w, ci);
 
     const family = l.group.servers[bi].addr.family;
     const fd = sys.makeUpstreamSocket(family, true, .{
@@ -343,7 +343,8 @@ fn connectUpstream(w: *Worker, ci: u32) void {
         w.submitFor(c, ud, connect);
     if (!submitted) return;
     c.connect_armed = true;
-    w.connect_searches.asked(l.sel.portless[c.backend], w.now);
+    const ask_at = &l.sel.port_ask_at[c.backend];
+    if (ask_at.* != 0) w.connect_searches.rest(ask_at, w.now);
 }
 
 /// Ask again for a connect the ring refused, on the socket and to the backend
@@ -352,7 +353,7 @@ fn connectUpstream(w: *Worker, ci: u32) void {
 /// and each would search for a port in vain (port_search.zig).
 fn connectAgain(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
-    if (w.connect_searches.mayAsk(w.listeners[c.lid].sel.portless[c.backend], w.now)) return connectUpstream(w, ci);
+    if (w.now >= w.listeners[c.lid].sel.port_ask_at[c.backend]) return connectUpstream(w, ci);
     // No submission names it: the ring refused the only one that would have.
     sys.closeFd(c.fd_u);
     c.fd_u = -1;
@@ -394,9 +395,8 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
         // memory) says nothing about the backend: it is retried elsewhere
         // like any failure, but it is not a vote to eject the backend (#169).
         if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend);
-        const portless = cqe.err() == .ADDRNOTAVAIL;
-        l.sel.portless[c.backend] = portless;
-        if (portless) w.connect_searches.refused(w.now);
+        const ask_at = &l.sel.port_ask_at[c.backend];
+        if (cqe.err() == .ADDRNOTAVAIL) w.connect_searches.rest(ask_at, w.now) else ask_at.* = 0;
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;
@@ -404,7 +404,7 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
         return connectRefused(w, ci);
     }
 
-    l.sel.portless[c.backend] = false;
+    l.sel.port_ask_at[c.backend] = 0;
     l.group.reportSuccess(c.backend);
     c.state = .active;
     c.last_ms = w.now;
@@ -1481,4 +1481,37 @@ test "relay: with no source port towards any backend a client is closed without 
     _ = try acceptClient(&t);
     _ = try t.expectSqe(.CLOSE);
     try t.expectNoSqe();
+}
+
+test "relay: a quiet backend without a source port is asked for though a busy one's clients always come first" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .retries = 0, .balance = .round_robin });
+    defer t.deinit();
+    const noPort = struct {
+        /// Accept the next client; whether its backend was asked for a port.
+        /// There is none.
+        fn next(w: *TestWorker) !bool {
+            _ = try acceptClient(w);
+            const first = (try w.nextSqe()).?;
+            const asked = first.opcode == .CONNECT;
+            if (asked) {
+                _ = try w.expectSqe(.LINK_TIMEOUT);
+                w.fail(first.user_data, .ADDRNOTAVAIL, 0);
+            }
+            const close = if (asked) try w.expectSqe(.CLOSE) else first;
+            w.complete(close.user_data, 0, 0);
+            return asked;
+        }
+    }.next;
+    // Round robin sends the first client of each pair to one backend and the
+    // second to the other. Both lose their ports.
+    for (0..2) |_| try std.testing.expect(try noPort(&t));
+    var asked: [2]u32 = @splat(0);
+    for (0..10) |_| {
+        t.w.now += port_search.CONNECT_REST_MS;
+        for (&asked) |*n| n.* += @intFromBool(try noPort(&t));
+    }
+    // Half the turns each, and no more than one a rest together.
+    try std.testing.expect(asked[1] >= 4);
+    try std.testing.expect(asked[0] + asked[1] <= 11);
 }

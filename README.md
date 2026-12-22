@@ -641,8 +641,10 @@ the namespace's `ip_local_port_range` in force); a connect then stays near
 kernel keeps free for programs that bind port 0. A kernel that refuses the
 option is named once, and the search stays as it was. After a connect to a backend
 found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
-the backends in that state, all of them together, until one finds a port;
-connects in between go to another backend or fail as the kernel's refusal
+the backends in that state, all of them together and each in its turn, until
+one finds a port. A backend keeps its turn until a client comes for it, so a
+busy one that stays without ports does not hold off a quiet one whose ports
+are back; quiet ones may then each ask once at the same moment. Connects in between go to another backend or fail as the kernel's refusal
 would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
 backend is penalised. A connect the ring has not taken has not asked, so it
 keeps its turn. A backend with ports left is never held for another's.
