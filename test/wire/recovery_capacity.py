@@ -340,7 +340,7 @@ buffer_size 2048
 sq_entries 256
 stats {STATS[0]}:{STATS[1]}
 tick {'1s' if self.kind == 'short' else '100ms'}
-udp_reuse_after 1s
+udp_reuse_after 3s
 drain_timeout {DRAIN_MS}ms
 cell rec {{
  protect recovery
@@ -459,7 +459,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
         """The old bindings' ports rest (`udp_reuse_after`), each still a
         zl4 socket. Only as one is let go does a reservation take a port, so
         the moves cost the others none; then every reservation is whole."""
-        most, end = 0, time.monotonic() + 3
+        most, end = 0, time.monotonic() + 5
         while True:
             now = self.look()[0]
             gone, new = set(socks) - set(now), set(now) - set(socks)
@@ -661,7 +661,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
             self.check(f'moved.to_ipv{family}_on_its_held_port', got == (up, mine.port), got=got, held=mine.port)
             if got:
                 f['at'], f['port'] = got
-            self.wait_for('the old port to rest', 3, lambda: len(self.held()) == 2)
+            self.wait_for('the old port to rest', 5, lambda: len(self.held()) == 2)
             now = self.held()
             self.check('retired.one_socket_per_family_again', sorted(s.family for s in now.values()) == [4, 6] and
                        mine.inode not in now, held=[(s.family, s.port) for s in now.values()])

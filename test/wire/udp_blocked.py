@@ -333,7 +333,10 @@ listen tcp 0.0.0.0:27205 {{ server 127.0.0.1:31002 }}
                 require(not select.select([client], [], [], 0)[0], 'a held reply left before the worker went on')
                 tracer.detach()
             withdrawn_ns = wait_log('listeners withdrawn')
-            require(udp_rx_queue(upstream[1]) is None, 'the session socket outlived the withdrawal')
+            # The session is over; its socket stays, connected and unread, for
+            # as long as its port rests (#187) or the process lives.
+            require(scrape()['active'] == 0, 'the session outlived the withdrawal')
+            require(udp_rx_queue(upstream[1]) == 0, 'the port of an ended session is not held')
             if fault != 'late_early':
                 backend.sendto(late, upstream)
             check('tcp_relay_echoes_after_withdrawal', echo(b'draining'))
