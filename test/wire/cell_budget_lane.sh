@@ -35,7 +35,7 @@ tar -xzf "$tarball" -C src
 cp src/zig-out/bin/zl4 "zl4-$commit"
 rm -rf src/.zig-cache gcache
 sha256sum "zl4-$commit" "$here/cell_budget.py" "$here/cell_budget.sh" "$here/cell_budget_lane.sh" \
-  "$here/wire_verdict.py" "$here/wire_verdict.sh" >> identity.txt
+  "$here/worker_trace.py" "$here/wire_verdict.py" "$here/wire_verdict.sh" >> identity.txt
 "./zl4-$commit" -V >> identity.txt
 export ZL4_TIMING_LOCK=none
 bin="$run/zl4-$commit"
@@ -55,8 +55,13 @@ for b in on off; do
     if [ "$b" = on ]; then
       row isolate --busy 2 --first --label first-on
       row bytes --label mixed-bytes-on
+      row empty --busy 1 --flows 2 --listener-pending 10 --label empty-listener-on
+      row empty --busy 2 --flows 2 --listener-pending 10 --label empty-listener-cell-on
+      row rollback --workers 2 --label rollback-w2-on
+      row rollback --connects allowed --label rollback-control
     fi
     row flows --workers 2 --budget $b --label "flows-w2-$b"
+    row rollback --budget $b --label "rollback-$b"
     row retire --budget $b --label "retire-$b"
   fi
 done

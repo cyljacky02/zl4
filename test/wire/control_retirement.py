@@ -51,6 +51,24 @@ Cases (expected outcome in parentheses):
               drain gives up, so the refused cancels must be asked for again
               on the drain's own laps (exit 0, nothing left at exit)
 
+Short submissions. zl4's rings use IORING_SETUP_SUBMIT_ALL, so the kernel
+stops short of what it was offered only when it cannot allocate a request,
+which no outside control makes it do on demand; and a seccomp supervisor
+cannot change a call's arguments, only answer for the kernel. So a tracer
+(worker_trace.py) lowers `to_submit` as the call enters: the kernel takes
+that many entries, moves the queue's head by as many, returns the count and
+does not wait, which is what its own short submission does. `tracer` keeps
+what the kernel answered.
+
+  short         the listeners and queue of `window`; from the switch on, every
+                enter offering two entries or more has one taken (exit 0,
+                nothing left at exit)
+  short_control as short, traced alike, every entry taken: the control
+                without the fault (same expectation)
+  short_starved as short, but no entry is ever taken: a planted fault, not a
+                kernel behaviour. What `short` requires must be able to fail,
+                and the stop must still end (the fail-stop within the bound)
+
 Held-relay cases (#184's smoke geometry: `tick 5s`, `drain_timeout 3s`, so
 the tick is longer than the 2 s grace). A real TCP relay, client to backend,
 is proven with an exact echo and then left open and idle at SIGTERM. The
@@ -88,6 +106,9 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_trace  # noqa: E402  the short submissions' control
 
 # ---------------------------------------------------------------------------
 # seccomp user notification, io_uring_enter only
@@ -286,6 +307,9 @@ CASES = {
     'delay': (1, 128, 'delay', False, 'clean'),
     'withhold': (1, 128, 'refuse_all', False, 'failstop'),
     'window_long': (130, 128, 'refuse_window', False, 'clean'),
+    'short': (130, 128, None, False, 'clean'),
+    'short_control': (130, 128, None, False, 'clean'),
+    'short_starved': (130, 128, None, False, 'failstop'),
     'held': (1, 128, None, False, 'clean'),
     'held_early': (1, 128, None, False, 'clean'),
     'held_closed': (1, 128, None, False, 'clean'),
@@ -304,6 +328,13 @@ HELD_BOUND_S = 12.0  # past the baseline's tick-late give-up (~6.5 s)
 # No relay: the tick is longer than the drain and its grace together.
 LONG_TICK = {
     'window_long': (5000, 300, 0.5),
+}
+
+# name: the worker_trace mode from the switch on
+TRACED = {
+    'short': 'short',
+    'short_control': 'pass',
+    'short_starved': 'starve',
 }
 
 UDP_BASE = 41000
@@ -442,7 +473,7 @@ def run_case(binary, case, round_no):
         log = Path(root) / 'log'
         pid, fd = launch(binary, cfg, log, notify=mode is not None)
         child = Child(pid)
-        sup = None
+        sup = tracer = None
         if fd is not None:
             sup = Supervisor(fd)
             sup.start()
@@ -519,6 +550,10 @@ def run_case(binary, case, round_no):
                 time.sleep(0.1)  # several ticks with everything armed
             if sup is not None:
                 sup.switch(mode, delay_ms=30, window_ms=100)
+            if case in TRACED:
+                (tid,) = worker_trace.worker_tids(pid, 1)
+                tracer = worker_trace.WorkerTracer(tid).attach()
+                tracer.mode = TRACED[case]
             t_term[0] = time.monotonic()
             for p in peers:
                 p.start()
@@ -566,6 +601,9 @@ def run_case(binary, case, round_no):
                 sup.done = True
                 sup.join(1)
                 row['supervisor'] = dict(sup.counts)
+            if tracer is not None:
+                tracer.join(1)   # it ends with the thread it traced
+                row['tracer'] = dict(tracer.summary(t_term[0]), mode=tracer.mode, error=tracer.error)
         finally:
             child.kill()
             if fd is not None:
@@ -581,6 +619,14 @@ def run_case(binary, case, round_no):
         row['precondition'] = 'no enter refused during the stop'
     if mode == 'delay' and row['supervisor']['delayed'] == 0:
         row['precondition'] = 'no enter delayed during the stop'
+    if case in TRACED:
+        t = row['tracer']
+        # The witness is the kernel's own answers, not what the tracer meant.
+        seen = {'short': t['short'] > 0 and t['none_taken'] == 0,
+                'pass': t['short'] == t['none_taken'] == 0 and t['in_full'] == t['submitting'] > 0 and t['most_offered'] > 1,
+                'starve': t['none_taken'] == t['submitting'] > 0}[t['mode']]
+        if t['error'] or not seen:
+            row['precondition'] = f"the kernel's answers during the stop are not {t['mode']!r}: {t}"
     if 'precondition' in row:
         return row
     # What `clean` and the fail-stop each require, one named part at a time.

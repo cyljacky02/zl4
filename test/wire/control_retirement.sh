@@ -26,7 +26,7 @@ wire_shape=(--outcome ok --fields 'backend_saw_close_before_term binary_sha256 c
     log_sq_refusals_in_drain log_tail mode peer_end peer_end_ms relay_echo_ok
     replacement_bind_refused sockets_left_at_exit sq_entries supervisor tcp_replacement_accepts
     tcp_replacement_bind_refused tcp_states_at_exit term_at_s term_phase_s term_to_exit_ms tick_ms
-    udp_listeners'
+    tracer udp_listeners'
   --details 'clean end failstop')
 rounds=5  # control_retirement.py's default
 args=("${@:2}")
@@ -39,10 +39,10 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   esac
 done
 if [ -z "$cases" ]; then
-  # Every case, as the driver runs by itself: all 10, or the list was cut short.
+  # Every case, as the driver runs by itself: all 13, or the list was cut short.
   cases=$(python3 -IB "$driver" --list) || { echo "$driver --list failed: which cases there are is unknown" >&2; exit 2; }
   IFS=, read -ra listed <<< "$cases"
-  [ ${#listed[@]} -eq 10 ] || { echo "$driver --list names ${#listed[@]} cases, want 10" >&2; exit 2; }
+  [ ${#listed[@]} -eq 13 ] || { echo "$driver --list names ${#listed[@]} cases, want 13" >&2; exit 2; }
 fi
 raw=$(mktemp)
 trap 'rm -f "$raw"' EXIT
