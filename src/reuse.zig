@@ -550,7 +550,8 @@ test "an ended flow's port is nobody's until it has been silent for the distance
             // Forty of them: the first is kept, whatever its size.
             for (0..40) |_| try lab.late(port, payload);
             try testing.expectEqual(Ports.Turn.again, ports.turn(now + 60_000 + slack_ms));
-            try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 60_000 + slack_ms));
+            // From now on, by the real clock.
+            try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 60_000));
             try testing.expect(!try Lab.free(port));
         }
         try testing.expectEqual(Ports.Turn{ .freed = 3 }, ports.turn(now + 90_000));
