@@ -8,11 +8,11 @@
 # SRC_TARBALL is `git archive COMMIT` of the repository. RUN_DIR is on tmpfs
 # and may exist from an earlier call; a phase never overwrites its output.
 #   build:NAME[+adapter]        NAME is `product` or a mutation of mutate.py
-#   retiring:NAME[:CASE,...]    udp_retiring.sh on that binary; without cases
-#                               the product's rows, or the adapter's
-#   SUITE:NAME[:ARG,...]        another runner of test/wire, by its name
-#                               without .sh: one that makes its own output
-#                               directory, or one that appends to a file
+#   SUITE:NAME[:ARG,...]        a runner of test/wire on that binary, by its
+#                               name without .sh: one that makes its own
+#                               output directory, or one that appends to a
+#                               file. Without cases the runner's own, or on
+#                               the adapter the driver's --list-adapter
 # Each build and each run holds the timing lock once; nothing nests.
 set -uo pipefail
 zig=$1 tarball=$(realpath "$2") commit=$3 run=$4 want_kernel=$5 want_boot=$6
@@ -52,16 +52,16 @@ for phase in "$@"; do
   out=${commit:0:8}-$what-$name n=1
   while [[ -e $out.log ]]; do n=$((n + 1)); out=${commit:0:8}-$what-$name.$n; done
   rc=0
-  if [[ $what == retiring ]]; then
-    list=(); [[ -z $cases ]] || IFS=, read -ra list <<< "$cases"
-    [[ -n $cases || $name != *+adapter ]] || mapfile -t list < <(python3 -IB "$wire/udp_retiring.py" --list-adapter)
-    locked bash "$wire/udp_retiring.sh" "$(bin "$name")" "$run/$out.jsonl" "${list[@]}" > "$out.log" 2>&1 || rc=$?
-    rows=$out.jsonl
-  elif grep -q '^#   '"$what"'.sh ZL4 OUT.jsonl' "$wire/$what.sh"; then
-    locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out.jsonl" ${cases//,/ } > "$out.log" 2>&1 || rc=$?
+  [[ $what != retiring ]] || what=udp_retiring
+  list=(); [[ -z $cases ]] || IFS=, read -ra list <<< "$cases"
+  if [[ -z $cases && $name == *+adapter ]] && grep -q -- "'--list-adapter'" "$wire/$what.py"; then
+    mapfile -t list < <(python3 -IB "$wire/$what.py" --list-adapter)
+  fi
+  if grep -q '^#   '"$what"'.sh ZL4 OUT.jsonl' "$wire/$what.sh"; then
+    locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out.jsonl" "${list[@]}" > "$out.log" 2>&1 || rc=$?
     rows=$out.jsonl
   else
-    ZL4_TIMING_LOCK=none locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out" "" ${cases//,/ } > "$out.log" 2>&1 || rc=$?
+    ZL4_TIMING_LOCK=none locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out" "" "${list[@]}" > "$out.log" 2>&1 || rc=$?
     rows=$out/rows.jsonl
   fi
   note "$out rc=$rc pass=$(grep -c '"verdict": "pass"' "$rows") of $(wc -l < "$rows")"
