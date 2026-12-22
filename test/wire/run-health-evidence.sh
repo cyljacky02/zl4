@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--outcome ok --checks list --fields 'boot_id kernel probes sha256 transitions version_line'
+wire_shape=(--outcome ok --checks list --fields 'boot_id fault kernel probes sha256 transitions version_line'
   --details 'detail')
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 { uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"

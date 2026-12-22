@@ -20,7 +20,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--outcome ok --checks list --fields 'boot_id health_log kernel sha256 version_line'
+wire_shape=(--outcome ok --checks list --fields 'boot_id fault health_log kernel sha256 version_line'
   --details 'detail')
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")

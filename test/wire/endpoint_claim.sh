@@ -25,7 +25,8 @@ wire_shape=(--fields 'arch boot_id driver_sha exe kernel kversion netns nproc ru
     successor_missing:empty successor_wrong:empty sent missing:empty wrong:empty duplicates:empty
     bad:empty diverted:empty changed_tuples:empty leftovers:empty scrapes failed_scrapes:empty
     answered_by at_reap backend binds inet_binds claims_before claims_after claims_after_refusal
-    joined retired_after_s trials winners window_s')
+    joined retired_after_s trials winners window_s strays:empty work:empty incumbent_bad:empty
+    successor_bad:empty')
 driver="$here/endpoint_claim.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"

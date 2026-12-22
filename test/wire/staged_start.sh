@@ -26,7 +26,8 @@ wire_shape=(--fields 'arch boot_id driver_sha exe kernel kversion netns nproc ru
     early_receipts allowed_cpus backend_tcp backend_udp tcp_attempts tcp_connected tcp_answered
     udp_sent udp_answered queued_tcp queued_tcp_relayed queued_udp queued_udp_relayed probes
     probes_before scrapes scrapes_ok scrapes_ok_before rounds successor incumbent_ok incumbent_sent
-    incumbent_stop')
+    incumbent_stop control control_problems:empty ownership pressure problems:empty seen
+    unreleased:empty')
 driver="$here/staged_start.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"

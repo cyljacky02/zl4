@@ -28,13 +28,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--fields 'binary_version boot_id cleanup dir fault kernel logs machine netns observer_errors:empty role
-    uid'
-  --details 'adapter after after_refusal after_retry alive args at bad:empty before counts deltas
-    down_after_s err first first_stop_rc got h1 h2 i_down i_pub io_errors log lost_sends metrics
-    mode now on_tuple out payloads peer peer_resets rc receipts reply_from retry rss_anon_kb seen
-    send_refused sent_bytes series spoof strays:empty streams took_s tries unexplained:empty
-    unledgered:empty want')
+wire_shape=(--fields 'binary_version boot_id cleanup dir driver_nofile fault kernel logs machine netns
+    observer_errors:empty role uid'
+  --details 'ack active adapter admitted after after_refusal after_retry alive answered args at
+    bad:empty before connections count counts datagrams deltas down_after_s during err exchanges
+    extra:empty first first_stop_rc got h1 h2 held_state i_down i_pub inside io_errors kinds log
+    lost_sends max_gap_ms metrics missing:empty mode new_keys now on_tuple other_state out owed
+    payloads peer peer_resets ptrace rc receipts refused reply_from retry rss_anon_kb seen
+    send_refused sent_bytes series spoof state strays:empty streams tcp threads took_s tries
+    triggers udp unanswered unexplained:empty unledgered:empty want window_ms worker_held
+    worker_serving workers')
 driver="$here/policy_update.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
