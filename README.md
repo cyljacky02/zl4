@@ -1173,7 +1173,9 @@ errno:
   route) is not seen here; the checks meet it, each an unknown (`denied`),
   never a fail;
 - the stats endpoint's thread;
-- the listening sockets' required options: `SO_REUSEADDR`, `SO_REUSEPORT`,
+- the listening sockets' required options: `SO_REUSEADDR` (TCP only: on a UDP
+  port it would let any local user bind the port too and receive every
+  datagram), `SO_REUSEPORT`,
   dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs
   `CAP_NET_ADMIN` or `CAP_NET_RAW` in the network namespace) and wildcard
   UDP's packet info.

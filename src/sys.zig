@@ -854,8 +854,9 @@ pub const ListenOpts = struct {
 ///
 /// Two kinds of option (#177; ADR-0027 §5, #166). A required one decides
 /// which traffic the socket takes or whether it can share its port: the reuse
-/// options, dual-stack on IPv6 (the run plan's endpoint checks rely on it),
-/// `freebind`, `transparent` and wildcard UDP's packet info (#186). The
+/// options (SO_REUSEADDR on TCP only), dual-stack on IPv6 (the run plan's
+/// endpoint checks rely on it), `freebind`, `transparent` and wildcard UDP's
+/// packet info (#186). The
 /// kernel refusing one refuses the socket, with a line naming the socket, the
 /// option and the errno. The rest are named best-effort tuning: buffer sizes,
 /// `nodelay`, `defer_accept`, `fastopen` and `notsent_lowat`. A refused one is
@@ -875,7 +876,12 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     const fd: fd_t = @intCast(rc);
     errdefer closeFd(fd);
 
-    try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
+    // TCP alone, so that a start does not wait out connections in TIME_WAIT;
+    // no other socket can bind a port that is listened on. On a UDP port it
+    // would let any local user bind beside us with the same option, and the
+    // kernel then gives the newcomer every datagram. SO_REUSEPORT is what the
+    // workers' sockets share a port by, and only with their own user.
+    if (opts.stream) try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
     if (opts.reuseport) try at.require(fd, SOL_SOCKET, SO_REUSEPORT, "SO_REUSEPORT", ": each worker's socket joins one group on this port");
     if (addr.family == Addr.AF_INET6) {
         var v6only: i32 = 0;
@@ -1231,6 +1237,18 @@ test "a TCP upstream socket has its source port searched among all of them, a UD
         try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.getsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&range), &len)));
         try std.testing.expectEqual(@as(u32, if (stream) 0xffff0001 else 0), range);
     };
+}
+
+test "no socket can bind a UDP listener's port by asking for SO_REUSEADDR" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const listener = try makeListener(try Addr.parse("127.0.0.1:0"), .{ .stream = false });
+    defer closeFd(listener);
+    const other = try socket(Addr.AF_INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer closeFd(other);
+    try setOpt(other, SOL_SOCKET, SO_REUSEADDR, 1);
+    var ss: posix.sockaddr.storage = undefined;
+    const len = (try localAddr(listener)).toSockaddr(&ss);
+    try std.testing.expectEqual(E.ADDRINUSE, linux.errno(linux.bind(other, @ptrCast(&ss), len)));
 }
 
 test "an address is read from kernel form at any offset, aligned or not" {
