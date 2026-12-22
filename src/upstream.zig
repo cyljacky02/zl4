@@ -973,18 +973,30 @@ test "views stay one generation each and return while publications race them" {
     };
     var stop: std.atomic.Value(bool) = .init(false);
     const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &stop });
+    // Stopped and joined on every path, a failed expectation included,
+    // before the slots it publishes into are freed.
+    defer {
+        stop.store(true, .release);
+        t.join();
+    }
+    // At least 20000 looks, and on until one view came from a publication
+    // (a generation past the first), within a deadline: a run whose views
+    // all predate the writer's first publication proves nothing.
     var seen: usize = 0;
-    for (0..20000) |_| {
+    var published: usize = 0;
+    var looks: usize = 0;
+    const deadline = sys.nowMs() + 10_000;
+    while ((looks < 20000 or published == 0) and sys.nowMs() < deadline) : (looks += 1) {
         const v = g.view() orelse continue;
         seen += 1;
+        if (v.generation > 1) published += 1;
         const want: [2]bool = if (v.generation == 1) .{ true, true } else if (v.generation % 2 == 0) .{ true, false } else .{ false, true };
         try std.testing.expectEqual(want[0], v.assignable.isSet(0));
         try std.testing.expectEqual(want[1], v.assignable.isSet(1));
     }
-    stop.store(true, .release);
-    t.join();
     try std.testing.expect(pol.generation() > 1);
     try std.testing.expect(seen > 0);
+    try std.testing.expect(published > 0);
 }
 
 test "pick avoids the failed backend on retry" {
