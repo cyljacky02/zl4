@@ -29,7 +29,7 @@ MUT = {
     'blind-end': ('reuse', "self.free(r.fd, if (heard(r.fd)) freshMs() else ", "self.free(r.fd, if (false) freshMs() else "),
     # A resting port is entered as last used when its rest began.
     'rest-unmarked': ('reuse', "            self.free(fd, last);\n            return false;\n        }\n",
-                      "            self.free(fd, last);\n            return false;\n        }\n        if (self.rule.table) |t| if (portOf(fd)) |port| t.used(port, last);\n"),
+                      "            self.free(fd, last);\n            return false;\n        }\n        if (self.rule.table) |t| if (sourceOf(fd)) |a| t.used(a, last);\n"),
     # A table that cannot be trusted is no reason to wait.
     'no-wait': ('reuse', "    if (wait > 0) rule.opens_at_ms = freshMs() + wait;\n", ""),
     # A reservation takes a port at the retirement, while the old one rests.
