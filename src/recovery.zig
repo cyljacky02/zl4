@@ -614,11 +614,12 @@ const Port = struct { fd: sys.fd_t, port: u16 };
 /// The one way Recovery takes a source port (#187): one that no flow used too
 /// recently, of this run or an earlier one. This run's still rest, so the
 /// kernel does not offer them; one an earlier run used is turned down like a
-/// new flow's, and rests. Held, a port is no flow's, so it stays rested.
+/// new flow's, and rests without its guard, or no late datagram would be heard.
+/// Held, a port is no flow's, so it stays rested.
 fn takeRested(ports: *reuse.Ports, family: Family, searches: *port_search.Searches) Fail!Port {
     for (0..reuse.Ports.tries) |_| {
         const h = try takePort(family, searches);
-        if (ports.accept(h.fd) != null) return h;
+        if (ports.accept(h.fd, .guarded) != null) return h;
     }
     return error.source_port;
 }
@@ -674,6 +675,36 @@ fn guard(fd: sys.fd_t) bool {
 pub fn enableReplies(fd: sys.fd_t) bool {
     const ignored: i32 = 0;
     return linux.errno(linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.DETACH_FILTER, std.mem.asBytes(&ignored), @sizeOf(i32))) == .SUCCESS;
+}
+
+test "a port too young for Recovery rests where a late datagram is heard" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const table = try std.heap.page_allocator.create(reuse.Table);
+    defer std.heap.page_allocator.destroy(table);
+    @memset(std.mem.asBytes(table), 0);
+    // Every port in use by a run that is gone.
+    for (&table.ports[0]) |*p| p.store(std.math.maxInt(u64), .monotonic);
+    const rule = reuse.Rule{ .after_ms = 10_000, .table = table };
+    var ports = reuse.Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    var searches: port_search.Searches = .{};
+    try std.testing.expectError(error.source_port, takeRested(&ports, .ipv4, &searches));
+    try std.testing.expectEqual(@as(u32, reuse.Ports.tries), ports.count());
+    const backend = try sys.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(backend);
+    for (ports.resting.items) |r| {
+        var to = sys.Addr.parse("127.0.0.1:0") catch unreachable;
+        to.port = (try sys.localAddr(r.fd)).port;
+        var ss: posix.sockaddr.storage = undefined;
+        const len = to.toSockaddr(&ss);
+        try std.testing.expectEqual(@as(usize, 4), linux.sendto(backend, "late", 4, 0, @ptrCast(&ss), len));
+    }
+    // Past every first rest, and before the end of any that began again.
+    sys.sleepMs(20);
+    const due = sys.nowMs() + 10_000;
+    for (0..reuse.Ports.tries) |_| try std.testing.expectEqual(reuse.Ports.Turn.again, ports.turn(due));
+    try std.testing.expectEqual(reuse.Ports.Turn.idle, ports.turn(due));
 }
 
 test "a held socket keeps its port through connect, drops what came before the guard is lifted, and no other socket can bind the port" {

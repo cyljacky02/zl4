@@ -277,7 +277,7 @@ pub const Ports = struct {
                 fd.* = sys.makeDatagramUpstream(addr.family, opts) catch return null;
                 sys.connectDatagram(fd.*, addr) catch break;
             }
-            if (self.accept(fd.*)) |port| return port;
+            if (self.accept(fd.*, .open)) |port| return port;
             fd.* = -1;
         }
         if (fd.* >= 0) sys.closeFd(fd.*);
@@ -287,8 +287,10 @@ pub const Ports = struct {
 
     /// The port the kernel gave `fd`, if no run used it within Q (0 without a
     /// table). Else null, and the socket is no longer the caller's: it rests
-    /// for what is left.
-    pub fn accept(self: *Ports, fd: sys.fd_t) ?u16 {
+    /// for what is left. A `guarded` one has a filter that dropped whatever
+    /// reached it so far, which nobody saw: the filter goes, and the socket
+    /// rests for the whole distance.
+    pub fn accept(self: *Ports, fd: sys.fd_t, ears: enum { open, guarded }) ?u16 {
         const t = self.rule.table orelse return 0;
         const source = sourceOf(fd) orelse {
             sys.closeFd(fd);
@@ -297,8 +299,10 @@ pub const Ports = struct {
         const left = t.restLeft(source, self.rule.after_ms);
         if (left == 0) return source.port;
         t.inUse(source); // resting here from now on
+        const ignored: i32 = 0;
+        if (ears == .guarded) _ = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.DETACH_FILTER, @ptrCast(&ignored), @sizeOf(i32));
         quiet(fd);
-        self.push(.{ .due_ms = freshMs() + left, .fd = fd, .lid = none });
+        self.push(.{ .due_ms = freshMs() + if (ears == .guarded) self.rule.after_ms else left, .fd = fd, .lid = none });
         return null;
     }
 
@@ -810,7 +814,7 @@ test "one port number used over IPv4 and over IPv6 is two ports: neither's rest 
     try sys.bind(fd, .{ .family = sys.Addr.AF_INET6, .port = port });
     const backend = try sys.localAddr(six);
     try sys.connectDatagram(fd, backend);
-    try testing.expectEqual(@as(?u16, port), ports.accept(fd));
+    try testing.expectEqual(@as(?u16, port), ports.accept(fd, .open));
     // It ends, long silent; the other is still in use.
     ports.use(backend, port);
     const now = sys.nowMs();
