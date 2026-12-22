@@ -516,8 +516,7 @@ holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
 entirely if the worker finishes draining before io_uring issues it. The
 listener is shut down at once, and its descriptor is closed only once the
-kernel has taken every entry queued before that: a UDP reply among them names
-it. The ring can refuse the drain's submit or take only part of it, and what
+kernel has taken every queued entry that names it, as a UDP reply does. The ring can refuse the drain's submit or take only part of it, and what
 it takes later must not find the number on another thread's socket. If the
 ring never takes them, the descriptor lasts until the process exits.
 
@@ -1209,7 +1208,7 @@ zl4 must be able to read the required options, including `SO_PROTOCOL` and
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker
 whose ring becomes unusable cannot cancel its accept: it lets go of
-its descriptor, unless an entry its ring never took may name it, says so, and
+its descriptor, unless an entry its ring never took names it, says so, and
 its ring's reference lasts until the process exits.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start

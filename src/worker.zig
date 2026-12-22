@@ -336,9 +336,6 @@ pub const Worker = struct {
     drain_deadline: u64 = 0,
     /// The drain has said its listeners are withdrawn (`noteWithdrawn`).
     withdrawn: bool = false,
-    /// The end of the submission queue when the listeners were withdrawn: no
-    /// entry past it names one (`closeListeners`).
-    withdrawn_tail: u32 = 0,
     /// Published by the worker thread once `init` has settled: 1 when it
     /// succeeded, 2 when it failed, and then only once `deinit` has run, so
     /// the worker's listening sockets are already closed.
@@ -678,14 +675,12 @@ pub const Worker = struct {
     /// An owned listener is shut down, which takes it out of service whatever
     /// still references it. A borrowed one is not: shutdown(2) would disable
     /// the holder's socket, and its successor's, too. Only this worker's
-    /// descriptor is closed, or kept until the process exits while an entry
-    /// the ring never took may name it (`closeListeners`). The accept this
-    /// ring armed on the socket cannot
-    /// be cancelled through an unusable ring, so it keeps a reference until
+    /// descriptor is closed, or kept until the process exits if an entry the
+    /// ring never took names it (`closeListeners`). The accept this ring
+    /// armed on the socket cannot be cancelled through an unusable ring, so it keeps a reference until
     /// the process exits, and is said so; the run's endpoint claim, held
     /// until then too, keeps a successor from starting before it has gone.
     pub fn retainAfterRingFailure(self: *Worker) void {
-        if (!self.draining) self.withdrawn_tail = self.ring.sq.sqe_tail;
         for (self.listeners) |*l| {
             // A drain may have closed the descriptor already and still owe
             // the accept's cancel: that reference is said too.
@@ -1616,7 +1611,6 @@ pub const Worker = struct {
         // shutdown below. This is not a delivery guarantee: the ring may
         // refuse, or take only some, and those left fail at the shutdown.
         // `closeListeners` keeps their descriptor until they are taken.
-        self.withdrawn_tail = self.ring.sq.sqe_tail;
         _ = self.ring.submit() catch {};
         // The drain is bounded: past this, `settle` gives up waiting.
         self.abandon_at = self.drain_deadline + retire_grace_ms;
@@ -1664,17 +1658,20 @@ pub const Worker = struct {
         self.closeListeners();
     }
 
-    /// Close the withdrawn listeners' descriptors once the kernel has taken
-    /// every entry queued before the withdrawal, all that can name one: until
-    /// then the kernel has yet to look the number up, and closed, it may by
-    /// then be whatever another thread has opened (ADR-0006). Asked again
-    /// every lap (`finishLap`). On a ring that never takes them, the
-    /// descriptors last until the process exits, which that ring causes.
+    /// Close each withdrawn listener's descriptor unless an entry the kernel
+    /// has not taken names it: the kernel has yet to look that number up, and
+    /// closed, it may by then be whatever another thread has opened
+    /// (ADR-0006). Asked again every lap (`finishLap`). On a ring that never
+    /// takes the entry, the descriptor lasts until the process exits, which
+    /// that ring causes.
     fn closeListeners(self: *Worker) void {
-        const since = self.ring.sq.sqe_tail -% self.withdrawn_tail;
-        if (self.ring.sq_ready() > since) return;
-        for (self.listeners) |*l| {
-            if (l.fd >= 0) sys.closeFd(l.fd);
+        const sq = &self.ring.sq;
+        next: for (self.listeners) |*l| {
+            if (l.fd < 0) continue;
+            var at = @atomicLoad(u32, sq.head, .acquire);
+            while (at != sq.sqe_tail) : (at +%= 1)
+                if (sq.sqes[at & sq.mask].fd == l.fd) continue :next;
+            sys.closeFd(l.fd);
             l.fd = -1;
         }
     }

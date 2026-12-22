@@ -6,7 +6,7 @@ window expires empty — keep waiting for the first completion until an outer
 bound `T`, with no context switch on the transition. Folded into zl4's loop
 (`min_wait <us>`), the window becomes a batching stage in front of every wait
 and the maintenance tick becomes the outer bound, replacing the permanently
-armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:1002-1013`) — one SQE, CQE and
+armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:997-1008`) — one SQE, CQE and
 dispatch per `tick_ms` per worker gone, an empty wait's ETIME standing in for
 the tick at idle. *(Line reference corrected 2026-09-02: `:497` was exact
 when written, pushed down by the recv-bundle work for issue #43; `armTick`
