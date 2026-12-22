@@ -18,6 +18,15 @@ label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'arch boot_id driver_sha exe kernel kversion netns nproc runner sha started version kind rc
+    errors warns lines receipt fault seconds stop_seconds t_serving serving_after serving_line
+    signalled_after alive_after_deadline closed stale:empty exact wrong:empty earliest
+    early_receipts allowed_cpus backend_tcp backend_udp tcp_attempts tcp_connected tcp_answered
+    udp_sent udp_answered queued_tcp queued_tcp_relayed queued_udp queued_udp_relayed probes
+    probes_before scrapes scrapes_ok scrapes_ok_before rounds successor incumbent_ok incumbent_sent
+    incumbent_stop')
 driver="$here/staged_start.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -32,22 +41,22 @@ mkdir "$out"
 } > "$out/identity.txt"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  mapfile -t cases < <(python3 -IB "$driver" --list)
+  wire_cases "$driver" 12 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
-fail=0
+fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
   rc=0
-  raw=$("${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
+  "${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       keep=$1; shift
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         env KEEP_DIR="$keep" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
-    ' _ "$(realpath "$out")" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
+    ' _ "$(realpath "$out")" "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
   # One judgement for every runner (wire_verdict.py): no row, extra output,
   # invalid JSON, another case, missing or failed checks, or a status that
   # contradicts the row is never a pass.

@@ -18,6 +18,9 @@ label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'identity observed')
 driver="$here/lifecycle_receipts.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -31,20 +34,20 @@ out=$(realpath "$out")
 } > "$out/identity.txt"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  mapfile -t cases < <(python3 -IB "$driver" --list)
+  wire_cases "$driver" 17 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
-fail=0
+fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
   rc=0
-  raw=$("${locked[@]}" sudo -n timeout -k 5 90s unshare -n bash -ec '
+  "${locked[@]}" sudo -n timeout -k 5 90s unshare -n bash -ec '
       [[ $(readlink /proc/self/ns/net) != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
-    ' "$driver" --bin "$bin" --case "$c" --label "$label" --root "$out/$c" 2>> "$out/stderr.log") || rc=$?
+    ' "$driver" --bin "$bin" --case "$c" --label "$label" --root "$out/$c" > "$raw" 2>> "$out/stderr.log" || rc=$?
   # One judgement for every runner (wire_verdict.py): no row, extra output,
   # invalid JSON, another case, missing or failed checks, or a status that
   # contradicts the row is never a pass.

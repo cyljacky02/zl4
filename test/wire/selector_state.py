@@ -667,7 +667,7 @@ def selftest():
                    input=raw, capture_output=True, text=True, timeout=30)
         return 'pass' if v.returncode == 0 else 'not pass' if v.returncode == 1 else f'judge exit {v.returncode}'
 
-    good = dict(case='concurrent_flip', verdict='pass', checks={'flips.all_applied': dict(ok=True, flips=400)}, failed=[])
+    good = dict(case='concurrent_flip', verdict='pass', checks={'flips.all_applied': dict(ok=True)}, failed=[])
     ok = json.dumps(good, sort_keys=True)
     nested = dict(ok=True, verdict='pass')
     for name, raw, case, rc, want in (
@@ -733,9 +733,10 @@ def selftest():
         s = judge_scrape(body, 7901, last)
         expect(name, (s['ab'], why in (s['problems'] or [''])[0]), ((None, None), True))
     for name, raw, want in (
-        ('answer.complete', b'HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nx 1\r\n', 'x 1\r\n'),
-        ('answer.truncated', b'HTTP/1.0 200 OK\r\nContent-Length: 50\r\n\r\nx 1\n', 'error'),
-        ('answer.repeated_length', b'HTTP/1.0 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nx 1\n', 'error'),
+        ('answer.complete', b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx 1\r\n', 'x 1\r\n'),
+        ('answer.truncated', b'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nx 1\n', 'error'),
+        ('answer.repeated_length', b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nx 1\n', 'error'),
+        ('answer.http_1_0', b'HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nx 1\r\n', 'error'),
     ):
         try:
             got = wv.document(raw)

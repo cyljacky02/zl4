@@ -22,6 +22,16 @@ shift 2
 here=$(dirname "$(realpath "$0")")
 scratch=${GATE_TMP:-$(dirname "$out")}
 mkdir -p "$scratch"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'arch binary boot_id cmdline gate_sha256 gid kernel kernel_version pressure_cases python sha256
+    uid version'
+  --details 'accept_dad anyip arrived asymmetric at bad:empty bad_total:empty buffer_size client
+    client_socket_drops counted counted_errors delta destinations dropped_on_wire elapsed_s exact
+    expected extra:empty forwarding got have limits listener log log_tail metrics missing:empty
+    offered other port_free prefix qdisc_drops reached reason replies reply_limit request_limit
+    rp_filter sampled_bufs_held sent size socket_drops src status tag taken_in tracked_by
+    unicast_verdict upstream_copies upstreams want want_at want_src')
 phases=wire,refusal,pressure  # udp_reply_identity.py's default
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
@@ -37,6 +47,6 @@ sudo -n GATE_TMP="$scratch" timeout --kill-after=10s "${GATE_TIMEOUT:-900}" unsh
     --expect-kernel "$(uname -r)" --expect-boot-id "$(cat /proc/sys/kernel/random/boot_id)" "$@"
 rc=$?
 echo "udp_reply_identity rc=$rc out=$out" >&2
-tail -n "+$((before + 1))" "$out" 2>/dev/null | python3 -IB "$here/wire_verdict.py" ledger "" "$rc" "$phases" >&2 && exit 0
+tail -n "+$((before + 1))" "$out" 2>/dev/null | python3 -IB "$here/wire_verdict.py" ledger "" "$rc" "$phases" "${wire_shape[@]}" >&2 && exit 0
 [ "$rc" -eq 2 ] && exit 2
 exit 1

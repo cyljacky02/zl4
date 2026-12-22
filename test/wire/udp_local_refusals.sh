@@ -15,14 +15,21 @@ zl4=$(realpath "$1")
 out=$2
 here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
-rc=0
-raw=$(sudo -n timeout --kill-after=10s 120s unshare --net --fork bash -ec '
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--outcome ok --fields 'before_stop binary boot_id config_sha256 control descriptors descriptors_soft_limit exit
+    final_refused health_accepts kernel log_errors log_head machine netns pid port_range
+    proxy_nofile python reconcile sessions start'
+  --details 'accepts before delta down exit final late:empty lines now refused retried routes seen sent
+    snapshot socket_lines up')
+rc=0 raw=$out.now
+sudo -n timeout --kill-after=10s 120s unshare --net --fork bash -ec '
   ns=$(readlink /proc/self/ns/net)
   [[ $ns != $(readlink /proc/1/ns/net) ]]
   ip link set lo up
   export ISOLATED_NET=$ns
   exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
     python3 -IuB "$3/udp_local_refusals.py" "$2"
-' _ unused "$zl4" "$here") || rc=$?
+' _ unused "$zl4" "$here" > "$raw" || rc=$?
 echo "case udp_local_refusals exit=$rc" >&2
 wire_judge "$out" "$out.raw" udp_local_refusals "" "$rc" "$raw"

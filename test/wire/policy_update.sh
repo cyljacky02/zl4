@@ -26,6 +26,15 @@ label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'binary_version boot_id cleanup dir fault kernel logs machine netns observer_errors:empty role
+    uid'
+  --details 'adapter after after_refusal after_retry alive args at bad:empty before counts deltas
+    down_after_s err first first_stop_rc got h1 h2 i_down i_pub io_errors log lost_sends metrics
+    mode now on_tuple out payloads peer peer_resets rc receipts reply_from retry rss_anon_kb seen
+    send_refused sent_bytes series spoof strays:empty streams took_s tries unexplained:empty
+    unledgered:empty want')
 driver="$here/policy_update.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -33,7 +42,7 @@ mkdir "$out"
   uname -a
   cat /proc/sys/kernel/random/boot_id
   python3 --version
-  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
+  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 # A labelled test adapter (#180) says so in its identity and on every row.
@@ -48,21 +57,21 @@ if [ -n "$fault" ]; then
 fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  mapfile -t cases < <(python3 -IB "$driver" --list)
+  wire_cases "$driver" 15 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
-fail=0
+fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
   rc=0
-  raw=$("${locked[@]}" sudo -n timeout --kill-after=5 60s unshare -n bash -ec '
+  "${locked[@]}" sudo -n timeout --kill-after=5 60s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
-    ' "$driver" --bin "$bin" --case "$c" --label "$label" ${fault:+--fault "$fault"} 2>> "$out/stderr.log") || rc=$?
+    ' "$driver" --bin "$bin" --case "$c" --label "$label" ${fault:+--fault "$fault"} > "$raw" 2>> "$out/stderr.log" || rc=$?
   # One judgement for every runner (wire_verdict.py): no row, extra output,
   # invalid JSON, another case, missing or failed checks, or a status that
   # contradicts the row is never a pass.

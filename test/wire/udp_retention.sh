@@ -17,6 +17,12 @@ set -euo pipefail
 out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'role accounting binary boot_id busy busy_last_second check_log check_rc config cpu driver_sha256
+    drained exit integrity invalid_reasons:empty kernel launch_cell_lines log_tail memory protected
+    qdisc recovery retention rmem_default sha256 tcp_closed_before_stop timing version
+    violations:empty wmem_default wmem_max')
 arm=${2:-} scenario=${3:-} label= prev=
 for a in "$@"; do
   [ "$prev" != --label ] || label=$a
@@ -26,8 +32,8 @@ done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [ "$lock" != none ] || locked=()
-rc=0
-raw=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/udp_retention.py" "$@" < /dev/null) || rc=$?
+rc=0 raw=$out.now
+"${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/udp_retention.py" "$@" > "$raw" < /dev/null || rc=$?
 printf 'rc=%s %s\n' "$rc" "$*" >&2
 st=0
 wire_judge "$out" "$out.raw" "${label:-$arm-$scenario}" "$label" "$rc" "$raw" \
