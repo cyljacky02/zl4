@@ -934,6 +934,23 @@ def main_asleep(r):
 
 
 @case(3)
+def main_cannot_poll(r):
+    """Main's poll of the stop signals is refused from some moment on: it goes
+    on serving and says so (#177), and never reads the stop. Another thread
+    sees it, so the run still ends at its deadline, undrained."""
+    r.config()
+    z = r.serving(notify=('poll',))
+    z.sup.rule = lambda name, t: errno.EPERM if t == z.pid else None
+    if z.until('poll on the signalfd failed with PERM', 3) is None:
+        raise RuntimeError('main\'s poll was not refused')
+    r.relay()
+    r.term(z)
+    r.ended(z, 'cut', waiting='no thread')
+    r.check('no drain began', 'draining' not in z.text())
+    r.successor(z)
+
+
+@case(3)
 def health_thread_stopped(r):
     """An auxiliary that never returns: the health checker."""
     r.config(health=80, stats=False)
@@ -1190,6 +1207,34 @@ def other_signals(r):
     drained_relay(r, c, s, b'client')
     r.ended(z, 'clean')
     r.successor(z)
+
+
+@case(1)
+def restart_time(r):
+    """Nine restarts, each launched at its predecessor's exit, which had a UDP
+    session open: none is refused, and the median answers both transports
+    within 100 ms of its launch, #177's bound for a start with no
+    predecessor (aux_startup.py `start_time`)."""
+    r.config(stop=None, health=80)
+    z, took = r.serving(), []
+    for k in range(9):
+        r.session()
+        r.term(z)
+        r.ended(z, 'clean')
+        y = r.start(tag=f'again{k}')
+        t = first_replies(y)
+        m = re.search(r'start waited (\d+) ms', y.text())
+        took.append(dict(exit_to_launch_ms=ms(z.t_exit, y.launched), start_waited_ms=int(m[1]) if m else 0,
+                         **{f'{p}_ms': ms(y.launched, v) if v else None for p, v in t.items()}))
+        z = y
+        if not all(t.values()):
+            break
+    r.seen['restarts'] = took
+    served = [max(x['tcp_ms'], x['udp_ms']) for x in took if x['tcp_ms'] and x['udp_ms']]
+    r.check('every restart serves TCP and UDP', len(served) == 9, took[-1])
+    r.check('the median restart answers within 100 ms of its launch', len(served) == 9 and sorted(served)[4] <= 100, sorted(served))
+    r.term(z)
+    r.ended(z, 'clean')
 
 
 @case(3)

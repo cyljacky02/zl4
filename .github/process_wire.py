@@ -204,7 +204,7 @@ POLICY_FAULTS = {
     'extra_row': ('socket_exists', r'2 output lines'),
 }
 SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'
-JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint
+JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger
@@ -260,6 +260,14 @@ SUITES = {
     'stats_endpoint': runner('aux_startup.sh', '''port_zero timeouts_refused silent_stop accept_retry client_io_failure
         client_io_after client_io_eof client_io_eintr accept_denied accept_short accept_early client_io_readback
         client_io_reply''', driver='stats_endpoint.py'),
+    'stop_deadline': runner('stop_deadline.sh', '''health_groups stop_during_polling silent_metrics idle_workers
+        mixed_flows forced_close refused_submission withheld_submission delayed_completion worker_stopped
+        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
+        main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
+        blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
+        timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
+        live_incumbent foreign_socket foreign_socket_no_wait foreign_socket_leaves stop_while_waiting
+        refused_values release_lag_2000 release_lag_8000''', minutes=15),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),
     'lifecycle_receipts': runner('lifecycle_receipts.sh', '''stalled_activation stalled_stop stalled_update
         stalled_then_read log_err_receipts log_err_refused log_err_partial overflow_pipe overflow_socket control_pipe

@@ -103,6 +103,7 @@ def specs(case_of):
         'aux_startup': rows_runner('aux_startup.sh', 'aux_startup.py', case_of('aux_startup.py'), BOOL),
         'stats_endpoint': rows_runner('aux_startup.sh', 'stats_endpoint.py', case_of('stats_endpoint.py'), BOOL,
                                       env={'DRIVER': '@WIRE@/stats_endpoint.py'}),
+        'stop_deadline': rows_runner('stop_deadline.sh', 'stop_deadline.py', case_of('stop_deadline.py'), okmap(rounds=1)),
         'policy_update': rows_runner('policy_update.sh', 'policy_update.py', case_of('policy_update.py'), okmap(rc=0),
                                      selftest=True),
         'policy_send_refusal': dict(script='policy_send_refusal.sh', driver='policy_update.py', kept='dir',

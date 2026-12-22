@@ -1200,7 +1200,9 @@ refuses the start. That one poll answers at once, so it does not delay the
 start. If the poll fails later, while zl4 serves, no stop signal is read until
 it works again: the log says so once, with the errno, and once more when it
 works again. zl4 keeps serving meanwhile and asks again every 200 ms; it does
-not exit on its own for that.
+not exit on its own for that. A stop asked meanwhile starts no drain, because
+main never reads it; another thread sees it, and the run serves on until
+`stop_timeout` cuts it (status 3).
 
 ### Exit status
 
