@@ -2778,10 +2778,11 @@ class Together:
         want = 'other' if self.fault == 'other_digest' else hashlib.sha256(Path(r.binary).read_bytes()).hexdigest()
         r.timed['sha256'] = image
         self.check('evidence.image_is_the_named_binary', image == want, want=want, seen=image)
-        up = [f'zl4_backend_up{{addr="{H}:{p}",listener="{v}",server="{i}"}}' for v, ps in (
+        # Eligible, not only up: what the workers choose from.
+        up = [f'zl4_backend_eligible{{addr="{H}:{p}",listener="{v}",server="{i}"}}' for v, ps in (
             (f'tcp/{H}:{WEB}', (G1, G2)), (f'udp/{H}:{MOVE}', (M1, M2))) for i, p in enumerate(ps)]
         self.up = up
-        require(until(lambda: all(metrics().get(k) == 1 for k in up), 3) is not None, f'both checked backends are up: {series(metrics(), "zl4_backend_up")}')
+        require(until(lambda: all(metrics().get(k) == 1 for k in up), 3) is not None, f'both checked backends are up: {series(metrics(), "zl4_backend_")}')
         time.sleep(0.3)
         self.before, self.bx, self.bt = r.warm()
         # Round robin is each worker's own: ask until each backend has two.
@@ -2887,7 +2888,7 @@ class Together:
         if self.fault != 'no_outage':
             self.chk[0].outage()
         took = until(lambda: metrics().get(self.up[0]) == 0 and metrics().get(self.up[2]) == 0, 2)
-        self.check('health.outage_seen', took is not None, seen=series(metrics(), 'zl4_backend_up'))
+        self.check('health.outage_seen', took is not None, seen=series(metrics(), 'zl4_backend_'))
         self.bound('health.outage_seen_in_time', took, took <= 2 * 0.1 + 0.3 + 0.3)
         self.tcp_keys('health.new_work_elsewhere', WEB, {'g2'})
         t = tcp_ask(self.web, b'web-during-outage')
@@ -2916,15 +2917,20 @@ class Together:
         datagram replayed; the adapter's flows move now, the product's never."""
         for s in self.held:
             s.close()
-        t0, first, tries = time.monotonic(), None, 0
-        while first is None and time.monotonic() - t0 < 5:
-            tries += 1
+        # A worker that found no port may refuse a little longer without
+        # asking again: recovered is when eight new flows in a row serve.
+        m0, t0, since, row, tries, lost = metrics(), time.monotonic(), None, 0, 0, 0
+        while row < 8 and time.monotonic() - t0 < 5:
+            tries, at = tries + 1, round(time.monotonic() - t0, 3)
             s = self.client()
             LEDGER.udp_send(s, U, f'recover-{tries}'.encode(), want='b1')
             if LEDGER.udp_recv(s, 0.1):
-                first = round(time.monotonic() - t0, 3)
-        self.check('admission.recovered', first is not None, seen=first, tries=tries)
-        self.bound('admission.recovered_in_time', first, first <= RECOVER_S)
+                row, since = row + 1, at if since is None else since
+            else:
+                row, since, lost = 0, None, lost + 1
+        why = changed('zl4_udp_flows_refused', m0, metrics())
+        self.check('admission.recovered', row == 8 and sum(why.values()) == lost, seen=why, count=lost, tries=tries)
+        self.bound('admission.recovered_in_time', since, since <= RECOVER_S)
         seen = []
         for k in range(6):
             for vip, want in ((U, 'b1'), (X, 'c1')):
@@ -2948,7 +2954,7 @@ class Together:
         self.chk[0] = CheckTarget(CHK1)
         self.chk[0].start()
         took = until(lambda: metrics().get(self.up[0]) == 1 and metrics().get(self.up[2]) == 1, 5)
-        self.check('health.recovery_seen', took is not None, seen=series(metrics(), 'zl4_backend_up'))
+        self.check('health.recovery_seen', took is not None, seen=series(metrics(), 'zl4_backend_'))
         self.bound('health.recovery_seen_in_time', took, took <= RECOVER_S)
         self.tcp_keys('health.both_take_new_work', WEB, {'g1', 'g2'}, n=12)
 
