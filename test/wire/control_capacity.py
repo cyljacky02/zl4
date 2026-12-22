@@ -350,26 +350,41 @@ def sockets_of_zl4():
     return out
 
 
+def bound_inactive():
+    """(port, inode) of the namespace's bound but unconnected IPv4 TCP
+    sockets, from sock_diag itself: `ss -B` came after the iproute2 6.1 that
+    Ubuntu 24.04 ships, whose ss prints its usage instead."""
+    request = struct.pack('=BBBxI', socket.AF_INET, socket.IPPROTO_TCP, 0, 1 << 13) + bytes(48)  # TCP_BOUND_INACTIVE
+    out = []
+    with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4) as nl:  # NETLINK_SOCK_DIAG
+        nl.settimeout(5)
+        nl.send(struct.pack('=IHHII', 16 + len(request), 20, 0x301, 1, 0) + request)  # SOCK_DIAG_BY_FAMILY, REQUEST|DUMP
+        while True:
+            data = nl.recv(1 << 16)
+            while data:
+                size, kind = struct.unpack_from('=IH', data)
+                if kind == 3:  # NLMSG_DONE
+                    return out
+                if kind == 2:  # NLMSG_ERROR
+                    raise OSError(-struct.unpack_from('=i', data, 16)[0], 'sock_diag')
+                out.append((struct.unpack_from('!H', data, 20)[0], str(struct.unpack_from('=I', data, 84)[0])))
+                data = data[(size + 3) & ~3:]
+
+
 def tcp_bound_by(inodes):
     """Local TCP ports in the automatic range held by those sockets, and
     their states, from the namespace's sock_diag: connected or pending ones
-    (`ss -tan`) and bound but unconnected ones (`ss -tanB`, Linux 6.6)."""
-    rows = []
-    for flags in ('-tanHe', '-tanBHe'):
-        out = sp.run(['ss', flags], capture_output=True, text=True, timeout=5).stdout
-        for ln in out.splitlines():
-            f = ln.split()
-            ino = re.search(r'ino:(\d+)', ln)
-            if len(f) < 4 or not ino or ino.group(1) not in inodes:
-                continue
-            local = f[3] if flags == '-tanHe' else f[2]
-            port = int(local.rsplit(':', 1)[1])
-            if LO <= port <= HI:
-                rows.append((port, f[0] if flags == '-tanHe' else 'BOUND'))
-    # One row per port; ss lists a bound socket under both views.
+    (`ss -tan`) and bound but unconnected ones (Linux 6.6)."""
+    rows = [(port, 'BOUND') for port, ino in bound_inactive() if ino in inodes]
+    for ln in sp.run(['ss', '-tanHe'], capture_output=True, text=True, timeout=5, check=True).stdout.splitlines():
+        f, ino = ln.split(), re.search(r'ino:(\d+)', ln)
+        if len(f) >= 4 and ino and ino.group(1) in inodes:
+            rows.append((int(f[3].rsplit(':', 1)[1]), f[0]))
+    # One row per port; a bound socket may be listed under both.
     by = {}
     for port, state in rows:
-        by.setdefault(port, set()).add(state)
+        if LO <= port <= HI:
+            by.setdefault(port, set()).add(state)
     return sorted((port, '/'.join(sorted(st))) for port, st in by.items())
 
 

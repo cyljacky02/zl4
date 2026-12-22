@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Exercise failure propagation at the producer boundary without privileges.
 # A failed setup must retain earlier attempts but invalidate their seal.
-set -euo pipefail
+set -Eeuo pipefail
+# A command that fails outside an explicit check ends this test: name it, and
+# show what it wrote, since most of them write to a log.
+unexpected() { # line, command
+  if [ "$BASH_SUBSHELL" != 0 ]; then return; fi
+  if [ -s "${work-}/log" ]; then sed 's/::error::/error: /' "$work/log"; fi
+  echo "::error::wire-lane-test.sh: line $1 failed: ${2%%$'\n'*}"
+}
+trap 'unexpected "$LINENO" "$BASH_COMMAND" >&2' ERR
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

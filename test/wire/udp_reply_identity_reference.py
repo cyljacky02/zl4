@@ -110,8 +110,6 @@ class Relay:
             print('listen udp %s' % l['addr'], flush=True)
             print('    datagrams are relayed whole up to %d bytes from clients and %d from servers'
                   % (self.up_limit, self.bs), flush=True)
-        print('reference relay, plant=%s' % plant, flush=True)
-        print('%d/%d workers running' % (self.workers, self.workers), flush=True)
 
     def reached(self, lst, anc):
         """The local address a datagram was sent to, from its control data."""
@@ -261,6 +259,9 @@ def main(argv):
         srv = HTTPServer((host, int(port)), Metrics)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    # Only now may the gate scrape it or stop it.
+    print('reference relay, plant=%s' % plant, flush=True)
+    print('%d/%d workers running' % (relay.workers, relay.workers), flush=True)
     relay.loop()
 
 

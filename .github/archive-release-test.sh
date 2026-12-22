@@ -2,13 +2,21 @@
 # Exercise the packaging command, not just its gate. Synthetic transport
 # fixture only: relabel archived peers to stand in for both x86_64 lanes.
 # This neither executes the proxy nor produces a distributable archive.
-set -euo pipefail
+set -Eeuo pipefail
+# A command that fails outside an explicit check ends this test: name it, and
+# show what it wrote, since most of them write to a log.
+unexpected() { # line, command
+  if [ "$BASH_SUBSHELL" != 0 ]; then return; fi
+  if [ -s "${work-}/log" ]; then sed 's/::error::/error: /' "$work/log"; fi
+  echo "::error::archive-release-test.sh: line $1 failed: ${2%%$'\n'*}"
+}
+trap 'unexpected "$LINENO" "$BASH_COMMAND" >&2' ERR
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir .github .github/workflows zig-out zig-out/bin evidence
-cp "$here"/{release-gate.py,release-evidence.tsv,wire_case.py,archive-release.sh} .github/
+cp "$here"/{release-gate.py,release-evidence.tsv,wire_case.py,archive-release.sh,self-tests.sh} .github/
 cp "$here/workflows/test.yml" .github/workflows/
 export VERSION=0.0.0-fixture NAME=fixture NOTES=notes
 touch LICENSE README.md zl4.conf.example notes

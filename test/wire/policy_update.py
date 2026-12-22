@@ -84,7 +84,7 @@ Cases (one JSON row each):
                           generation 1 and the outcome counts on /metrics.
   held_borrow             #180 on the unmodified binary: the driver holds one
                           of two workers inside a real borrow of B's
-                          generation by ptrace (`BorrowHold`, arm64): the
+                          generation by ptrace (`BorrowHold`): the
                           next update is refused busy within the bound, the
                           other worker serves, the slot is reclaimed when
                           the worker is let go, then B and A serve.
@@ -1912,7 +1912,9 @@ class BorrowHold:
     """Holds one worker thread of the unmodified proxy inside a real policy
     borrow, from outside (#180 'withhold retirement'), with nothing built in:
     the driver is the proxy's parent, same uid, so it may ptrace it (Yama
-    scope 0 or 1, no capability, no setting changed). arm64 only.
+    scope 0 or 1, no capability, no setting changed). This class is arm64's;
+    `BorrowHoldX86` is x86_64's, whose debug registers trap after the store
+    instead of before it.
 
     `locate` finds the run's one `upstream.Policy` by reading the process's
     memory (/proc/<pid>/mem): its two weight slots are two slices of the
@@ -2129,12 +2131,131 @@ class BorrowHold:
             self.traced = self.stopped = False
 
 
+X86_REGS = ('r15', 'r14', 'r13', 'r12', 'rbp', 'rbx', 'r11', 'r10', 'r9', 'r8', 'rax', 'rcx', 'rdx', 'rsi', 'rdi', 'orig_rax',
+            'rip', 'cs', 'eflags', 'rsp', 'ss', 'fs_base', 'gs_base', 'ds', 'es', 'fs', 'gs')  # struct user_regs_struct
+X86_NUMBER = ('rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi', 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15')
+
+
+def x86_locked_add(code, regs, start):
+    """(what it adds, to which address, its length) if `code`, the bytes at
+    `start`, begins with a locked 32-bit add, sub, inc or dec of a constant
+    in memory; else None. That is how a `fetchAdd` or `fetchSub` whose
+    result is not used is compiled for x86_64."""
+    try:
+        i, rex = 1, 0
+        if code[0] != 0xF0:
+            return None
+        if code[i] & 0xF0 == 0x40:
+            rex, i = code[i], i + 1
+        op, modrm, i = code[i], code[i + 1], i + 2
+        mod, reg, rm = modrm >> 6, modrm >> 3 & 7, modrm & 7
+        if rex & 8 or mod == 3 or (op, reg) not in ((0x83, 0), (0x83, 5), (0x81, 0), (0x81, 5), (0xFF, 0), (0xFF, 1)):
+            return None
+        base, index = regs[X86_NUMBER[rm | (rex & 1) << 3]], 0
+        rip = rm == 5 and mod == 0
+        if rm == 4:
+            sib, i = code[i], i + 1
+            base = regs[X86_NUMBER[sib & 7 | (rex & 1) << 3]]
+            if sib & 7 == 5 and mod == 0:
+                base, mod = 0, 2
+            x = sib >> 3 & 7 | (rex & 2) << 2
+            index = regs[X86_NUMBER[x]] << (sib >> 6) if x != 4 else 0
+        size = 4 if rip else (0, 1, 4)[mod]
+        disp, i = int.from_bytes(code[i:i + size], 'little', signed=True), i + size
+        size = {0x83: 1, 0x81: 4, 0xFF: 0}[op]
+        n, i = int.from_bytes(code[i:i + size], 'little', signed=True) if size else 1, i + size
+        if i > len(code):
+            return None
+    except IndexError:
+        return None
+    if rip:
+        base = start + i
+    return (n if (op, reg) in ((0x83, 0), (0x81, 0), (0xFF, 0)) else -n), (base + index + disp) % (1 << 64), i
+
+
+class BorrowHoldX86(BorrowHold):
+    """The same hold on x86_64. The watchpoint is a debug register, set
+    through struct user, and it traps after the store: the worker's +1 is
+    done, by the locked add that ends at its PC (its registers still give
+    the address), and the count reads 1. Watching for the release's -1 the
+    same way would stop the worker after it, with the borrow gone, so the
+    worker is single-stepped from there to the locked add of -1 on that
+    address and stops before it. Between them it copies the generation:
+    a few dozen instructions, no system call."""
+
+    PTRACE_POKEUSER, PTRACE_PEEKUSER = 6, 3
+    DEBUGREG = 848  # offsetof(struct user, u_debugreg)
+    DR6_NONE = 0xFFFF0FF0  # no breakpoint hit, as the CPU leaves it
+    STEPS = 50000
+
+    def slots_available(self):
+        return 4
+
+    def poke_dr(self, n, value):
+        self.pt(self.PTRACE_POKEUSER, self.DEBUGREG + 8 * n, value)
+
+    def watch(self, addrs):
+        self.poke_dr(7, 0)
+        live = [a for a in addrs if a]
+        for i, a in enumerate(live):
+            self.poke_dr(i, a)
+        self.watched = live
+        self.poke_dr(6, self.DR6_NONE)
+        if live:  # each: local enable; on writes (01), of 4 bytes (11)
+            self.poke_dr(7, sum(1 << 2 * i | 0b1101 << 16 + 4 * i for i in range(len(live))))
+
+    def regs(self):
+        raw = self.regset(self.NT_PRSTATUS, bytes(8 * len(X86_REGS)))
+        return {r: int.from_bytes(raw[8 * i:8 * i + 8], 'little') for i, r in enumerate(X86_REGS)}
+
+    def trap(self):
+        signo, code, _ = self.siginfo()  # si_addr is the PC here
+        self.ct.set_errno(0)
+        dr6 = self.libc.ptrace(self.PTRACE_PEEKUSER, self.tid, self.ct.c_void_p(self.DEBUGREG + 48), None)
+        hit = [a for i, a in enumerate(self.watched) if dr6 >> i & 1]
+        regs = self.regs()
+        pc, before = regs['rip'], self.mem(regs['rip'] - 15, 15)
+        # The instruction that ends at the PC and writes what trapped.
+        ends = [(before[-n:].hex(), got[0]) for n in range(4, 16)
+                for got in [x86_locked_add(before[-n:], regs, pc - n)] if got and got[2] == n and [got[1]] == hit]
+        return dict(signo=signo, si_code=code, addr=hit[0] if len(hit) == 1 else 0, pc=hex(pc), dr6=hex(dr6),
+                    before=before.hex(), insn=[e[0] for e in ends], adds=[e[1] for e in ends])
+
+    def take(self):
+        t = self.ev['hit_take']
+        addr = self.addr = t['addr']
+        ok = t['adds'] == [1] and addr - 4 in self.cands
+        self.watch([])
+        self.ev['count_after_take'] = self.u32(addr) if addr else None
+        found, steps, end = None, 0, time.monotonic() + 10
+        while ok and found is None and steps < self.STEPS and time.monotonic() < end:
+            self.pt(self.PTRACE_SINGLESTEP)
+            steps += 1
+            pid = 0
+            while not pid and time.monotonic() < end:
+                pid, st = os.waitpid(self.tid, os.WNOHANG | self.WALL)
+            if not pid or not os.WIFSTOPPED(st) or os.WSTOPSIG(st) != signal.SIGTRAP:
+                self.ev['hit_release'] = dict(status=st, steps=steps)
+                self.stopped = bool(pid) and os.WIFSTOPPED(st)
+                return False
+            regs = self.regs()
+            code = self.mem(regs['rip'], 15)
+            if code[:1] == b'\xf0':
+                got = x86_locked_add(code, regs, regs['rip'])
+                if got and got[:2] == (-1, addr):
+                    found = dict(pc=hex(regs['rip']), insn=code[:got[2]].hex(), adds=got[0], addr=got[1])
+        self.ev['hit_release'] = dict(found or {}, steps=steps)
+        self.ev['count_held'] = self.u32(addr) if addr else None
+        self.ev['reader_offset'] = addr - 4 - self.slots
+        return ok and found is not None and self.ev['count_after_take'] == 1 and self.ev['count_held'] == 1
+
+
 # The hold for each architecture it is written for. What differs is how a
 # watchpoint is set (`slots_available`, `watch`), what a stop there says
 # (`trap`: registers, instruction decoding) and, as arm64 traps before the
 # store and x86_64 after it, how `take` gets from the +1 to the -1. On any
 # other machine the case is an error row, never a skip.
-BORROW_HOLD = {'aarch64': BorrowHold}
+BORROW_HOLD = {'aarch64': BorrowHold, 'x86_64': BorrowHoldX86}
 
 
 def borrow_hold(machine):
@@ -2160,7 +2281,10 @@ def case_held_borrow(r):
     require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
     r.wx = udp_client(5101)
     r.x_first = udp_ask(r.wx, X, b'x-admit', want='c1')
-    old = Cohort(r, 'old_a', (5001, 5002, 5003, 5004), 's1', 'b1')
+    # The kernel spreads these over the two workers. With four, all were the
+    # held worker's about one run in sixteen, and none was left to show the
+    # other one serving old A.
+    old = Cohort(r, 'old_a', tuple(range(5001, 5013)), 's1', 'b1')
     hold = hold_class(px.p.pid)
     time.sleep(0.2)
     th = hold.threads()
@@ -2531,6 +2655,24 @@ def selftest():
     expect('counters.late_drops_series_zero', False, lambda: counter_deltas(full, dict(after, **{late: 0})))
     expect('counters.late_drops_series_nonzero', True, lambda: counter_deltas(full, dict(after, **{late: 2})))
     expect('counters.late_drops_series_before_only', True, lambda: counter_deltas(dict(full, **{late: 0}), after))
+
+    # The instructions as an x86_64 build of zl4 has them and as objdump
+    # reads them; the address is worked out by hand from its operand.
+    regs = dict.fromkeys(X86_REGS, 0) | dict(rax=0x10, rcx=3, rdx=0x7000, rbx=0x9000, rsi=1, rsp=0x5000, r8=0x20, r9=0x100, r12=2, r15=0x6000)
+    for name, code, want in (
+            ('addl $1, 0x40(%rdx,%rcx,4)', 'f083448a4001', (1, 0x704C, 6)),
+            ('subl $1, 0x40(%rdx,%rsi,4)', 'f0836cb24001', (-1, 0x7044, 6)),
+            ('subl $1, 0x40(%rbx,%r12,4)', 'f042836ca34001', (-1, 0x9048, 7)),
+            ('subl $1, (%rcx)', 'f0832901', (-1, 3, 4)), ('subl $1, 0x58(%r15)', 'f041836f5801', (-1, 0x6058, 6)),
+            ('subl $1, 0x10(%r8,%r9)', 'f043836c081001', (-1, 0x130, 7)),
+            ('incl 0x40(%rsp)', 'f0ff442440', (1, 0x5040, 5)), ('decl (%rdx)', 'f0ff0a', (-1, 0x7000, 3)),
+            ('addl $1, 0x100(%rip) at 0x401000', 'f0830500010000' + '01', (1, 0x401108, 8)),
+            ('addl $-1, (%rdx)', 'f08302ff', (-1, 0x7000, 4)),
+            ('addq is 64-bit', 'f0488344c12801', None), ('xaddl returns the count', 'f00fc1540814', None),
+            ('addl without lock', '83448a4001', None), ('cut off', 'f083448a40', None), ('register form', 'f083c001', None)):
+        got = x86_locked_add(bytes.fromhex(code), regs, 0x401000)
+        results.append(got == want)
+        print('ok' if got == want else 'FAIL', f'x86.{name}', '' if got == want else repr(got))
 
     expect('readme.names_exactly_these_series', False, readme_agrees)
     try:

@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+"""The opt-in Process / Wire lane: every product suite under test/wire and
+bench/wire, on one binary, in one booted guest (#193, for #167).
+
+Correctness evidence, not release qualification. It neither makes nor reads
+the release's artifacts (release-evidence.tsv, wire-lane.sh, release-gate.py),
+and passing it does not satisfy #193.
+
+    process_wire.py plan
+        Offline: is every runner in the tree in a suite below, or excluded
+        with its reason, and does each driver still list the rows required of
+        it? Then the names of the suites.
+    process_wire.py run --binary B --sha256 S --revision R --kernel K
+                        --arch A --out DIR [--minutes N]
+        In the guest, as the unprivileged user (process-wire-guest.sh sets it
+        up): checks the binary and the tools, then runs each suite.
+        DIR/<K>/ gets identity.json, status.jsonl (one record per suite),
+        <suite>/ (the runner's output, raw driver output and judged
+        rows.jsonl) and, last, complete.json. A suite's directory is copied
+        there as soon as it ends, so a guest that dies leaves what it had.
+    process_wire.py verify --sha256 S --revision R --arch A --evidence DIR KERNEL...
+        Reads that evidence again, trusting no exit status: one ::error::
+        line per problem, exit 0 only without any.
+
+A row is a pass only as test/wire/wire_verdict.py judges it: the driver
+exited 0 and printed exactly that row, whose checks are named and all ok. The
+runners judge their own; the few drivers without a judging runner are judged
+here (the adapt_* functions) the same way. What fields such a row may carry
+is the runner's own `wire_shape`, read from the runner (`declared`), or the
+shape given here; `verify` holds every kept row to it again. Rows a suite
+requires are named below; a runner's further rows run and must pass too.
+
+For a lab guest, `run` and `verify` also take --only SUITE,... and
+--lab-suffix TEXT, what the lab's own build prints after its commit. Both
+print LAB, neither verdict passes for the other's, and test.yml may use
+neither: `plan` checks that.
+"""
+import argparse
+import ctypes
+import functools
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess as sp
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WIRE = ROOT / 'test/wire'
+CREDIT = ROOT / 'bench/wire'
+sys.path.insert(0, str(WIRE))
+sys.dont_write_bytecode = True
+import wire_verdict as wv  # noqa: E402
+
+NOTE = 'Correctness evidence, not release qualification; by itself it does not satisfy #193.'
+MIN_PYTHON = (3, 12)
+# What the runners and drivers call. No suite uses nft.
+TOOLS = [['bash', '--version'], ['flock', '--version'], ['ip', '-V'], ['modprobe', '--version'], ['python3', '--version'],
+         ['setpriv', '--version'], ['ss', '-V'], ['strace', '-V'], ['sysctl', '--version'], ['tc', '-V'],
+         ['timeout', '--version'], ['unshare', '--version']]
+# Loaded by process-wire-guest.sh; the drivers never load one themselves.
+MODULES = ('cls_u32', 'dummy', 'sch_prio', 'sch_tbf', 'veth')
+ELF_MACHINE = {0x3E: 'x86_64', 0xB7: 'aarch64'}
+
+
+# ---------------------------------------------------------------------------
+# The suites
+# ---------------------------------------------------------------------------
+# A suite is its steps, in order: (row id or None, argv, extra environment).
+# @BIN@ is the binary, @SHA@ its digest, @OUT@ the suite's directory, @LABEL@
+# the lane's label. `rows` are the judged rows it must leave in
+# @OUT@/run/rows.jsonl, one each. `shape` is what a passing row looks like,
+# without it the one the suite's first file, a runner, declares; `own` names
+# the identity fields its runner asks for beside `case` and `label`.
+
+@functools.cache
+def declared(runner):
+    """The shape `runner` declares of its driver's passing row (`wire_shape`
+    in wire_verdict.sh)."""
+    found = re.findall(r'^wire_shape=\((.*?)\)$', (WIRE / runner).read_text(), re.M | re.S)
+    if len(found) != 1:
+        raise ValueError(f'{runner} declares {len(found)} shapes of a passing row, want 1')
+    words = shlex.split(found[0])
+    return wv.Shape(**{k.removeprefix('--'): v for k, v in zip(words[::2], words[1::2], strict=True)})
+
+
+class Suite:
+    def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
+                 fails=False, shape=None, own=''):
+        self.fails = fails  # a negative: its runners must fail, which its adapter judges
+        self.given, self.own = shape, {'case', ident, *own.split()}
+        self.files, self.rows, self.steps = files.split(), rows.split(), steps
+        self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
+
+    @property
+    def shape(self):
+        return self.given or declared(self.files[0])
+
+
+def runner(script, rows, driver=None, lists=True, labelled=True, minutes=10, own=''):
+    """A runner that makes its own output directory and runs every case its
+    driver lists (or, without `lists`, its own default rows)."""
+    argv = ['bash', f'test/wire/{script}', '@BIN@', '@OUT@/run'] + (['@LABEL@'] if labelled else [])
+    driver = driver or script.replace('.sh', '.py')
+    env = {'DRIVER': f'test/wire/{driver}'} if script == 'aux_startup.sh' else {}
+    return Suite(f'{script} {driver}' if lists else script, rows, [(None, argv, env)], minutes=minutes,
+                 lists=driver if lists else None, own=own)
+
+
+def appended(script, steps, rows=None, minutes=10, **kw):
+    """A runner that appends one judged row per call to a file it is given."""
+    return Suite(script, rows or ' '.join(i for i, _ in steps),
+                 [(i, ['bash', f'test/wire/{script}'] + argv, {}) for i, argv in steps], minutes=minutes, **kw)
+
+
+def budget(names, rows, **kw):
+    return appended('cell_budget.sh', [(i, [rows, '@BIN@', *BUDGET_ROWS[i].split(), '--label', i]) for i in names],
+                    own='scenario', **kw)
+
+
+ROWS = '@OUT@/run/rows.jsonl'
+# Root makes a loopback-only namespace; the driver runs as the user.
+NETNS = '''export ISOLATED_NET=$(readlink /proc/self/ns/net)
+[[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
+ip link set lo up
+[ -z "$1" ] || sysctl -q -w net.ipv4.ip_local_port_range="$1"
+shift
+exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs python3 -IuB "$@"'''
+NETNS_ARG = NETNS.replace('python3 -IuB "$@"', 'python3 -IuB "$1" "$ISOLATED_NET" "${@:2}"')
+
+
+def in_netns(seconds, ports, *argv, script=NETNS):
+    return ['sudo', '-n', 'timeout', '-k', '5', str(seconds), 'unshare', '-n', 'bash', '-ec', script, '_', ports, *argv]
+
+
+CREDIT_ROWS = {  # the merge checkpoint's rows of #183
+    'credit-stop': 'credit --burst stop', 'credit-live': 'credit --burst live',
+    'credit-stop-default': 'credit --burst stop --geometry default',
+    'credit-live-default': 'credit --burst live --geometry default',
+    'credit-paced': 'credit --paced', 'credit-one-free': 'credit --burst stop --free 1',
+    'fair-short': 'fair --burst stop --first short', 'fair-long': 'fair --burst stop --first long',
+    'fair-short-8': 'fair --burst stop --first short --waiters 8',
+    'fair-long-8': 'fair --burst stop --first long --waiters 8',
+    'fair-short-8-paced': 'fair --burst stop --first short --waiters 8 --paced',
+    'fair-long-32-default': 'fair --burst stop --first long --waiters 32 --geometry default',
+    'fair-short-32-default': 'fair --burst stop --first short --waiters 32 --geometry default',
+    'stream-long-8': 'fair --stream --batch 16 --rate 500 --first long --waiters 8',
+    'stream-short-8': 'fair --stream --batch 16 --rate 500 --first short --waiters 8',
+    'stream-long-32-default': 'fair --stream --batch 16 --rate 500 --first long --waiters 32 --geometry default',
+    'stream-short-32-default': 'fair --stream --batch 16 --rate 500 --first short --waiters 32 --geometry default',
+    'stream-1000-long-8': 'fair --stream --rate 1000 --first long --waiters 8',
+    'zero': 'zero --burst stop', 'zero-default': 'zero --burst stop --geometry default',
+    'zero-4s': 'zero --burst stop --window 4', 'zero-40': 'zero --burst stop --waiters 40',
+    'zero-40-default': 'zero --burst stop --waiters 40 --geometry default', 'nopress': 'nopress',
+    **{f'strand-{c}{suffix}': f'strand --cause {c}{args}' for c, controls in (
+        ('none', 1), ('retire', 1), ('reset', 1), ('reuse', 1), ('refuse', 1), ('refuse_long', 0))
+       for suffix, args in (('', ''), ('-control', ' --pressure off'))[:1 + controls]},
+}
+# strand-refuse_long is red on 1f48e6f: a refusal over several laps spends
+# every waiter's turn, and only the tick then recovers them (#183). It is a
+# required row like the others, so this suite and the lane fail, naming it,
+# until the product meets it.
+# cell_budget_lane.sh's `all` rows and #182's stream rows. Without the budget
+# a busy bulk cell starves the protected listener: those rows are
+# counterexamples, which must violate the requirement (BUDGET_NEGATIVES).
+BUDGET_ROWS = {
+    **{f'{name}-{b}': f'{args} --budget {b}' for b in ('on', 'off') for name, args in {
+        'isolate1': 'isolate --busy 1', 'isolate2': 'isolate --busy 2',
+        'reserve-shared': 'reserve --busy 2 --bulk-cell shared',
+        'reserve-enforced': 'reserve --busy 2 --bulk-cell enforced',
+        'empty-flow': 'empty --busy 1 --flows 1', 'empty-cell': 'empty --busy 2 --flows 2', 'up': 'up --busy 1',
+        'isolate2-w2': 'isolate --busy 2 --flows 8 --offer 160 --workers 2',
+        'flows-w2': 'flows --workers 2', 'rollback': 'rollback', 'retire': 'retire'}.items()},
+    'first-on': 'isolate --busy 2 --first', 'mixed-bytes-on': 'bytes',
+    'isolate2-stream': 'isolate --busy 2 --stream 1000',
+    'reserve-shared-stream': 'reserve --busy 2 --bulk-cell shared --stream 1000',
+    'empty-listener-on': 'empty --busy 1 --flows 2 --listener-pending 10',
+    'empty-listener-cell-on': 'empty --busy 2 --flows 2 --listener-pending 10',
+    'rollback-w2-on': 'rollback --workers 2', 'rollback-control': 'rollback --connects allowed',
+    'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
+}
+BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
+RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
+    held_early held_closed'''.split()
+OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
+PLANTS = 'clean truncate wrong-source wrong-recipient duplicate foreign drop-counted prefix-request'.split()
+# policy_update.py's own controlled faults: the case, and what the judged row
+# must say, so that a fault caught for another reason does not count.
+POLICY_FAULTS = {
+    'vip_spoof': ('rollback_cohorts', r'post_a\.during_b_outage\.udp_from_vip'),
+    'unrecorded': ('rollback_cohorts', r'old_a\.end\.udp_each_payload_once_at_peer'),
+    'stray_stream': ('rollback_cohorts', r'old_a\.end\.tcp_stream_exact_at_peer'),
+    'direction_swap': ('rollback_cohorts', r'b_outage\.no_other_error_moved'),
+    'late_extra_receipt': ('rollback_cohorts', r'final\.end\.udp_receipts_exact'),
+    'driver_error': ('rollback_cohorts', r'MetricsEvidence'),
+    'peer_thread_error': ('rollback_late', r'observer thread raised'),
+    'status_contradicts': ('socket_exists', r'driver status 1'),
+    'extra_row': ('socket_exists', r'2 output lines'),
+}
+SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'
+JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint
+    policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
+    control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
+    udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+# Rows the adapters below make themselves, and those of drivers that have no
+# judging runner to declare theirs.
+CHECKS_ONLY = wv.Shape()
+POLICY_FAULT_ROW = wv.Shape(fields='policy_case said')
+COUNTEREXAMPLE_ROW = wv.Shape(fields='kernel boot_id sha256 version said')
+OWNERSHIP_ROW = wv.Shape(fields='''uid net pid exit stop_ms fds limit warm pressure silent_before silent_after
+    held_at_start held_after listener_pids stats_pids metrics_start metrics_after check_sources relays cpu_s
+    busiest_thread_s window_s answer_after_release_ms queued_at_stop''')
+LEDGER_ROW = wv.Shape(fields='phases records kernel boot_id sha256 version arch')
+PLANT_ROW = wv.Shape(fields='rc want_rc reason_seen control_ok failing_checks')
+PKTINFO_ROW = wv.Shape(fields='address denied check_only proxy_status log')
+
+SUITES = {
+    # Planted negatives. A driver that crashes, prints nothing, two rows or a
+    # contradicted pass must fail its runner; and a wrong peer observation
+    # must fail its case, for that reason; and the product with its budget
+    # off must starve the listener the budget protects. They run first:
+    # without them the passes below would mean little.
+    'negative_driver_outputs': Suite(
+        'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
+        [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
+        adapter='mutations', shape=CHECKS_ONLY, minutes=12),
+    'negative_policy_faults': Suite(
+        'policy_update.sh', ' '.join(POLICY_FAULTS),
+        [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
+         for f, (case, _) in POLICY_FAULTS.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW,
+        minutes=8, fails=True),
+    'negative_cell_budget_off': budget(BUDGET_NEGATIVES, '@OUT@/judged.jsonl', adapter='counterexamples',
+                                       shape=COUNTEREXAMPLE_ROW, minutes=8, fails=True),
+    'driver_selftests': Suite(
+        '', SELFTESTS, [(d, in_netns(120, '', f'test/wire/{d}.py', '--selftest'), {}) for d in SELFTESTS.split()],
+        adapter='status_only', shape=CHECKS_ONLY, minutes=6),
+
+    'plan_wire': runner('plan_wire.sh', '''dual_tcp dual_udp dup_tcp dup_udp mapped_tcp scope_v6_tcp stats_tcp
+        steer_affinity_off steer_too_many steer_udp_only udp_proxy_protocol wild6_tcp wild_tcp wild_udp cross_proto
+        disjoint_tcp disjoint_v6 mapped_disjoint other_port stats_other_port steer_ok plan_only optional_kernel deadline
+        deadline_default health_rise health_rise_default rr_weights'''),
+    'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
+        alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
+        simultaneous withdrawal residual_socket limit_after_start'''),
+    'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
+        steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
+        degraded_init''',
+                           minutes=12),
+    'aux_startup': runner('aux_startup.sh', '''valid stats_taken stats_absent stats_denied signals_refused thread_spawn
+        transparent tuning_denied decision_poll_fault decision_poll_unreadable decision_poll_eintr signal_staged''',
+                          driver='aux_startup.py'),
+    'stats_endpoint': runner('aux_startup.sh', '''port_zero timeouts_refused silent_stop accept_retry client_io_failure
+        client_io_after client_io_eof client_io_eintr''', driver='stats_endpoint.py'),
+    'config_range': runner('config_range.sh', 'check_and_start update_refused'),
+    'lifecycle_receipts': runner('lifecycle_receipts.sh', '''stalled_activation stalled_stop stalled_update
+        stalled_then_read log_err_receipts log_err_refused log_err_partial overflow_pipe overflow_socket control_pipe
+        control_socket partial_init_stalled statx_refused reopen_refused first_scrape_counts upstream_tuning
+        upstream_refused'''),
+    'policy_update': runner('policy_update.sh', '''restart_counterexample identical a_to_b rejected health_delay
+        socket_exists cli_exclusive unrelated_rr_state hash_weights memory_churn client_bounded socket_dir_untrusted
+        rollback_cohorts held_retirement rollback_late identical_traffic rejected_traffic held_borrow'''),
+    'policy_send_refusal': runner('policy_send_refusal.sh', 'send_refusal', lists=False),
+    'selector_state': runner('selector_state.sh', 'excluded_health dormant_weights fail_open_publication concurrent_flip'),
+    'cell_wire': runner('cell_wire.sh', '''cells_serve default_cell cells_scopes cells_ephemeral cells_capacity
+        cells_with_health deadline_impossible dup_cell empty_cell guarantee_enforced implicit_shed min_over_max
+        minima_over_capacity overload_unapproved recovery_move refuse_new_shed reserve_implicit reserve_nonconsenting
+        reserved_default two_cells undefined_cell deadline_declared deadline_unknown receipts_slots receipts_nofile
+        receipts_ports receipts_blind receipts_aux'''),
+    'listener_withdrawal': runner('listener_withdrawal.sh', '''borrow_mptcp borrow_v6only borrow_dual borrow_v6_bound
+        inherit_control own_stray own_withdraw borrow_idle borrow_active borrow_refused borrow_fatal borrow_claimed
+        borrow_late_failure borrow_mismatch borrow_udp borrow_unreadable_so_type borrow_unreadable_so_domain
+        borrow_unreadable_so_protocol borrow_unreadable_so_acceptconn borrow_unreadable_ipv6_v6only
+        borrow_unreadable_tcp_nodelay'''),
+    'runner_check': Suite('runner_check.sh plan_wire.py', 'pick pick-pinned reuse orphan', [
+        (i, ['bash', 'test/wire/runner_check.sh', '@BIN@', 'test/wire/plan_wire.py', '@OUT@/run', i, case, *extra],
+         {'WATCHDOG': '300'})
+        for i, case, extra in (('pick', 'pick', []), ('pick-pinned', 'pick', ['--cpu', '@LASTCPU@']),
+                               ('reuse', 'reuse', []), ('orphan', 'orphan', []))], ident='label', minutes=12),
+
+    'health_evidence': runner('run-health-evidence.sh', 'evidence-ABC evidence-CBA descriptors-AB sendres-AB', lists=False, labelled=False,
+                              own='scenario order'),
+    'health_turns': runner('run-health-turns.sh', '''many-fwd-BQ many-rev-QB scarce-fwd-BQ scarce-rev-BQ stop-fwd-BQ
+        stop-fwd-QB stop-rev-B late-fwd-BQ cutoff-fwd-BQ paused-fwd-BQ greeting-fwd-BQ''', lists=False, labelled=False,
+                           own='scenario servers listeners'),
+    'control_capacity': runner('control_capacity.sh', ' '.join(
+        [f'{s}-{o}-{r}-{m}' for r in ('small', 'actual') for o in ('AB', 'BA')
+         for s, m in (('saturate', 'funded'), ('saturate', 'unfunded'), ('shortfall', 'funded'))]
+        + ['saturate-AB-small-enforced', 'saturate-BA-actual-enforced']), lists=False, labelled=False, minutes=15,
+                               own='scenario order range mode'),
+    'control_ownership': Suite('control_ownership.py', ' '.join(OWNERSHIP), [
+        (r, in_netns(20, '40000 40031', 'test/wire/control_ownership.py', '@BIN@', r, '@OUT@', script=NETNS_ARG), {})
+        for r in OWNERSHIP], adapter='ownership', ident='row', shape=OWNERSHIP_ROW),
+    'control_retirement': Suite('control_retirement.sh', ' '.join(f'{c}#{n}' for n in range(3) for c in RETIREMENT), [
+        (None, ['bash', 'test/wire/control_retirement.sh', '@BIN@', '--cases', ','.join(RETIREMENT), '--rounds', '3'],
+         {'WATCHDOG': '780'})], adapter='retirement', ident='id', own='round', minutes=14, lists='control_retirement.py'),
+
+    'udp_source_exhaustion': appended('udp_source_exhaustion.sh', [('small', ['@BIN@', ROWS, 'small']),
+                                                                  ('actual', ['@BIN@', ROWS, 'actual'])],
+                                      rows='small-retry-first small-fresh-first actual-retry-first actual-fresh-first',
+                                      own='order width',
+                                      minutes=15),
+    'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
+    'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
+        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
+    # The product moves no flow, so #172's driver runs its pinned mode: its
+    # move cases need the movement adapter, which is not in this tree.
+    'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
+                                rows='full-first nonfull-first', own='order'),
+    'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
+        (None, ['bash', 'test/wire/udp_reply_identity.sh', '@BIN@', '@OUT@/ledger.jsonl', '--expect-sha256', '@SHA@',
+                '--label', '@LABEL@'], {'GATE_TMP': '@OUT@/tmp'})], adapter='ledger', shape=LEDGER_ROW, minutes=17),
+    'udp_reply_identity_controls': Suite('udp_reply_identity_selftest.py udp_reply_identity_reference.py', ' '.join(PLANTS), [
+        (None, ['python3', 'test/wire/udp_reply_identity_selftest.py', '@OUT@/work'], {})],
+        adapter='plants', ident='plant', shape=PLANT_ROW, minutes=20),
+    'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release expire stop cutoff cutoff_control',
+                            lists='udp_blocked.py'),
+    'udp_pktinfo_required': Suite('udp_pktinfo_required.py', ' '.join(
+        f'{a}/{o}/{c}' for a, opts in (('0.0.0.0', ('IP_PKTINFO',)),
+                                       ('[::]', ('IP_PKTINFO', 'IPV6_RECVPKTINFO', 'IP_FREEBIND')),
+                                       ('[::ffff:0.0.0.0]', ('IP_PKTINFO', 'IPV6_RECVPKTINFO', 'IP_FREEBIND')))
+        for o in opts for c in ('check', 'start')), [
+        (None, in_netns(90, '', 'test/wire/udp_pktinfo_required.py', '@BIN@'), {})], adapter='pktinfo', ident='id',
+        shape=PKTINFO_ROW),
+
+    'cell_budget': budget([i for i in BUDGET_ROWS if i not in BUDGET_NEGATIVES], ROWS, minutes=15),
+    'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
+        (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
+        for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
+}
+
+# Runners that are not a suite of this lane, and why.
+EXCLUDED = {
+    'cell_budget_lane.sh': 'builds its own binary; its rows are suite cell_budget',
+    'cell_budget_regress.sh': 'a lab wrapper of suites already here',
+    'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
+    'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
+    'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
+                            'negative_driver_outputs still covers its verdicts',
+}
+
+
+# ---------------------------------------------------------------------------
+# Drivers without a judging runner: their output becomes rows of the same kind
+# ---------------------------------------------------------------------------
+
+def parsed(raw):
+    """The JSON objects among the lines of `raw`; a line that starts like one
+    and is not raises."""
+    return [wv.loads(ln) for ln in raw.splitlines() if ln.startswith('{')]
+
+
+def judged(row, ident, rc, shape, checks=None):
+    """`row`, of a driver whose exit status is its outcome, as wire_verdict.py
+    judges it; checks read from its fields if it states none."""
+    row = dict(row, verdict='pass' if rc == 0 else 'fail')
+    if checks is not None:
+        row['checks'] = checks
+    return wv.judge_obj(row, ident, '', rc, shape)
+
+
+def adapt_mutations(steps, out):
+    rows = {}
+    for ln in (out / 'run/table/results.jsonl').read_text().splitlines():
+        r = wv.loads(ln)
+        rows.setdefault(r['runner'], {})[r['mutation']] = r['outcome'] == 'ok'
+    shutil.rmtree(out / 'run/table/scratch', ignore_errors=True)
+    # A table that lost its passing control or its crash rows proves nothing.
+    need = ({'good', 'status_124'}, 8)
+    return [judged(dict(case=k, checks=dict(v, table_whole=need[0] <= set(v) and len(v) >= need[1])), {'case': k},
+                   steps[0]['rc'], CHECKS_ONLY) for k, v in rows.items()]
+
+
+def adapt_policy_faults(steps, out):
+    rows = []
+    for st in steps:
+        case, reason = POLICY_FAULTS[st['id']]
+        path = out / 'run' / st['id'] / 'rows.jsonl'
+        got = [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+        said = ' '.join([str(got[0].get('error') or '')] + [str(x) for x in got[0].get('failed') or []]) if got else ''
+        checks = dict(one_row=len(got) == 1, runner_failed=st['rc'] == 1,
+                      not_a_pass=bool(got) and got[0].get('verdict') in ('fail', 'error'),
+                      for_the_planted_reason=bool(re.search(reason, said)))
+        rows.append(judged(dict(case=st['id'], policy_case=case, said=said[:600], checks=checks), {'case': st['id']},
+                           0 if all(checks.values()) else 1, POLICY_FAULT_ROW))
+    return rows
+
+
+def adapt_counterexamples(steps, out):
+    path = out / 'judged.jsonl'
+    got = {r.get('label'): r for r in parsed(path.read_text())} if path.exists() else {}
+    rows = []
+    for st in steps:
+        r = got.get(st['id'], {})
+        checks = dict(one_row=bool(r), counterexample=r.get('role') == 'counterexample',
+                      violated=st['rc'] == r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
+                      for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
+        rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
+                                said=r.get('violations')), {'case': st['id']}, 0 if all(checks.values()) else 1, COUNTEREXAMPLE_ROW))
+    return rows
+
+
+def adapt_status_only(steps, out):
+    return [judged(dict(case=st['id'], checks={'exit 0': st['rc'] == 0, 'no FAIL line': not re.search(
+        r'^FAIL', st['stdout'], re.M), 'has checks': bool(re.search(r'^ok', st['stdout'], re.M))}), {'case': st['id']}, st['rc'],
+                   CHECKS_ONLY) for st in steps]
+
+
+def adapt_ownership(steps, out):
+    return [judged(r, {'row': st['id']}, st['rc'], OWNERSHIP_ROW) for st in steps for r in parsed(st['stdout'])]
+
+
+def adapt_retirement(steps, out):
+    st = steps[0]
+    # The runner's own status already judged the driver's; the driver's is
+    # not visible here, so a failed runner fails the stream.
+    rows, verdict, why = wv.judge_stream(st['stdout'], '', st['rc'], RETIREMENT, 3, declared('control_retirement.sh'))
+    for r in rows:
+        r['id'] = f"{r['case']}#{r['round']}"
+        if verdict != 'pass' and r['verdict'] == 'pass':
+            r.update(verdict='error', error=f'the stream is not a pass: {why}')
+    return rows
+
+
+def adapt_ledger(steps, out):
+    raw = (out / 'ledger.jsonl').read_text() if (out / 'ledger.jsonl').exists() else ''
+    row = wv.judge_ledger(raw, '', steps[0]['rc'], ['wire', 'refusal', 'pressure'], declared('udp_reply_identity.sh'))
+    ident = next((r for r in parsed(raw) if r.get('kind') == 'identity'), {})
+    # A check recorded once per probe is one check here, ok if every record is.
+    records, row['checks'] = row.get('checks') or [], {}
+    for c in records:
+        row['checks'][c['check']] = row['checks'].get(c['check'], True) and c['ok'] is True
+    row['records'] = len(records)
+    return [dict(row, **{k: ident.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version', 'arch')})]
+
+
+def adapt_plants(steps, out):
+    st = steps[0]
+    whole = st['stdout'].splitlines()[-1:] == ['selftest PASS']
+    return [judged(r, {'plant': r.get('plant')}, st['rc'], PLANT_ROW, {
+        'gate exited as it must': r.get('rc') == r.get('want_rc') == (0 if r.get('plant') == 'clean' else 1),
+        'for the planted reason': r.get('reason_seen') is True, 'control_ok': r.get('control_ok') is True,
+        'selftest PASS': whole}) for r in parsed(st['stdout'])]
+
+
+def adapt_pktinfo(steps, out):
+    rows = []
+    for r in parsed(steps[0]['stdout']):
+        check = r.get('check_only') is True
+        r['id'] = f"{r.get('address')}/{r.get('denied')}/{'check' if check else 'start'}"
+        # zl4's status, and the driver's word on the two: outcomes to the judge.
+        r['proxy_status'], ok = r.pop('status', None), r.pop('ok', None)
+        rows.append(judged(r, {'id': r['id']}, steps[0]['rc'], PKTINFO_ROW, {
+            'documented outcome': ok is True, 'exit status': r['proxy_status'] == (0 if check else 1),
+            'refusal named': check or 'setsockopt' in str(r.get('log')),
+            'never served': 'workers running' not in str(r.get('log'))}))
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# plan
+# ---------------------------------------------------------------------------
+
+def tree_problems():
+    """What this lane would miss or could not run of the tree as it is."""
+    bad = []
+    used = {(WIRE / f).resolve() for s in SUITES.values() for f in s.files}
+    for f in sorted(used):
+        if not f.exists():
+            bad.append(f'{f.relative_to(ROOT)} is in a suite but not in the tree')
+    for f in sorted([*WIRE.glob('*.sh'), *CREDIT.glob('*.sh')]):
+        if f.name != 'wire_verdict.sh' and f.resolve() not in used and f.name not in EXCLUDED:
+            bad.append(f'{f.relative_to(ROOT)} is a runner in no suite and not excluded: add it to .github/process_wire.py')
+    for name, s in SUITES.items():
+        if len(set(s.rows)) != len(s.rows) or not s.rows:
+            bad.append(f'suite {name} requires no row, or one twice')
+        try:
+            s.shape
+        except (OSError, ValueError) as e:
+            bad.append(f'suite {name} has no shape of a passing row: {e}')
+        if s.lists and (WIRE / s.lists).exists():
+            got = sp.run([sys.executable, '-IB', str(WIRE / s.lists), '--list'], capture_output=True, text=True)
+            if got.returncode != 0:
+                bad.append(f'{s.lists} --list exited {got.returncode}: {got.stderr.strip()[-200:]}')
+                continue
+            lost = {r.split('#')[0] for r in s.rows} - set(got.stdout.replace(',', ' ').split())
+            bad += [f'suite {name} requires {r}, which {s.lists} does not list' for r in sorted(lost)]
+    # The guest is the VM lanes' guest: the same steps, their condition aside.
+    guest = re.findall(r'^      - name: KVM, QEMU and virtme-ng\n.*?^          ls -l [^\n]*/boot\n',
+                       (ROOT / '.github/workflows/test.yml').read_text(), re.M | re.S)
+    guest = [g.replace("        if: matrix.kernel != 'runner'\n", '').replace('\n\n', '\n') for g in guest]
+    if len(guest) != 2 or guest[0] != guest[1]:
+        bad.append("test.yml's Process / Wire lane does not boot its guest with the same steps as the VM lanes")
+    for f in ('workflows/test.yml', 'lane.sh'):
+        if re.search('--only|--lab-suffix', (ROOT / '.github' / f).read_text()):
+            bad.append(f"{f} uses one of the lane's lab options")
+    return bad
+
+
+# ---------------------------------------------------------------------------
+# run
+# ---------------------------------------------------------------------------
+
+def output(argv):
+    try:
+        p = sp.run(argv, capture_output=True, text=True, timeout=20, stdin=sp.DEVNULL)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except OSError as e:
+        return 127, str(e)
+    except sp.TimeoutExpired:
+        return 124, 'timed out'
+
+
+def preflight(a):
+    """(identity, problems): the binary, the kernel and every tool and
+    facility the suites rely on, each missing one named."""
+    bad = []
+    data = Path(a.binary).read_bytes()
+    sha = hashlib.sha256(data).hexdigest()
+    machine = ELF_MACHINE.get(int.from_bytes(data[18:20], 'little'), 'unknown') if data[:4] == b'\x7fELF' else 'not ELF'
+    kernel, arch = os.uname().release, os.uname().machine
+    if sha != a.sha256:
+        bad.append(f'digest mismatch: the binary is {sha}, not {a.sha256}')
+    if machine != a.arch or arch != a.arch:
+        bad.append(f'architecture: the binary is {machine} and the guest {arch}, not {a.arch}')
+    if not re.match(re.escape(a.kernel) + r'[-+]', kernel):
+        bad.append(f'wrong kernel: booted {kernel}, not {a.kernel}')
+    rc, version = output([a.binary, '-V']) if sha == a.sha256 and machine == arch else (1, 'not run')
+    if rc != 0 or version != identity_line(a):
+        bad.append(f"identity: -V printed '{version[:200]}', not '{identity_line(a)}'")
+    if os.getuid() == 0:
+        bad.append('the lane runs as root')
+    tools = {}
+    for argv in TOOLS:
+        path = shutil.which(argv[0])
+        rc, out = output(argv) if path else (127, 'absent')
+        tools[argv[0]] = f'{path}: {out.splitlines()[0] if out else ""}'
+        if not path:
+            bad.append(f'missing tool: {argv[0]}')
+    if sys.version_info < MIN_PYTHON:
+        bad.append(f'python {sys.version.split()[0]} is older than {".".join(map(str, MIN_PYTHON))}')
+    if shutil.which('strace'):
+        rc, out = output(['strace', '-f', '-qq', '-o', '/dev/null', '-e', 'trace=clone', 'true'])
+        if rc != 0:
+            bad.append(f'strace cannot trace here: {out[-200:]}')
+    try:
+        ctypes.CDLL('libseccomp.so.2')
+    except OSError as e:
+        bad.append(f'missing library: libseccomp.so.2 ({e})')
+    for m in MODULES:
+        if not Path('/sys/module', m).exists():
+            bad.append(f'missing kernel module: {m}')
+    # `sudo -n` as the runners use it, on which every one of them depends.
+    rc, out = output(['sudo', '-n', 'LANE_PROBE=x y', 'bash', '-c',
+                      'echo "$(id -u) $SUDO_UID $SUDO_GID $LANE_PROBE"; exit 7'])
+    if (rc, out) != (7, f'0 {os.getuid()} {os.getgid()} x y'):
+        bad.append(f'sudo -n does not give the runners root: exit {rc}, {out[-200:]!r}')
+    ident = dict(note=NOTE, revision=a.revision, sha256=sha, version=version, arch=arch, binary_arch=machine, kernel=kernel,
+                 kernel_version=os.uname().version, lane=a.kernel, uid=os.getuid(), cpus=os.cpu_count(),
+                 boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                 python=sys.version.split()[0], tools=tools, limits=output(['bash', '-c', 'ulimit -a; ulimit -Hn'])[1],
+                 sysctl={k: output(['sysctl', '-n', k])[1] for k in (
+                     'net.ipv4.ip_local_port_range', 'net.core.rmem_default', 'net.core.wmem_default', 'net.core.wmem_max',
+                     'net.core.default_qdisc', 'kernel.yama.ptrace_scope', 'kernel.io_uring_disabled', 'net.mptcp.enabled')},
+                 memory=Path('/proc/meminfo').read_text().splitlines()[0],
+                 lab=lab(a), problems=bad)
+    return ident, bad
+
+
+def lab(a):
+    return [a.only, a.lab_suffix] if a.only or a.lab_suffix else None
+
+
+def identity_line(a):
+    version = re.search(r'^\s*\.version = "([^"]+)",\s*$', (ROOT / 'build.zig.zon').read_text(), re.M)[1]
+    return f'zl4 {version} ({a.revision}){a.lab_suffix}'
+
+
+def survivors(binary):
+    out = []
+    for d in Path('/proc').iterdir():
+        try:
+            if d.name.isdigit() and os.readlink(d / 'exe').removesuffix(' (deleted)') == str(binary):
+                out.append(int(d.name))
+        except OSError:
+            pass
+    return out
+
+
+def run_suite(name, s, a, work, deadline):
+    out = work / name
+    (out / 'run').mkdir(parents=True)
+    if s.adapter is None and s.steps[0][0] is None:
+        (out / 'run').rmdir()  # its runner makes it, and refuses one that exists
+    if name == 'udp_reply_identity':
+        (out / 'tmp').mkdir()
+    sub = {'@BIN@': str(a.binary), '@SHA@': a.sha256, '@OUT@': str(out), '@LABEL@': f'{a.arch}-{a.kernel}',
+           '@LASTCPU@': str(max(os.sched_getaffinity(0)))}
+
+    def fill(x):
+        for k, v in sub.items():
+            x = x.replace(k, v)
+        return x
+    end = min(deadline, time.monotonic() + 60 * s.minutes)
+    steps, problems, t0 = [], [], time.monotonic()
+    for sid, argv, env in s.steps:
+        with open(out / 'runner.out', 'a') as err, open(out / 'step.out', 'w+') as cap:
+            err.write(f'== {sid or name}\n')
+            err.flush()
+            p = sp.Popen([fill(x) for x in argv], cwd=ROOT, stdin=sp.DEVNULL, stdout=cap, stderr=err, start_new_session=True,
+                         env=dict(os.environ, **{k: fill(v) for k, v in env.items()}))
+            try:
+                rc = p.wait(max(1, end - time.monotonic()))
+            except sp.TimeoutExpired:
+                # The runner's root children are in its session.
+                output(['sudo', '-n', 'pkill', '-KILL', '-s', str(p.pid)])
+                p.kill()
+                p.wait()
+                rc = 124
+                problems.append(f'{sid or name}: killed at the suite\'s limit of {s.minutes} minutes or the lane\'s')
+            cap.seek(0)
+            stdout = cap.read()
+            err.write(stdout)
+        steps.append(dict(id=sid, rc=rc, stdout=stdout))
+        if rc == 124 and time.monotonic() >= end:
+            break
+    (out / 'step.out').unlink()
+    if s.adapter:
+        try:
+            rows = globals()[f'adapt_{s.adapter}'](steps, out)
+        except Exception as e:  # unreadable output is no row, and says so
+            rows = []
+            problems.append(f'its output could not be read as rows: {type(e).__name__}: {e}')
+        with open(out / 'run/rows.jsonl', 'w') as f:
+            f.writelines(json.dumps(r, default=str) + '\n' for r in rows)
+    left = survivors(a.binary)
+    if left:
+        problems.append(f'left {len(left)} zl4 running')
+        for pid in left:
+            os.kill(pid, signal.SIGKILL)
+    rcs = {st['id'] or name: st['rc'] for st in steps}
+    return dict(suite=name, seconds=round(time.monotonic() - t0, 1), steps=len(steps), want_steps=len(s.steps), rcs=rcs,
+                problems=problems)
+
+
+def run(a):
+    a.binary = Path(a.binary).resolve(strict=True)
+    lane = Path(a.out) / a.kernel
+    names = chosen(a.only)
+    ident, bad = preflight(a)
+    (lane / 'identity.json').write_text(json.dumps(ident, indent=1) + '\n')
+    print(json.dumps({k: ident[k] for k in ('kernel', 'arch', 'version', 'sha256', 'python', 'boot_id')}))
+    if bad:
+        for b in bad:
+            print(f'::error::process-wire {a.kernel}: {b}')
+        return 1
+    work = Path(os.environ.get('LANE_WORK', '/tmp/zl4-process-wire'))
+    work.mkdir()
+    deadline = time.monotonic() + 60 * a.minutes
+    for name in names:
+        if time.monotonic() >= deadline:
+            st = dict(suite=name, seconds=0, steps=0, want_steps=len(SUITES[name].steps), rcs={},
+                      problems=[f'not run: the lane used its {a.minutes} minutes'])
+        else:
+            st = run_suite(name, SUITES[name], a, work, deadline)
+            # Before its status: a status record means the evidence is there.
+            sp.run(['cp', '-r', '--no-preserve=all', str(work / name), str(lane / name)], check=True)
+        with open(lane / 'status.jsonl', 'a') as f:
+            f.write(json.dumps(st) + '\n')
+        problems = suite_problems(lane, name, st, ident)
+        print(f"{'ok  ' if not problems else 'FAIL'} {name:28} {st['seconds']:7.1f}s", flush=True)
+        for p in problems:
+            print(f'     {p}', flush=True)
+    (lane / 'complete.json').write_text(json.dumps(dict(suites=names)) + '\n')
+    return report([a.kernel], a)
+
+
+# ---------------------------------------------------------------------------
+# verify
+# ---------------------------------------------------------------------------
+
+def attested(row):
+    """What a row says of the machine and binary it ran on, by any of the
+    names the drivers use, at its top or in its identity or binary record."""
+    names = dict(kernel='kernel', arch='arch', machine='arch', sha='sha256', sha256='sha256', binary_sha256='sha256',
+                 version='version', binary_version='version', boot_id='boot_id', boot='boot_id')
+    for part in (row, row.get('identity'), row.get('binary')):
+        if isinstance(part, dict):
+            for k, v in part.items():
+                if k in names and isinstance(v, str):
+                    yield names[k], v
+
+
+def rejudged(s, row):
+    """(verdict, why) of a kept row, judged again. The judgement added
+    `driver_rc` and the verdict, beside the driver's own outcome field if that
+    is another one: both must be a pass."""
+    row = dict(row)
+    rc, verdict = row.pop('driver_rc', 1), row.get('verdict')
+    if verdict != 'pass':
+        said = row.get('failed') or row.get('violations') or wv.check_problems(row, s.shape)
+        return verdict, row.get('error') or '; '.join(map(str, said))
+    if s.shape.outcome != 'verdict':
+        del row['verdict']
+    again = wv.judge_obj(row, {k: row[k] for k in s.own if k in row}, row.get('label', ''), rc, s.shape)
+    return again['verdict'], again.get('error')
+
+
+def suite_problems(lane, name, st, ident):
+    s, bad = SUITES[name], list(st['problems'])
+    if st['steps'] != st['want_steps']:
+        bad.append(f"ran {st['steps']} of {st['want_steps']} steps")
+    if not s.fails:
+        bad += [f'{k} exited {rc}' for k, rc in st['rcs'].items() if rc != 0]
+    path, rows, seen = lane / name / 'run/rows.jsonl', [], {}
+    try:
+        rows = [wv.loads(ln) for ln in path.read_text().splitlines()]
+    except (OSError, wv.Malformed) as e:
+        bad.append(f'rows.jsonl: {e}')
+    for r in rows:
+        rid = str(r.get(s.ident)) if isinstance(r, dict) else '?'
+        if s.ident == 'case' and rid not in s.rows and str(r.get('label')) in s.rows:
+            rid = str(r['label'])  # cell_budget.sh names its rows by label
+        seen[rid] = seen.get(rid, 0) + 1
+        where = f'{rid}:'
+        if r.get('skipped') or r.get('verdict') in ('skip', 'skipped'):
+            bad.append(f'{where} skipped')
+            continue
+        verdict, why = rejudged(s, r)
+        if verdict != 'pass':
+            bad.append(f'{where} {verdict}: {str(why)[:400]}')
+        for key, value in attested(r):
+            if value != ident[key] and not (key == 'version' and value.startswith(ident[key] + '\n')):
+                bad.append(f'{where} ran with {key} {value[:120]}, not {ident[key]}')
+    bad += [f'{rid}: no row' for rid in s.rows if rid not in seen]
+    bad += [f'{rid}: {n} rows, want 1' for rid, n in seen.items() if n != 1]
+    return bad
+
+
+def chosen(only):
+    names = only.split(',') if only else list(SUITES)
+    for n in names:
+        if n not in SUITES:
+            raise SystemExit(f'no suite {n}')
+    return names
+
+
+def lane_problems(root, kernel, a):
+    """(problems, one summary record per suite) of one kernel's evidence."""
+    lane, names, bad, table = root / kernel, chosen(a.only), [], []
+    try:
+        ident = json.loads((lane / 'identity.json').read_text())
+    except (OSError, ValueError) as e:
+        return [f'no identity of the guest: it did not boot, or died at once ({type(e).__name__})'], []
+    bad += ident['problems']
+    for key, want in (('sha256', a.sha256), ('revision', a.revision), ('arch', a.arch), ('binary_arch', a.arch),
+                      ('version', identity_line(a)), ('lab', lab(a))):
+        if ident.get(key) != want:
+            bad.append(f"the lane's {key} is {ident.get(key)}, not {want}")
+    if not re.match(re.escape(kernel) + r'[-+]', ident['kernel']):
+        bad.append(f"wrong kernel: booted {ident['kernel']}, not {kernel}")
+    try:
+        status = [json.loads(ln) for ln in (lane / 'status.jsonl').read_text().splitlines()]
+    except (OSError, ValueError) as e:
+        status = []
+        bad.append(f'no readable suite status: {type(e).__name__}')
+    if not (lane / 'complete.json').exists():
+        bad.append('the lane did not finish: the guest or its script died first')
+    for name in names:
+        mine = [st for st in status if st['suite'] == name]
+        problems = suite_problems(lane, name, mine[0], ident) if len(mine) == 1 else [f'{len(mine)} runs of this suite, want 1']
+        rows = lane / name / 'run/rows.jsonl'
+        table.append(dict(suite=name, rows=len(rows.read_text().splitlines()) if rows.exists() else 0,
+                          seconds=mine[0]['seconds'] if mine else 0, problems=problems))
+        bad += [f'{name}: {p}' for p in problems]
+    return bad, table
+
+
+def report(kernels, a):
+    root, failed, lines = Path(a.out if a.cmd == 'run' else a.evidence), 0, []
+    for k in kernels:
+        bad, table = lane_problems(root, k, a)
+        failed += len(bad)
+        for b in dict.fromkeys(bad):
+            print(f'::error::process-wire {k}: {b}')
+        lines += [f'### {k}: {"LAB " if lab(a) else ""}{"pass" if not bad else f"{len(bad)} problems"}', '',
+                  '| Suite | Rows | Seconds | |', '|---|---|---|---|']
+        lines += [f"| {t['suite']} | {t['rows']} | {t['seconds']} | {'pass' if not t['problems'] else 'FAIL'} |" for t in table]
+        rows = sum(t['rows'] for t in table)
+        print(f"{'LAB ' if lab(a) else ''}process-wire {k}: {len(table)} suites, {rows} rows, {len(bad)} problems. {NOTE}")
+    if os.environ.get('GITHUB_STEP_SUMMARY') and a.cmd == 'verify':
+        with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+            f.write('\n'.join([f'## Process / Wire, {a.arch}, {a.revision}', '', NOTE, '', *lines, '']) + '\n')
+    return 1 if failed else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
+    sub = ap.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('plan')
+    r, v = sub.add_parser('run'), sub.add_parser('verify')
+    for p in (r, v):
+        p.add_argument('--sha256', required=True)
+        p.add_argument('--revision', required=True)
+        p.add_argument('--arch', required=True)
+        p.add_argument('--only', default='')
+        p.add_argument('--lab-suffix', default='')
+    r.add_argument('--binary', required=True)
+    r.add_argument('--kernel', required=True)
+    r.add_argument('--out', required=True)
+    r.add_argument('--minutes', type=int, default=50)
+    v.add_argument('--evidence', required=True)
+    v.add_argument('kernels', nargs='+')
+    a = ap.parse_args()
+    if a.cmd == 'plan':
+        bad = tree_problems()
+        for b in bad:
+            print(f'::error::process-wire plan: {b}')
+        for name, s in SUITES.items():
+            print(f'{name:28} {len(s.rows):3} required rows')
+        for name, why in EXCLUDED.items():
+            print(f'{name:28} excluded: {why}')
+        return 1 if bad else 0
+    return run(a) if a.cmd == 'run' else report(a.kernels, a)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

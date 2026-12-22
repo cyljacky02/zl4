@@ -6,8 +6,9 @@
 #
 # The guest is a copy-on-write snapshot of this runner: the checkout, the
 # toolchain and everything else are as they are here, and what the guest
-# writes is discarded, except in the shared Zig cache or, for --wire only,
-# a fresh attempt directory. Only the latter's namespace setup runs as root.
+# writes is discarded, except in the shared Zig cache or, for --wire and
+# --process-wire only, a fresh attempt directory. Only those two's setup of
+# the guest runs as root.
 # Zig's native target is the running kernel's version and CPU, so a lane
 # compiles its own binaries; the shared cache keeps them for its later
 # steps and for the runner's kernel to rerun. Tests and the proxy run as the
@@ -16,11 +17,15 @@
 # exit status is this script's; a guest that dies first exits 255.
 #
 #   LANE_KERNEL=6.12.115 .github/lane.sh zig build test --summary all
+#
+# --wire <revision> is the release's Process / Wire evidence (wire-lane.sh).
+# --process-wire <binary> <sha256> <revision> is test.yml's opt-in lane of the
+# whole suites (process-wire-guest.sh): correctness evidence, no release's.
 set -euo pipefail
 
 kernel=${LANE_KERNEL:?LANE_KERNEL must be runner or a kernel version}
 if [ "$kernel" = runner ]; then
-  [[ ${1-} != --wire ]] || { echo '::error::wire setup requires a disposable guest'; exit 1; }
+  [[ ${1-} != --wire && ${1-} != --process-wire ]] || { echo '::error::wire setup requires a disposable guest'; exit 1; }
   echo "# lane kernel: $(uname -r) (runner)"
   exec "$@"
 fi
@@ -38,6 +43,15 @@ if [[ ${1-} == --wire ]]; then
   guest_user=root
   set -- bash .github/wire-lane.sh .github/release-evidence.tsv "$RUNNER_TEMP/candidate/zl4" \
     "$2" "$kernel" "$RUNNER_TEMP/wire" "$(id -u)" "$(id -g)"
+elif [[ ${1-} == --process-wire ]]; then
+  [[ $# == 4 && $3 =~ ^[0-9a-f]{64}$ && $4 =~ ^[0-9a-f]{40}$ ]] \
+    || { echo '::error::usage: lane.sh --process-wire <binary> <sha256> <revision>'; exit 1; }
+  mkdir "${RUNNER_TEMP:?}/process-wire"
+  mkdir "$RUNNER_TEMP/process-wire/$kernel"
+  shared=("--rwdir=$RUNNER_TEMP/process-wire")
+  guest_user=root
+  set -- bash .github/process-wire-guest.sh "$2" "$3" "$4" "$kernel" "$(uname -m)" \
+    "$RUNNER_TEMP/process-wire" "$(id -u)" "$(id -g)"
 else
   for dir in "${ZIG_LOCAL_CACHE_DIR-}" "${ZIG_GLOBAL_CACHE_DIR-}"; do
     if [ -n "$dir" ] && [[ " ${shared[*]-} " != *" --rwdir=$dir "* ]]; then

@@ -130,11 +130,11 @@ refile() { # suite, case, outcome
   done
 }
 
-# For a mutation: run this case with its own copy of the gate and of the two
-# files it reads the required coverage from, to edit.
+# For a mutation: run this case with its own copy of the gate and of the
+# files it reads what a release requires from, to edit.
 own_gate() {
   mkdir -p .github/workflows
-  cp "$here/release-gate.py" "$here/wire_case.py" .github/
+  cp "$here/release-gate.py" "$here/wire_case.py" "$here/self-tests.sh" .github/
   cp "$here/workflows/test.yml" .github/workflows/
 }
 
@@ -304,6 +304,32 @@ case_ control-dropped-twice 1 \
   'own_gate; sed -i "/^ *\"control\/planted-altered-payload\",$/d" .github/wire_case.py; drop control.planted-altered-payload'
 case_ suite-dropped-twice 1 '::error::the manifest names no case of the required suite tcp' \
   'own_gate; sed -i "/^ *\"tcp\/bytes-and-eof\",$/d" .github/wire_case.py; drop tcp.bytes-and-eof'
+# These self-tests are what fails when the workflow's kernels and the manifest
+# drop the same lane together, so the gate requires the job that runs them, as
+# it is: in no matrix, on no condition, and running every one of them.
+case_ self-tests-job-missing 1 "::error::test.yml has no job self-tests" \
+  'own_gate; sed -i "/^  self-tests:$/,/^$/d" .github/workflows/test.yml'
+case_ self-tests-job-conditional 1 \
+  "::error::test.yml's job self-tests is not the one the gate requires, from: if: github.event_name == 'workflow_dispatch'" \
+  'own_gate; sed -i "/^  self-tests:$/a\    if: github.event_name == '"'workflow_dispatch'"'" .github/workflows/test.yml'
+case_ self-tests-job-tolerated 1 \
+  "::error::test.yml's job self-tests is not the one the gate requires, from: continue-on-error: true" \
+  'own_gate; sed -i "/^  self-tests:$/a\    continue-on-error: true" .github/workflows/test.yml'
+case_ self-tests-step-missing 1 \
+  "::error::test.yml's job self-tests is not the one the gate requires, from: its end" \
+  'own_gate; sed -i "/^        run: bash .github\/self-tests.sh$/d" .github/workflows/test.yml'
+case_ self-tests-step-tolerated 1 \
+  "::error::test.yml's job self-tests is not the one the gate requires, from: run: bash .github/self-tests.sh || true" \
+  'own_gate; sed -i "s/^\(        run: bash .github\/self-tests.sh\)$/\1 || true/" .github/workflows/test.yml'
+for t in account-lane-test.sh archive-release-test.sh release-gate-test.sh wire-lane-test.sh; do
+  case_ "self-test-dropped-$t" 1 "::error::self-tests.sh does not run $t" \
+    "own_gate; sed -i '/^self_test $t/d' .github/self-tests.sh"
+done
+case_ self-test-canary-dropped 1 "::error::self-tests.sh does not run release-gate-test.sh with its canary RELEASE_GATE_TEST_CANARY" \
+  'own_gate; sed -i "s/^self_test release-gate-test.sh .*/self_test release-gate-test.sh/" .github/self-tests.sh'
+case_ self-tests-missing 1 \
+  "::error::self-tests.sh could not be read: $work/self-tests-missing/.github/self-tests.sh: No such file or directory" \
+  'own_gate; rm .github/self-tests.sh'
 # Every retained attempt counts: a pass on retry does not hide a failure.
 case_ failed-retry-retained 1 \
   '::error::6.12.115 udp/exact-recipient attempt 2: FAIL missing-reply, expected PASS' \

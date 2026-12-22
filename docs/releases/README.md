@@ -18,8 +18,8 @@ A version with a hyphen, such as `1.0.0-beta.2`, is a pre-release.
    gh workflow run release.yml --ref main
    ```
 
-   It builds one candidate, checks `zl4 -V`, runs test.yml's six lanes and
-   checks the candidate at independent peers on both pinned kernels before
+   It builds one candidate, checks `zl4 -V`, runs test.yml's self-tests and
+   six lanes, and checks the candidate at independent peers on both pinned kernels before
    packaging that same binary. Nothing is published.
 3. Tag the commit the dry run passed on, and push the tag:
 
@@ -60,12 +60,25 @@ requires:
   altered payload, missing pressure, absent workload), which the gate names
   itself, whatever the other two files say.
 
+- `test.yml`'s `self-tests` job as it is, in no matrix and on no condition,
+  and in `.github/self-tests.sh` every self-test and canary the gate names.
+  Their fixtures spell out the lanes and cases, so they fail when two of the
+  files above drop the same one together. The job is in the workflow a
+  release calls, so that failure stops the release.
+
 So a kernel pin change updates the workflow matrix, the manifest and the
-fixtures of the gate, producer and packaging self-tests together; a new case updates `wire_case.py`, the gate's check of its
-observations, the manifest and the fixtures. A lab manifest for other
+fixtures of the gate, producer and packaging self-tests together; a new case
+updates `wire_case.py`, the gate's check of its observations, the manifest
+and the fixtures. A lab manifest for other
 kernels no longer passes; the gate still accounts for its evidence and
 reports each problem. The seven named peer cases and controls are not the
 full #193 qualification matrix.
+
+`test.yml` can also run every Process / Wire suite of `test/wire` on x86_64
+and both pinned kernels, when a standalone dispatch asks for it
+(`-f process_wire=true`, `.github/process_wire.py`). That is correctness
+evidence for a branch. It builds its own binary, which names the full commit
+id, and neither makes nor reads anything this workflow ships or checks.
 
 The archive holds `zl4`, `LICENSE` (Apache-2.0), `zl4.conf.example`,
 `README.md` and the notes. `zl4` is a static x86_64-linux
