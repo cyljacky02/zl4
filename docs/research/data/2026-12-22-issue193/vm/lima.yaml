@@ -1,0 +1,30 @@
+# Laboratory guest for the #167 architecture comparison.
+# Create: limactl create --name zl4-arch167 --tty=false vm/lima.yaml
+# The image is pinned by digest; vm/provision.sh installs the pinned kernel.
+minimumLimaVersion: 2.0.0
+vmType: vz
+arch: aarch64
+images:
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20261016/ubuntu-26.04-server-cloudimg-arm64.img"
+  arch: "aarch64"
+  digest: "sha256:8eb876c2ccc4b6ff89e4a65d511815923b285e04503ba465809bf587f763da24"
+cpus: 4
+memory: 3GiB
+# The disk is sparse; its size is also the hard cap on what the guest can take
+# from the shared host.
+disk: 10GiB
+param:
+  internal_netplanOptional: "true"
+# No host directory is visible in the guest and no guest port is forwarded:
+# files move with `limactl copy`, and all load stays inside the guest.
+mounts: []
+portForwards:
+- ignore: true
+  proto: any
+  guestIP: 0.0.0.0
+- ignore: true
+  proto: any
+  guestIP: 127.0.0.1
+containerd:
+  system: false
+  user: false

@@ -30,6 +30,7 @@ is the runner's own `wire_shape`, read from the runner (`declared`), or the
 shape given here; `verify` holds every kept row to it again. Rows a suite
 requires are named below; a runner's further rows run and must pass too.
 
+A suite marked laboratory only is in no lane of test.yml: it runs by name.
 For a lab guest, `run` and `verify` also take --only SUITE,... and
 --lab-suffix TEXT, what the lab's own build prints after its commit. Both
 print LAB, neither verdict passes for the other's, and test.yml may use
@@ -122,6 +123,13 @@ def appended(script, steps, rows=None, minutes=10, **kw):
                  [(i, ['bash', f'test/wire/{script}'] + argv, {}) for i, argv in steps], minutes=minutes, **kw)
 
 
+def faults(table, **kw):
+    """policy_update.py's cases with a fault planted, which must fail."""
+    return Suite('policy_update.sh', ' '.join(table),
+                 [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
+                  for f, (case, _) in table.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW, fails=True, **kw)
+
+
 def budget(names, rows, **kw):
     return appended('cell_budget.sh', [(i, [rows, '@BIN@', *BUDGET_ROWS[i].split(), '--label', i]) for i in names],
                     own='scenario', **kw)
@@ -193,6 +201,18 @@ BUDGET_ROWS = {
     'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
 }
 BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
+# The rows of #173 and #187 that need the movement adapter: ORDER-RANGE, and
+# for a move the free ports and the phase of B's check.
+RECOVERY_PAIRS = [f'{o}-{r}' for r in ('small', 'actual') for o in ('AB', 'BA')]
+RECOVERY_ROWS = [f'move-{p}-{n}-{phase}' for p in RECOVERY_PAIRS for n in (1, 2, 3) for phase in ('probe', 'gap')] + [
+    f'{k}-{p}' for k, ps in (('short', RECOVERY_PAIRS), ('simul', RECOVERY_PAIRS), ('ingress', ('AB-small', 'BA-actual')),
+                             ('rollback', ('AB-small', 'BA-actual')), ('families', ('AB-small', 'BA-actual'))) for p in ps]
+RECOVERY_NEGATIVES = [f'unfunded-{p}' for p in RECOVERY_PAIRS]
+RETIRING_ROWS = [f'repeat:{r}' for r in (
+    'control:spare=1:variant=fresh:rate=256', 'control:spare=2:variant=fresh:rate=256', 'capped:spare=1:variant=fresh:rate=256',
+    'capped:spare=2:variant=fresh:rate=256', 'capped:spare=2:variant=standard:rate=256', 'capped:spare=2:variant=quiet:rate=256',
+    'control:spare=2:variant=quiet:rate=256', 'capped:spare=2:variant=standard:rate=0', 'control:spare=2:variant=standard:rate=0')] + [
+    f'simul:{m}:order={o}-first' for m in ('control', 'capped') for o in (0, 1)]
 # #185's acceptance, in the order of its contract
 # (docs/research/2026-12-22-issue185-contract.md): five repetitions of every
 # load in both geometries, each time from another place in the list. The rows
@@ -217,12 +237,21 @@ POLICY_FAULTS = {
     'status_contradicts': ('socket_exists', r'driver status 1'),
     'extra_row': ('socket_exists', r'2 output lines'),
 }
+# The same of `together`, its one run of all of #167's groups: a fault for
+# each group, in their order there.
+TOGETHER_FAULTS = {f: ('together', reason) for f, reason in {
+    'port_left': r'admission\.every_new_flow_refused', 'no_outage': r'health\.outage_seen',
+    'worked_twice': r'movement\.under_the_limit', 'second_serves': r'startup\.second_start_refused',
+    'update_withheld': r'updates\.to_b', 'no_budget': r'isolation\.shed_in_its_cell',
+    'cut_reply': r'wire\.busy_replies_whole', 'squatter': r'shutdown\.successor_serves',
+    'other_digest': r'evidence\.image_is_the_named_binary'}.items()}
 SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
     udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+ADAPTER_PATCH = 'docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -245,11 +274,8 @@ SUITES = {
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
         adapter='mutations', shape=CHECKS_ONLY, minutes=12),
-    'negative_policy_faults': Suite(
-        'policy_update.sh', ' '.join(POLICY_FAULTS),
-        [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
-         for f, (case, _) in POLICY_FAULTS.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW,
-        minutes=8, fails=True),
+    'negative_policy_faults': faults(POLICY_FAULTS, minutes=8),
+    'negative_together': faults(TOGETHER_FAULTS, minutes=6),
     'negative_cell_budget_off': budget(BUDGET_NEGATIVES, '@OUT@/judged.jsonl', adapter='counterexamples',
                                        shape=COUNTEREXAMPLE_ROW, minutes=8, fails=True),
     'driver_selftests': Suite(
@@ -290,6 +316,9 @@ SUITES = {
     'policy_update': runner('policy_update.sh', '''restart_counterexample identical a_to_b rejected health_delay
         socket_exists cli_exclusive unrelated_rr_state hash_weights memory_churn client_bounded socket_dir_untrusted
         rollback_cohorts held_retirement rollback_late identical_traffic rejected_traffic held_borrow'''),
+    # #193: the nine groups of #167 in one run of one process.
+    'together': Suite('policy_update.sh policy_update.py', 'together', [
+        (None, ['bash', 'test/wire/policy_update.sh', '@BIN@', '@OUT@/run', '@LABEL@', 'together'], {})], minutes=3),
     'policy_send_refusal': runner('policy_send_refusal.sh', 'send_refusal', lists=False),
     'selector_state': runner('selector_state.sh', 'excluded_health dormant_weights fail_open_publication concurrent_flip'),
     'cell_wire': runner('cell_wire.sh', '''cells_serve default_cell cells_scopes cells_ephemeral cells_capacity
@@ -340,12 +369,11 @@ SUITES = {
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
     # The product moves no flow, so #172's driver runs its pinned mode: its
-    # move cases need the movement adapter, which is not in this tree.
+    # move cases need the movement adapter (`adapter_moves`).
     'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
                                 rows='full-first nonfull-first', own='order'),
     # #187's: a binding also retires without a move. Its rows repeat:* and
-    # simul:* (udp_retiring.py --list-adapter) are not here: they need the
-    # movement adapter too.
+    # simul:* need the movement adapter too (`adapter_retiring`).
     'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
                              lists='udp_retiring.py'),
     # The product refuses `min_moves` for the same reason (#173).
@@ -374,6 +402,23 @@ SUITES = {
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
+
+    # Moves. The product makes none: these need #172's labelled adapter build
+    # (docs/research/data/2026-12-22-issue172-tip/) and are run by name with
+    # its --lab-suffix, `together` beside them.
+    'adapter_moves': appended('udp_move_transactional.sh', [('moves', ['@BIN@', ROWS, '--wildcard', 'full-first', 'nonfull-first',
+                                                                       'connect-failure'])],
+                              rows='full-first nonfull-first connect-failure', own='order', lab=True),
+    'adapter_refusals': appended('udp_move_refusals.sh', [('refusals', ['@BIN@', ROWS])],
+                                 rows='socket memory descriptors submission pending', lab=True),
+    # #173's moves on a reservation, and the same without one, which must fail.
+    'adapter_recovery': appended('recovery_capacity.sh', [('moves', ['@BIN@', ROWS, *RECOVERY_ROWS])], rows=' '.join(RECOVERY_ROWS),
+                                 lists='recovery_capacity.py --list-adapter', minutes=20, lab=True),
+    'negative_adapter_recovery': appended('recovery_capacity.sh', [(i, ['@BIN@', '@OUT@/judged.jsonl', i]) for i in RECOVERY_NEGATIVES],
+                                          adapter='unfunded', shape=POLICY_FAULT_ROW, fails=True, lab=True),
+    # #187's bindings retired by a move.
+    'adapter_retiring': appended('udp_retiring.sh', [('moves', ['@BIN@', ROWS, *RETIRING_ROWS])], rows=' '.join(RETIRING_ROWS),
+                                 lists='udp_retiring.py --list-adapter', minutes=20, lab=True),
 }
 
 # Runners that are not a suite of this lane, and why.
@@ -387,11 +432,6 @@ EXCLUDED = {
     'udp_matched_cost_lane_v2.sh': "#184's matched-cost lane, contract v2: as v1",
     'udp_matched_cost_lane_v3.sh': "#184's matched-cost lane, contracts v3 and v4: as v1",
     'udp_matched_cost_build_v4.sh': "builds the three binaries of #184's matched-cost lane, two of them patched",
-    'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
-                            'negative_driver_outputs still covers its verdicts',
-    'recovery_capacity.sh --list-adapter': 'adapter-only rows (move, short, simul, ingress, rollback, families): #173 runs them '
-                                           "on #172's labelled movement-adapter binary; the product refuses `min_moves`, "
-                                           'which is suite recovery_refused',
 }
 
 
@@ -429,7 +469,7 @@ def adapt_mutations(steps, out):
 def adapt_policy_faults(steps, out):
     rows = []
     for st in steps:
-        case, reason = POLICY_FAULTS[st['id']]
+        case, reason = (POLICY_FAULTS | TOGETHER_FAULTS)[st['id']]
         path = out / 'run' / st['id'] / 'rows.jsonl'
         got = [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
         said = ' '.join([str(got[0].get('error') or '')] + [str(x) for x in got[0].get('failed') or []]) if got else ''
@@ -452,6 +492,19 @@ def adapt_counterexamples(steps, out):
                       for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
         rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
                                 said=r.get('violations')), {'case': st['id']}, 0 if all(checks.values()) else 1, COUNTEREXAMPLE_ROW))
+    return rows
+
+
+def adapt_unfunded(steps, out):
+    path = out / 'judged.jsonl'
+    got = {r.get('case'): r for r in parsed(path.read_text())} if path.exists() else {}
+    rows = []
+    for st in steps:
+        r = got.get(st['id'], {})
+        said = ' '.join(r.get('failed') or [])
+        checks = dict(one_row=bool(r), runner_failed=st['rc'] == 1, not_a_pass=r.get('verdict') == 'fail' and r.get('driver_rc') == 1,
+                      for_want_of_the_reservation='moved.at_the_live_backend_once' in said)
+        rows.append(judged(dict(case=st['id'], said=said, checks=checks), {'case': st['id']}, 0 if all(checks.values()) else 1, POLICY_FAULT_ROW))
     return rows
 
 
@@ -570,13 +623,18 @@ def tree_problems():
             s.shape
         except (OSError, ValueError) as e:
             bad.append(f'suite {name} has no shape of a passing row: {e}')
-        if s.lists and (WIRE / s.lists).exists():
-            got = sp.run([sys.executable, '-IB', str(WIRE / s.lists), '--list'], capture_output=True, text=True)
+        driver, *how = (s.lists or 'none').split()
+        if s.lists and (WIRE / driver).exists():
+            got = sp.run([sys.executable, '-IB', str(WIRE / driver), *(how or ['--list'])], capture_output=True, text=True)
             if got.returncode != 0:
                 bad.append(f'{s.lists} --list exited {got.returncode}: {got.stderr.strip()[-200:]}')
                 continue
             lost = {r.split('#')[0] for r in s.rows} - set(got.stdout.replace(',', ' ').split())
             bad += [f'suite {name} requires {r}, which {s.lists} does not list' for r in sorted(lost)]
+    # The adapter suites' binary is this source with this patch.
+    got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
+    if got.returncode != 0:
+        bad.append(f'{ADAPTER_PATCH} does not apply: ' + '; '.join(ln for ln in got.stdout.splitlines() if 'FAILED' in ln or 'failed' in ln))
     # The guest is the VM lanes' guest: the same steps, their condition aside.
     guest = re.findall(r'^      - name: KVM, QEMU and virtme-ng\n.*?^          ls -l [^\n]*/boot\n',
                        (ROOT / '.github/workflows/test.yml').read_text(), re.M | re.S)
