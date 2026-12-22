@@ -1173,11 +1173,15 @@ whoever started zl4 shares them. No thread waits for another thread
 writing a line either. A thread copies its line, then claims room with a
 strong compare-and-swap, at most 1024 attempts (a strong swap fails only
 when another thread's claim moved the store's tail first; past that its
-line is dropped and counted), and marks it written. It then writes kept
+line is dropped and counted), and marks it written. The same swap takes
+the count of lines dropped since the last claim, so that count is written
+in this line's record, ahead of it, even if a later line's writer
+finishes first. It then writes kept
 lines out only if no other thread is doing so, and otherwise leaves them
 to that thread and returns. The thread writing them out writes no further
-than the store's end as it was when it began, plus at most one count of
-dropped lines, and looks again at most eight times for lines marked
+than the store's end as it was when it began, plus at most one record of
+its own for a count no line took, which it adds only where the store's
+end still is, and looks again at most eight times for lines marked
 meanwhile; it stops at a line another thread has claimed but not yet
 marked, and when the reader has no room. So a thread
 stopped while it holds a claim or writes lines out (descheduled, traced)
@@ -1189,7 +1193,12 @@ kept, in order, and goes out with the next line written or the main
 thread's next periodic check while the run serves. What is kept is
 bounded by a fixed store (currently 256 KiB, not a promised size); past
 it, lines are dropped and counted, and a `[warn ] N log line(s) were
-dropped here` record takes their place in the order, written once. At
+dropped here` record takes their place in the order, once per gap: ahead
+of the first line kept after them, or on its own once the reader has
+taken everything kept. Drops past 65535 in one gap, or of a line whose
+writer lost every attempt, are counted aside and go with the next count
+written, which can then come after a line kept later than they were
+dropped. At
 exit zl4 writes only what the reader has room for at that moment and
 does not wait. So a stalled reader cannot hold the activation, the stop
 or an update's answer, but it does not get the lines it did not read: a

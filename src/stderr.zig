@@ -10,19 +10,26 @@
 //!
 //! What this promises is that zl4 does not wait for stderr, not that a
 //! line arrives. Lines are kept, in order, while 256 KiB holds them; past
-//! that a line is dropped and counted, and the count is written as soon as
-//! the reader has taken the rest. Kept lines go out with the next line
-//! written, or `pump`. At exit, `finish` writes what the reader has room
+//! that a line is dropped and counted. The count is written ahead of the
+//! first line claimed after the drops, or on its own as soon as the reader
+//! has taken the rest, whichever comes first. Kept lines go out with the
+//! next line written, or `pump`. At exit, `finish` writes what the reader has room
 //! for at that moment and no more: zl4 does not wait at exit either, so
 //! lines a stalled reader never took are lost.
 //!
 //! No writer waits for another (#178 review). A writer first copies its
 //! line, then claims room in the store with a strong compare-and-swap (at
 //! most `claim_tries` attempts; a strong swap fails only when another
-//! writer's claim moved the tail first), fills it from that copy, marks it
-//! written and raises `wanted`. Whichever thread then takes the drain flag
-//! writes records in order, up to the tail it saw when it began and at most
-//! one count of dropped lines, so a drain ends however fast others write.
+//! writer moved the tail first). The same swap takes the count of lines
+//! dropped since the last claim, kept in the tail's word, so that count is
+//! written in this record, ahead of its line, even if a later writer
+//! finishes first. It fills the record from its copy, marks it written and
+//! raises `wanted`. Whichever thread then takes the drain flag writes
+//! records in order, up to the tail it saw when it began and at most one
+//! record of its own for a count no claim took, which it claims only where
+//! the tail still is; so a drain ends however fast others write. Drops past
+//! 65535 in one gap, or a drop that lost every race, are counted aside and
+//! go with the next count written, possibly after a line claimed later.
 //! A thread that finds the flag taken leaves its line to the holder and
 //! returns; the holder looks at `wanted` after letting the flag go and
 //! drains again, at most `drain_passes` times. Only the flag's holder reads
@@ -59,14 +66,37 @@ var fd: fd_t = 2;
 var ring: [ring_size / 8]u64 = @splat(0);
 const marked: u64 = 1 << 63;
 /// Monotonic byte offsets: `head` is the next record to write (moved only
-/// by the drainer), `tail` the next free byte (claimed by writers).
+/// by the drainer). `tail` packs the next free byte (claimed by writers) in
+/// its low `offset_bits` with, above them, the lines dropped since the last
+/// claim (`pending`, at most `max_pending`): a claim takes that count with
+/// the same compare-and-swap that takes its room, so the count goes with
+/// the first record claimed after the lines it counts, never a later one.
 var head: std.atomic.Value(usize) = .init(0);
-var tail: std.atomic.Value(usize) = .init(0);
+var tail: std.atomic.Value(u64) = .init(0);
 var draining: std.atomic.Value(bool) = .init(false);
 /// Bytes of the head record already written (a socket's short send).
 /// The drainer's alone.
 var head_done: usize = 0;
-var dropped: std.atomic.Value(u64) = .init(0);
+/// Lines dropped that `tail` could not count: past `max_pending` in one
+/// gap, or a drop that lost `claim_tries` races. Taken by the next claim
+/// that reserves room for a count, so only these can be counted after a
+/// line claimed later than they were dropped.
+var excess: std.atomic.Value(u64) = .init(0);
+const offset_bits = 48;
+const offset_mask: u64 = (1 << offset_bits) - 1;
+const max_pending: u64 = (1 << (64 - offset_bits)) - 1;
+
+fn offsetOf(w: u64) usize {
+    return @intCast(w & offset_mask);
+}
+
+fn pendingOf(w: u64) u64 {
+    return w >> offset_bits;
+}
+
+fn pack(offset: usize, pending: u64) u64 {
+    return (@as(u64, offset) & offset_mask) | pending << offset_bits;
+}
 /// Raised by a writer after marking its record (or dropping its line),
 /// lowered by the drainer before each pass: a record marked after a pass
 /// began is drained again once the flag is let go.
@@ -152,15 +182,38 @@ fn sizeOf(len: usize) usize {
     return 8 + std.mem.alignForward(usize, len, 8);
 }
 
-/// Room for a record of `size` bytes, or null when the store has none or
-/// `claim_tries` attempts all lost. Never waits: a strong swap fails only
-/// when another writer's claim moved the tail.
-fn claim(size: usize) ?usize {
-    var at = tail.load(.monotonic);
+/// A record's room, and the count of lines dropped before it that it must
+/// write ahead of its line.
+const Claim = struct { at: usize, size: usize, count: u64 };
+
+/// Room for a record of a `len`-byte line, with room for a count of dropped
+/// lines ahead of it when there is one to take, or null when the line is
+/// dropped: the store has no room (the drop is counted in `tail`, or in
+/// `excess` past `max_pending`), or `claim_tries` attempts all lost (counted
+/// in `excess`). Never waits: a strong swap fails only when another writer
+/// moved the tail first.
+fn claim(len: usize) ?Claim {
+    var w = tail.load(.monotonic);
     for (0..claim_tries) |_| {
-        if (at + size > head.load(.acquire) + ring_size) return null;
-        at = tail.cmpxchgStrong(at, at + size, .monotonic, .monotonic) orelse return at;
+        const at = offsetOf(w);
+        const pending = pendingOf(w);
+        const gap = pending > 0 or excess.load(.monotonic) > 0;
+        const size = sizeOf(len + @as(usize, if (gap) note_max else 0));
+        if (at + size > head.load(.acquire) + ring_size) {
+            if (pending == max_pending) {
+                _ = excess.fetchAdd(1, .monotonic);
+                return null;
+            }
+            w = tail.cmpxchgStrong(w, pack(at, pending + 1), .monotonic, .monotonic) orelse return null;
+            continue;
+        }
+        if (tail.cmpxchgStrong(w, pack(at + size, 0), .monotonic, .monotonic)) |seen| {
+            w = seen;
+            continue;
+        }
+        return .{ .at = at, .size = size, .count = pending + if (gap) excess.swap(0, .monotonic) else 0 };
     }
+    _ = excess.fetchAdd(1, .monotonic);
     return null;
 }
 
@@ -170,30 +223,24 @@ fn mark(at: usize, size: usize, len: usize) void {
 
 /// Keeps a line, after the count of any dropped just before it.
 fn keep(line: []const u8) void {
-    const gap = dropped.load(.monotonic) > 0;
-    const size = sizeOf(line.len + @as(usize, if (gap) note_max else 0));
-    const at = claim(size) orelse {
-        _ = dropped.fetchAdd(1, .monotonic);
+    const c = claim(line.len) orelse {
         wanted.store(true, .seq_cst);
         return;
     };
     testHold(.claim);
     var len: usize = 0;
-    if (gap) {
-        const count = dropped.swap(0, .monotonic);
-        if (count > 0) {
-            var buf: [note_max]u8 = undefined;
-            for (note(&buf, count)) |c| {
-                bytesAt(at + 8 + len).* = c;
-                len += 1;
-            }
+    if (c.count > 0) {
+        var buf: [note_max]u8 = undefined;
+        for (note(&buf, c.count)) |b| {
+            bytesAt(c.at + 8 + len).* = b;
+            len += 1;
         }
     }
-    for (line) |c| {
-        bytesAt(at + 8 + len).* = c;
+    for (line) |b| {
+        bytesAt(c.at + 8 + len).* = b;
         len += 1;
     }
-    mark(at, size, len);
+    mark(c.at, c.size, len);
     wanted.store(true, .seq_cst);
 }
 
@@ -212,26 +259,30 @@ const Stop = enum {
 fn drainLocked() Stop {
     testHold(.drain);
     var buf: [line_max + note_max]u8 = undefined;
-    var end = tail.load(.acquire);
+    var end = offsetOf(tail.load(.acquire));
     var noted = false;
     while (true) {
         const h = head.load(.monotonic);
         if (h == end) {
-            if (noted or h != tail.load(.acquire)) return .clear;
-            const count = dropped.swap(0, .monotonic);
-            if (count == 0) return .clear;
-            // The reader took everything kept: the gap's count, as a record,
-            // so a short send of it is finished, not repeated.
+            // The reader took everything kept. A count of lines dropped since
+            // goes out now, as a record of its own (so a short send of it is
+            // finished, not repeated), but only where the tail still is: the
+            // swap that claims it fails if any writer claimed meanwhile, and
+            // that writer's record took the count. So the drain ends at its
+            // snapshot plus at most this one record.
+            const w = tail.load(.acquire);
+            if (noted or offsetOf(w) != h) return .clear;
+            if (pendingOf(w) == 0 and excess.load(.monotonic) == 0) return .clear;
+            testHold(.note);
+            const size = sizeOf(note_max);
+            if (tail.cmpxchgStrong(w, pack(h + size, 0), .monotonic, .monotonic) != null) return .clear;
             noted = true;
+            const count = pendingOf(w) + excess.swap(0, .monotonic);
             var nb: [note_max]u8 = undefined;
-            const text = note(&nb, count);
-            const at = claim(sizeOf(text.len)) orelse {
-                _ = dropped.fetchAdd(count, .monotonic);
-                return .clear;
-            };
-            for (text, 0..) |c, i| bytesAt(at + 8 + i).* = c;
-            mark(at, sizeOf(text.len), text.len);
-            end = at + sizeOf(text.len);
+            const text = if (count > 0) note(&nb, count) else "";
+            for (text, 0..) |c, i| bytesAt(h + 8 + i).* = c;
+            mark(h, size, text.len);
+            end = h + size;
             continue;
         }
         const header = @atomicLoad(u64, headerAt(h), .seq_cst);
@@ -296,7 +347,10 @@ pub fn finish() bool {
     defer draining.store(false, .seq_cst);
     var last: ?[2]usize = null;
     for (0..ring_size) |_| {
-        if (drainLocked() == .clear) return head.load(.monotonic) == tail.load(.monotonic) and dropped.load(.monotonic) == 0;
+        if (drainLocked() == .clear) {
+            const w = tail.load(.monotonic);
+            return head.load(.monotonic) == offsetOf(w) and pendingOf(w) == 0 and excess.load(.monotonic) == 0;
+        }
         const now = [2]usize{ head.load(.monotonic), head_done };
         if (last) |l| if (l[0] == now[0] and l[1] == now[1]) return false;
         last = now;
@@ -311,7 +365,7 @@ pub fn finish() bool {
 /// Tests only: one thread stops at `at` with what it holds there (a claim
 /// not yet marked, or the drain flag) until `hold_release`. Compiled out
 /// of the program.
-const Hold = enum(u8) { none, claim, drain };
+const Hold = enum(u8) { none, claim, drain, note };
 var hold_at: std.atomic.Value(Hold) = .init(.none);
 var holding: std.atomic.Value(bool) = .init(false);
 var hold_release: std.atomic.Value(bool) = .init(false);
@@ -332,7 +386,7 @@ fn testReset() void {
     head.store(0, .monotonic);
     tail.store(0, .monotonic);
     head_done = 0;
-    dropped.store(0, .monotonic);
+    excess.store(0, .monotonic);
     draining.store(false, .monotonic);
     wanted.store(false, .monotonic);
     ring = @splat(0);
@@ -438,6 +492,17 @@ const Held = struct {
         return .{ .thread = t };
     }
 
+    /// A thread that only pumps, stopping at `at`.
+    fn startPump(at: Hold) !Held {
+        hold_release.store(false, .seq_cst);
+        holding.store(false, .seq_cst);
+        hold_at.store(at, .seq_cst);
+        const t = try std.Thread.spawn(.{}, pump, .{});
+        const end = sys.nowMs() + 2000;
+        while (!holding.load(.seq_cst) and sys.nowMs() < end) sys.sleepMs(1);
+        return .{ .thread = t };
+    }
+
     fn stop(self: Held) void {
         hold_at.store(.none, .seq_cst);
         hold_release.store(true, .seq_cst);
@@ -479,6 +544,70 @@ fn accountPeer(p: *const TestPipe, n: usize) !void {
         }
     }
     try testing.expectEqual(n, kept + count);
+}
+
+/// Lines dropped and counted, their count not yet written, with room in the
+/// store: the reader had no room while `n` lines were written past the
+/// store's end, then took one pipe's worth, which a drain refilled from the
+/// store's oldest records without reaching its end.
+fn dropsPending(p: *TestPipe, n: usize) !void {
+    p.fill();
+    var buf: [64]u8 = undefined;
+    for (0..n) |j| put(std.fmt.bufPrint(&buf, "[info ] peer n={d}\n", .{j}) catch unreachable);
+    p.read();
+    pump();
+    p.read();
+    try testing.expect(std.mem.indexOf(u8, p.text(), "peer n=") != null);
+    try testing.expect(std.mem.indexOf(u8, p.text(), "were dropped here") == null);
+}
+
+/// Where `what` first is in what was read; fails if it never came.
+fn placeOf(p: *const TestPipe, what: []const u8) !usize {
+    return std.mem.indexOf(u8, p.text(), what) orelse error.TestExpectedLine;
+}
+
+test "the count of dropped lines comes before the first line kept after them, though its writer pauses after its claim" {
+    var p = try TestPipe.init();
+    defer p.deinit();
+    const n = 20_000;
+    try dropsPending(&p, n);
+    // The first line claimed after the gap; its writer stops before it
+    // fills its record. A later writer then keeps its own line.
+    const held = try Held.start(.claim, "[info ] first after the gap\n");
+    var released = false;
+    defer if (!released) held.stop();
+    try testing.expect(holding.load(.seq_cst));
+    put("[info ] second after the gap\n");
+    held.stop();
+    released = true;
+    _ = linux.fcntl(p.w, linux.F.SETPIPE_SZ, 1 << 20);
+    try testing.expect(p.readUntil("second after the gap"));
+    const at_note = try placeOf(&p, "were dropped here");
+    try testing.expect(at_note < try placeOf(&p, "first after the gap"));
+    try testing.expect(try placeOf(&p, "first after the gap") < try placeOf(&p, "second after the gap"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, p.text(), "were dropped here"));
+    try accountPeer(&p, n);
+}
+
+test "a drain writing the count of dropped lines puts it before a line claimed meanwhile, and stops at its snapshot" {
+    var p = try TestPipe.init();
+    defer p.deinit();
+    const n = 20_000;
+    try dropsPending(&p, n);
+    // Room for the whole store: the drain reaches its end and is about to
+    // write the count when it stops; a writer keeps a line meanwhile.
+    _ = linux.fcntl(p.w, linux.F.SETPIPE_SZ, 1 << 20);
+    const held = try Held.startPump(.note);
+    var released = false;
+    defer if (!released) held.stop();
+    try testing.expect(holding.load(.seq_cst));
+    put("[info ] claimed meanwhile\n");
+    held.stop();
+    released = true;
+    try testing.expect(p.readUntil("claimed meanwhile"));
+    try testing.expect(try placeOf(&p, "were dropped here") < try placeOf(&p, "claimed meanwhile"));
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u8, p.text(), "were dropped here"));
+    try accountPeer(&p, n);
 }
 
 test "a writer stopped holding a claim holds up no other writer, only the lines after its own" {
