@@ -1887,10 +1887,24 @@ const TestPair = struct {
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     }
 
+    /// What `trickle` read: how many bytes, and the first of them.
+    const Read = struct {
+        total: usize = 0,
+        first: [1024]u8 = undefined,
+
+        /// Bytes read after the end of the answer's headers: none until
+        /// they ended within the first bytes read.
+        fn body(self: *const Read) usize {
+            const seen = self.first[0..@min(self.total, self.first.len)];
+            const end = std.mem.find(u8, seen, "\r\n\r\n") orelse return 0;
+            return self.total - (end + 4);
+        }
+    };
+
     /// Sends a request, then reads `chunk` bytes every `every_ms` until EOF
     /// or `for_ms`, so each wait of the writer sees progress well within any
-    /// bound above `every_ms`. Returns the bytes read.
-    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, total: *usize) void {
+    /// bound above `every_ms`. Records the bytes read.
+    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, read: *Read) void {
         sys.writeAll(fd, "GET /metrics HTTP/1.1\r\n\r\n");
         var buf: [4096]u8 = undefined;
         const end = sys.nowMs() + for_ms;
@@ -1898,7 +1912,11 @@ const TestPair = struct {
             const rc = linux.read(fd, &buf, @min(chunk, buf.len));
             switch (linux.errno(rc)) {
                 .SUCCESS => if (rc == 0) return else {
-                    total.* += rc;
+                    if (read.total < read.first.len) {
+                        const n = @min(rc, read.first.len - read.total);
+                        @memcpy(read.first[read.total..][0..n], buf[0..n]);
+                    }
+                    read.total += rc;
                 },
                 .INTR => continue,
                 else => return,
@@ -1933,7 +1951,7 @@ test "stats endpoint: an answer has one write budget in all, however the client 
     const pair = try TestPair.open();
     defer sys.closeFd(pair.client);
     defer sys.closeFd(pair.server);
-    var got: usize = 0;
+    var got: TestPair.Read = .{};
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
     const t0 = sys.nowMs();
     const outcome = server.answer(pair.server, body, &head);
@@ -1944,9 +1962,10 @@ test "stats endpoint: an answer has one write budget in all, however the client 
     reader.join();
     try std.testing.expect(outcome == .client);
     try std.testing.expect(took <= 500 + STOP_LOOK_MS);
-    // The budget ended a delivery in progress: part of the document, not
-    // none of it and not all of it, reached the client.
-    try std.testing.expect(got > 0 and got < render(&reg, body).len);
+    // The budget ended a delivery in progress: part of the document's
+    // body, not none of it (the headers alone) and not all of it, reached
+    // the client.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
 }
 
 test "stats endpoint: a stop ends an answer being written, between its partial writes" {
@@ -1965,7 +1984,7 @@ test "stats endpoint: a stop ends an answer being written, between its partial w
     const pair = try TestPair.open();
     defer sys.closeFd(pair.client);
     defer sys.closeFd(pair.server);
-    var got: usize = 0;
+    var got: TestPair.Read = .{};
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
     const stopper = std.Thread.spawn(.{}, struct {
         fn run(s: *std.atomic.Value(bool)) void {
@@ -1985,9 +2004,9 @@ test "stats endpoint: a stop ends an answer being written, between its partial w
     reader.join();
     try std.testing.expect(outcome == .stopped);
     try std.testing.expect(took <= 150 + STOP_LOOK_MS + 100);
-    // The stop came between partial writes: part of the document reached
-    // the client first.
-    try std.testing.expect(got > 0 and got < render(&reg, body).len);
+    // The stop came between partial writes: part of the document's body,
+    // not the headers alone, reached the client first.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
 }
 
 test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {
