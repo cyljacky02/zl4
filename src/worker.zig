@@ -882,8 +882,9 @@ pub const Worker = struct {
     }
 
     /// Two submissions naming `obj`, one right behind the other in the ring:
-    /// from one reservation, so no submit can fall between them and leave
-    /// the kernel to run the second a lap later. Both or neither.
+    /// from one reservation, so no submit of the worker's falls between them.
+    /// Both or neither are queued. The kernel may still take the first alone
+    /// and the second at the next enter.
     pub fn submitPairFor(self: *Worker, obj: anytype, uds: [2]UD, ops: [2]linux.io_uring_sqe) bool {
         const pair = self.reserve(2) orelse {
             self.markRefused(obj);
@@ -3676,6 +3677,30 @@ fn udpEarlyDatagram(fx: *Fixture) !void {
     const again = datagram(w, 4, try sys.Addr.parse("127.0.0.1:4001"), "more");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(again), F_MORE | F_BUFFER | (4 << shift)));
     try std.testing.expectEqual(sqes + 1, fx.stats.sqes.get());
+}
+
+test "a look that failed ends the flow, and what waited on its socket is no reply" {
+    try Fixture.inChild(.{ .proto = .udp }, udpFailedLook);
+}
+
+fn udpFailedLook(fx: *Fixture) !void {
+    const w = &fx.w;
+    const down = fx.stats.udp(.down);
+    // The receive found no buffer; the look could not be made; the request
+    // was sent all the same.
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.NOMEM), 0));
+    w.dispatch(posted(request, 4, 0));
+    // What was there all along is received once a buffer is back.
+    w.dispatch(posted(recv, 5, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_packets_down.get());
+    try std.testing.expectEqual(@as(u64, 0), down.rejected.get(.early));
+    try std.testing.expectEqual(@as(u64, 1), down.rejected.get(.closing));
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.io_errors.get());
+    // The client's next datagram opens a flow of its own.
+    _ = try opensFlow(w, 4000, 2);
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_opened.get());
 }
 
 test "a first request the kernel did not send leaves the flow unasked: the next one looks again" {

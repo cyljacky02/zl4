@@ -578,10 +578,14 @@ sends to whoever had the port before. So the first request goes to the kernel
 with a look at the socket right in front of it. A datagram found there, or
 received before the request was sent, is dropped, counted in
 `zl4_udp_rejected{direction="down",reason="early"}`, and ends the flow, since
-more may be waiting that nothing could tell from a reply. The request may still
+more may be waiting that nothing could tell from a reply. A look the kernel
+could not make ends the flow too: what it would have found is unknown. That is
+an I/O error (`zl4_io_errors`, `zl4_udp_receive_errors{direction="down"}`), not
+an early datagram. The request may still
 reach the backend; it is not replayed, and its reply is lost as a UDP reply can
 be. The client's next datagram opens a flow on a new socket. The two steps are
-neighbours inside one system call. What reaches the socket after the look is
+queued side by side and as a rule run in one system call; a kernel short of
+memory for the second can leave it to the worker's next one. What reaches the socket after the look is
 still taken for a reply: a datagram that lands between the two; one that the
 kernel was already delivering, on another CPU, when the socket was connected
 (seen only with a third program flooding the very port being opened); and a
