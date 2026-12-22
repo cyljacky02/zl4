@@ -547,6 +547,24 @@ under pressure on Linux 6.12.115. There is no kernel-version switch, retry
 queue or ordering guarantee. A successful local send is not proof of receipt;
 stopping the proxy can still cut off pending replies.
 
+**New flows wait for ports; established ones do not wait for new flows.** The
+kernel picks a new upstream socket's port by searching its table of bound
+sockets inside the worker's own `connect`. With most of the automatic range
+free that takes under a microsecond, with one port in a hundred left tens of
+them, and to find that none is left 1 to 3 ms on a range of 28,232 ports. Asked
+once per refused datagram, 400 new flows a second were enough to stop every
+flow the worker had. So after a search that found no port the worker refuses
+new UDP flows of that address family itself for eight times as long as the
+search took (at most 64 ms), then asks again; for a second after that, searches
+that do find a port but take over 20 us are held to a quarter of the worker's
+time in the same way. A
+port freed by anyone goes to the first flow that comes after the rest. Such a
+refusal is counted like the kernel's own, once, under `source`. A new flow can
+therefore be refused although a port is free, but only within a second of the
+kernel finding none; the ports still come into use, because searches get
+shorter as free ports collect. Until the kernel first finds none, every flow
+is asked for, whatever its search costs.
+
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
 
@@ -1639,7 +1657,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
-| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
+| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
 | `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too), `connect` (the backend's: also in `zl4_connect_failed`) and `cell_flows` (the flow's enforced cell already holds its `max_flows` bindings, retiring ones included; #182). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source` and `cell_flows` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park), `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send) and `budget` (the triggering datagram would exceed an enforced cell's send budget; that datagram is counted in `zl4_udp_rejected{direction="up",reason="budget"}`, not under `move`; #182). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
@@ -1718,6 +1736,7 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 | `src/tcp.zig` | TCP relay state machine |
 | `src/send_pipeline.zig` | A relay direction's send side: backlog, zero-copy slots, releases |
 | `src/udp.zig` | UDP session relay and flow table |
+| `src/port_search.zig` | How often a worker asks the kernel for a source port once ports are short |
 | `src/bufring.zig` | Relay arena and provided-buffer ring |
 | `src/pool.zig` | Slab pool, timing wheel, PRNG |
 | `src/upstream.zig` | Backend state and load balancing |

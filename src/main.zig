@@ -955,6 +955,7 @@ comptime {
     _ = @import("send_pipeline.zig");
     _ = @import("udp.zig");
     _ = @import("pktinfo.zig");
+    _ = @import("port_search.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");

@@ -447,6 +447,13 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
     };
 }
 
+/// No local source port or address for the binding: `refuse`, and the count
+/// #168's readers use.
+fn refuseSource(w: *Worker, moving: bool) Refusal {
+    w.stats.udp_source_unavailable.inc();
+    return refuse(w, moving, .source);
+}
+
 /// Opens a session for a new flow (`old` null), or the replacement for the
 /// open binding `old`, or refuses and counts the refusal once under its
 /// bounded reason (`refuse`); the caller drops the datagram, also once.
@@ -500,6 +507,13 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     s.backend = bi;
 
     const server = l.group.servers[bi];
+    // With no source port left, or few, the kernel's search for one stalls
+    // every flow this worker has. While the last ones are being rested for
+    // it is not asked, and the refusal is the one it would have given
+    // (port_search.zig). A replacement's search costs the same and waits too.
+    const searches = &w.port_searches[@intFromBool(server.addr.family == sys.Addr.AF_INET6)];
+    const began = sys.nowNs();
+    if (!searches.mayAsk(began)) return refuseSource(w, moving);
     // A socket the process or kernel cannot provide is the proxy's
     // shortage: counted by reason and the backend is not blamed. Descriptor
     // and memory shortages are not logged; any other socket failure
@@ -527,11 +541,12 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         switch (e) {
             // No source port or address left here: the proxy's shortage,
             // not the backend's, so no passive-health penalty. The flow's
-            // next datagram asks again.
-            error.SourceUnavailable => {
-                w.stats.udp_source_unavailable.inc();
-                return refuse(w, moving, .source);
+            // next datagram asks again, once the search has been rested for.
+            error.PortsUnavailable => {
+                searches.asked(began, sys.nowNs(), false);
+                return refuseSource(w, moving);
             },
+            error.SourceUnavailable => return refuseSource(w, moving),
             error.MemoryUnavailable => return refuse(w, moving, .memory),
             error.DescriptorsUnavailable => return refuse(w, moving, .descriptors),
             error.Sys => {
@@ -541,6 +556,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
             },
         }
     };
+    searches.asked(began, sys.nowNs(), true);
     // A replacement goes only to a backend that is up. The view fails open
     // when every backend is down, and a health update can land between the
     // pick and here: neither is permission to move a flow to a DOWN peer.

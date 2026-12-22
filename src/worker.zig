@@ -19,6 +19,7 @@ const tcp = @import("tcp.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
+const port_search = @import("port_search.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 const budget = @import("budget.zig");
@@ -320,6 +321,9 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    /// What searches for a source port have cost this worker, IPv4's and
+    /// IPv6's apart: whether a new UDP flow may ask for one (port_search.zig).
+    port_searches: [2]port_search.Searches = @splat(.{}),
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,
@@ -3494,6 +3498,38 @@ fn budgetedSession(fx: *Fixture) !void {
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 5, other, "x")), F_MORE | F_BUFFER | (5 << shift)));
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
+}
+
+// What a refused flow costs in the kernel is the wire suite's to show
+// (udp_admission_pressure). Here: a flow refused without asking is counted as
+// one the kernel refused and holds nothing, and only its own address family's
+// searches refuse it.
+test "a new UDP flow is refused as source, once, while its own family's port searches are rested for" {
+    try Fixture.inChild(.{ .proto = .udp }, udpSearchRested);
+}
+
+fn udpSearchRested(fx: *Fixture) !void {
+    const w = &fx.w;
+    const now = sys.nowNs();
+    w.port_searches[1].asked(now, now + 8 * std.time.ns_per_ms, false);
+    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+
+    w.port_searches[0].asked(now, now + 8 * std.time.ns_per_ms, false);
+    const sqes = fx.stats.sqes.get();
+    const refused = datagram(w, 1, try sys.Addr.parse("127.0.0.1:4001"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(refused), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.source));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_source_unavailable.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.admission));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(sqes, fx.stats.sqes.get());
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 1), w.br.held); // the first flow's request
 }
 
 test "UDP cancellation settles only its target and does not consume another pending send" {

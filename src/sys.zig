@@ -123,6 +123,14 @@ pub fn nowMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
+/// Monotonic nanoseconds, the precise clock: a vDSO read too, but one that
+/// reads the counter. For timing one call, not for deadlines.
+pub fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 pub fn sleepMs(ms: u64) void {
     var req: linux.timespec = .{
         .sec = @intCast(ms / 1000),
@@ -765,9 +773,12 @@ pub fn connectStream(fd: fd_t, addr: Addr) Error!bool {
 }
 
 pub const DatagramConnectError = error{
-    /// The kernel had no local source for the socket: no free port in the
-    /// automatic range (EAGAIN from the implicit bind) or no usable source
-    /// address (EADDRNOTAVAIL). A local shortage, not the peer's failure.
+    /// The kernel had no local source for the socket. A local shortage, not
+    /// the peer's failure. No free port in the automatic range: EAGAIN from
+    /// the implicit bind, which looks at no address, so it holds for every
+    /// destination and only after a search of the whole range (port_search.zig).
+    PortsUnavailable,
+    /// No usable source address for this destination (EADDRNOTAVAIL).
     SourceUnavailable,
     MemoryUnavailable,
     DescriptorsUnavailable,
@@ -785,7 +796,8 @@ pub fn connectDatagram(fd: fd_t, addr: Addr) DatagramConnectError!void {
     const rc = linux.connect(fd, @ptrCast(&ss), len);
     return switch (linux.errno(rc)) {
         .SUCCESS => {},
-        .AGAIN, .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
+        .AGAIN => error.PortsUnavailable,
+        .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
         .NOMEM, .NOBUFS => error.MemoryUnavailable,
         .MFILE, .NFILE => error.DescriptorsUnavailable,
         else => fail("connect", rc),
