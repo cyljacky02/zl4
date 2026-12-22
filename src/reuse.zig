@@ -328,19 +328,24 @@ fn quiet(fd: sys.fd_t) void {
 }
 
 /// Whether a datagram waits on `fd`; whatever does is dropped unread. The
-/// smallest buffer still takes one of any size, so one that came is here.
+/// smallest buffer still takes one of any size, so one that came is here. Only
+/// EAGAIN says that none does: a look that keeps failing is no silence.
 fn heard(fd: sys.fd_t) bool {
     var none: [1]u8 = undefined;
     var any = false;
+    var failed: linux.E = .SUCCESS;
     for (0..4096) |_| {
         const rc = linux.recvfrom(fd, &none, 0, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
         switch (linux.errno(rc)) {
             .SUCCESS => any = true,
-            .AGAIN => break,
-            else => {}, // a pending error (ICMP), reported once and cleared
+            .AGAIN => return any,
+            // A pending error (ICMP) is reported once and cleared.
+            else => |e| if (e == failed) return true else {
+                failed = e;
+            },
         }
     }
-    return any;
+    return true;
 }
 
 /// The source address and port of a flow's socket.
@@ -643,6 +648,24 @@ test "a flow that was silent for the distance when it ended leaves its port at o
     const unheard = try lab.flow();
     try lab.late(portOf(unheard).?, "x");
     try testing.expect(ports.keep(unheard, 0, now - 5_000, now));
+}
+
+test "a socket that cannot be looked at is not silent" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const rule = Rule{ .after_ms = 1_000 };
+    var ports = Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    // Every recvfrom on it fails, and not for want of a datagram.
+    const now = sys.nowMs();
+    try testing.expect(ports.keep(try sys.eventFd(), 0, now - 5_000, now));
+    try testing.expectEqual(Ports.Turn.again, ports.turn(now + 2_000));
+    // An error that is reported once is none: nobody listens there now.
+    const lab = try Lab.init();
+    const fd = try lab.flow();
+    sys.closeFd(lab.backend);
+    try testing.expectEqual(@as(usize, 1), linux.write(fd, "x", 1));
+    try testing.expect(!ports.keep(fd, 0, now - 5_000, now));
 }
 
 test "the port silent the longest is freed first, and a full worker opens no flow until one is" {
