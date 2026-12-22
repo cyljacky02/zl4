@@ -18,9 +18,8 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
 ## 2026-12-22: the UDP `SO_REUSEADDR` fix ships with #167
 
 - **Decision.** The change that stops zl4's UDP listeners from setting
-  `SO_REUSEADDR` ships with #167. There is no separate hotfix.
-- **Scope.** Where the fix ships. It does not say whether or how it is
-  announced for versions already released.
+  `SO_REUSEADDR` ships with #167. There is no separate hotfix or advisory.
+- **Scope.** That one change, for the versions already released too.
 - **Reopen when** #167 is delayed or split so that the fix would wait for it,
   or zl4 goes into production use before it ships.
 
