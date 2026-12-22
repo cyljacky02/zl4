@@ -1,4 +1,5 @@
 """Offline #184 accounting regressions: real CLI, disposable copies of wire receipts."""
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -32,6 +33,51 @@ class ReceiptAudit(unittest.TestCase):
         self.assertEqual(result.returncode, 2, result.stderr or result.stdout[-200:])
         self.assertIn('INVALID', result.stderr)
         self.assertNotIn('Traceback', result.stderr)
+
+    def judged(self, change, why=None):
+        """Lane 2 as today's driver and udp_retention.sh would record it: the
+        same measurements, each row judged by wire_verdict.py (#167)."""
+        source = LANES[1]
+        old = '444dd74a41abe6002718d4116305a8678cff9bd7ef8601ed4f0d4a3863959475'
+        new = hashlib.sha256(CLI.with_name('udp_retention.py').read_bytes()).hexdigest()
+        rows = [json.loads(line) for line in source.read_text().splitlines()]
+        for r in rows:
+            verdict = 'error' if r['label'].startswith('Xm-') else 'fail' if r['violations'] else 'pass'
+            r.update(driver_sha256=new, checks={'recorded': verdict == 'pass'}, verdict=verdict,
+                     driver_rc={'pass': 0, 'fail': 1, 'error': 2}[verdict], case=r['label'])
+        change(rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'rows.jsonl'
+            identity = source.with_name('identity.txt').read_text()
+            self.assertEqual(identity.count(old), 1)
+            path.with_name('identity.txt').write_text(identity.replace(old, new))
+            path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            result = audit(path)
+        if why is None:
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('Xm caught 4/4', result.stdout)
+        else:
+            self.assertEqual(result.returncode, 2, result.stderr or result.stdout[-200:])
+            self.assertIn('INVALID', result.stderr)
+            self.assertIn(why, result.stderr)
+            self.assertNotIn('Traceback', result.stderr)
+
+    def test_judged_rows(self):
+        self.judged(lambda rows: None)
+        crash = dict(case='D-burst-1', arm='D', scenario='burst', label='D-burst-1', verdict='error', driver_rc=124,
+                     lines=0, raw_head='', error='0 output lines, want exactly 1 row (watchdog, crash or extra output)')
+        self.judged(lambda rows: rows.__setitem__(2, crash), 'judged error row')
+        self.judged(lambda rows: rows[2].update(verdict='error', driver_verdict='pass', error='a pass contradicted: x'),
+                    'judged error row')
+        self.judged(lambda rows: rows[0].update(verdict='pass', driver_rc=0), 'judged verdict')
+        self.judged(lambda rows: rows[2].update(driver_rc=1), 'judged verdict')
+        self.judged(lambda rows: rows[2].update(verdict='error', driver_rc=2), 'judged verdict')
+        self.judged(lambda rows: rows[7].update(verdict='fail', driver_rc=1), 'judged verdict')
+        self.judged(lambda rows: rows[2].pop('verdict'), 'judged verdict')
+        self.judged(lambda rows: rows[2].pop('checks'), 'incomplete or unsuccessful trial')
+        # The archived driver's rows were never judged: a verdict there is planted.
+        self.reject(lambda rows: rows[2].update(verdict='pass'))
+        self.reject(lambda rows: rows.__setitem__(2, crash))
 
     def test_row_identity_matches_the_session_and_build(self):
         for field, value in [('boot_id', 'other'), ('kernel', 'other'), ('sha256', '0' * 64),

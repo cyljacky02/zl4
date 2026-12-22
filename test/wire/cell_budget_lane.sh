@@ -7,6 +7,8 @@
 #     bash cell_budget_lane.sh ZIG SRC_TARBALL COMMIT RUN_DIR EXPECT_KERNEL EXPECT_BOOT [ROWSET]
 #
 # RUN_DIR must not exist; it is kept. ROWSET is `all` (default) or `quick`.
+# rows.jsonl holds the judged rows (wire_verdict.py), rows.jsonl.raw what the
+# driver printed; the summary says PASS only for a judged pass.
 # The driver is the one beside this script, not the tarball's, so a baseline
 # tree that predates the driver runs the same rows.
 set -euo pipefail
@@ -32,7 +34,8 @@ tar -xzf "$tarball" -C src
 ( cd src && ZIG_GLOBAL_CACHE_DIR="$run/gcache" "$zig" build -j1 --release -Dcommit="$commit" ) > build.log 2>&1
 cp src/zig-out/bin/zl4 "zl4-$commit"
 rm -rf src/.zig-cache gcache
-sha256sum "zl4-$commit" "$here/cell_budget.py" "$here/cell_budget.sh" "$here/cell_budget_lane.sh" >> identity.txt
+sha256sum "zl4-$commit" "$here/cell_budget.py" "$here/cell_budget.sh" "$here/cell_budget_lane.sh" \
+  "$here/wire_verdict.py" "$here/wire_verdict.sh" >> identity.txt
 "./zl4-$commit" -V >> identity.txt
 export ZL4_TIMING_LOCK=none
 bin="$run/zl4-$commit"
@@ -62,7 +65,11 @@ import json, sys
 for line in open(sys.argv[1]):
     r = json.loads(line)
     role = r.get('role') or (r.get('row') or {}).get('role', '?')
-    v = 'INVALID ' + r['invalid'] if 'invalid' in r else ('PASS' if not r.get('violations') else 'FAIL ' + '; '.join(r['violations'])[:300])
+    if r.get('verdict') == 'pass':
+        v = 'PASS'
+    else:
+        why = r.get('error') or r.get('invalid') or '; '.join(map(str, r.get('violations') or []))
+        v = f"{str(r.get('verdict')).upper()} {why}"[:300]
     label = r.get('label') or (r.get('row') or {}).get('label', '?')
     print(f"{label:24} {role:15} {v}")
 EOF

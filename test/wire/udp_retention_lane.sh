@@ -12,6 +12,8 @@
 # beside this script, so an older tree runs the same rows. ARMS may add `Xm`:
 # arm X on udp_retention_mutant.patch, which reuses a submitted copy's
 # storage at once. It is a negative control and must FAIL integrity.
+# rows.jsonl holds the judged rows (wire_verdict.py), rows.jsonl.raw what the
+# driver printed.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 zig=$1 tarball=$2 commit=$3 run=$4 want_kernel=$5 want_boot=$6 trials=${7:-2} arms=${8:-"B T0 D Dd T Td X Xm"}
@@ -48,7 +50,7 @@ build product
 case " $arms " in *" X "*) build detach "$here/udp_retention_detach.patch" ;; esac
 case " $arms " in *" Xm "*) build mutant "$here/udp_retention_mutant.patch" ;; esac
 rm -rf gcache
-sha256sum "$here"/udp_retention* >> identity.txt
+sha256sum "$here"/udp_retention* "$here/wire_verdict.py" "$here/wire_verdict.sh" >> identity.txt
 export ZL4_TIMING_LOCK=none
 out="$run/rows.jsonl"
 row() { bash "$here/udp_retention.sh" "$out" "$@" || true; }

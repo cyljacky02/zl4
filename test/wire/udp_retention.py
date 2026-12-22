@@ -12,7 +12,11 @@ proxy as SUDO_UID/SUDO_GID through `setpriv --clear-groups --no-new-privs`.
 ARM picks one predeclared configuration (B, T0, D, Dd, T, Td, X); X needs a
 binary built with udp_retention_detach.patch (test only). SCENARIO is
 `burst` or `stream`. Prints one JSON row. Exit 0: every requirement met;
-1: a requirement violated with valid preconditions; 2: invalid row.
+1: a requirement violated with valid preconditions; 2: invalid row. The row
+states what it verified as well as what failed (#167): `checks` names every
+rule evaluated (preconditions as `precondition.*`), true only if it held;
+`violations` and `invalid_reasons` keep the message of each that did not;
+`verdict` is pass, fail or error as the exit status is 0, 1 or 2.
 
 Independent observations: each client checks exact bytes, size, its own
 listener/flow/sequence, the reply's source VIP and duplicates, with its own
@@ -43,7 +47,7 @@ args = ap.parse_args()
 
 
 def invalid(msg, **extra):
-    print(json.dumps(dict(invalid=msg, arm=args.arm, scenario=args.scenario, label=args.label, **extra)))
+    print(json.dumps(dict(invalid=msg, arm=args.arm, scenario=args.scenario, label=args.label, verdict='error', **extra)))
     sys.exit(2)
 
 
@@ -206,6 +210,15 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            wmem_max=int(Path('/proc/sys/net/core/wmem_max').read_text()),
            wmem_default=int(Path('/proc/sys/net/core/wmem_default').read_text()),
            rmem_default=int(Path('/proc/sys/net/core/rmem_default').read_text()))
+row['checks'] = {}
+
+
+def broken(name, cond):
+    """Record rule `name` as evaluated: ok unless `cond`, its failure test,
+    holds. Returns `cond`, so `if broken(...):` keeps the failure branch.
+    A rule evaluated more than once is ok only if every evaluation was."""
+    row['checks'][name] = row['checks'].get(name, True) and not cond
+    return cond
 
 
 def unpriv(*argv):
@@ -370,9 +383,10 @@ with tempfile.TemporaryDirectory() as root:
     os.chown(cfg, uid, gid)
     check = sp.run(unpriv(str(binary), '-t', '-c', str(cfg)), capture_output=True, text=True, timeout=20)
     row['check_rc'] = check.returncode
-    if check.returncode != 0:
+    if broken('config_accepted', check.returncode != 0):
         row['check_log'] = (check.stdout + check.stderr)[-1500:]
         row['violations'] = [f'zl4 -t refused the configuration (rc {check.returncode})']
+        row['verdict'] = 'fail'
         print(json.dumps(row))
         sys.exit(1)
     stop_srv = threading.Event()
@@ -602,49 +616,51 @@ with tempfile.TemporaryDirectory() as root:
 
         # --- verdict ---------------------------------------------------------------
         inv = []
-        if not row['drained']:
+        if broken('precondition.drained', not row['drained']):
             inv.append('slow path did not drain within 14 s')
-        if not q_end or q_end['drops'] != 0:
+        if broken('precondition.qdisc_no_drops', not q_end or q_end['drops'] != 0):
             inv.append(f'qdisc dropped {q_end and q_end["drops"]}: the lab link, not the proxy, lost data')
-        if row['protected']['udp']['during'] < 5 or row['protected']['tcp']['during'] < 5:
+        if broken('precondition.probes_under_pressure',
+                  row['protected']['udp']['during'] < 5 or row['protected']['tcp']['during'] < 5):
             inv.append('too few protected probes while under pressure')
         # Pressure precondition: retention reached its configured limit.
         shed_budget = proxy_down['budget']
         if enforced:
-            if shed_budget == 0:
+            if broken('precondition.budget_shed', shed_budget == 0):
                 inv.append('pressure precondition: no budget shed, the busy limit never bound')
-        elif (row['retention']['peak_held'] or 0) < buffers - 2:
+        elif broken('precondition.arena_saturated', (row['retention']['peak_held'] or 0) < buffers - 2):
             inv.append(f'pressure precondition: arena peak {row["retention"]["peak_held"]} of {buffers}')
-        if args.arm.startswith('T') and (row['retention']['peak_kernel_t'] or 0) < tb / 2:
+        if args.arm.startswith('T') and broken('precondition.kernel_sndq_half',
+                                               (row['retention']['peak_kernel_t'] or 0) < tb / 2):
             inv.append('pressure precondition: kernel send queue never above half its limit')
         bad = []
         for kind in ('udp', 'tcp'):
             pr = row['protected'][kind]
-            if pr['late'] or pr['missing'] or pr['stray']:
+            if broken(f'protected_{kind}_on_time', pr['late'] or pr['missing'] or pr['stray']):
                 bad.append(f'protected {kind}: {pr["late"]} late, {pr["missing"]} missing, {pr["stray"]} stray (max {pr["max_ms"]} ms)')
         it = row['integrity']
-        if it['corrupt_n'] or it['wrong_n'] or it['duplicates'] or it['oversized_arrived']:
+        if broken('integrity', it['corrupt_n'] or it['wrong_n'] or it['duplicates'] or it['oversized_arrived']):
             bad.append(f'integrity: {it}')
-        if proxy_down['oversized'] < row['busy']['oversized_offered']:
+        if broken('oversized_counted', proxy_down['oversized'] < row['busy']['oversized_offered']):
             bad.append('oversized replies not all counted')
-        if row['accounting']['unexplained'] != 0:
+        if broken('absence_explained', row['accounting']['unexplained'] != 0):
             bad.append(f'unexplained absent {row["accounting"]["unexplained"]}')
         r = row['retention']
         if enforced:
             cap = dict(D=112, Dd=112, T=48, Td=48, X=48)[args.arm]
-            if (r['cell_buffers_peak'] or 0) > cap:
+            if broken('cell_buffers_within_cap', (r['cell_buffers_peak'] or 0) > cap):
                 bad.append(f'cell held {r["cell_buffers_peak"]} > {cap}')
             byte_cap = dict(Dd=96000, Td=32000).get(args.arm)
-            if byte_cap and (r['cell_bytes_peak'] or 0) > byte_cap:
+            if byte_cap and broken('cell_bytes_within_cap', (r['cell_bytes_peak'] or 0) > byte_cap):
                 bad.append(f'cell bytes {r["cell_bytes_peak"]} > {byte_cap}')
-        if any(r['end'][k] for k in ('held', 'pending_down', 'cell_bytes', 'kernel_t')):
+        if broken('quiescent', any(r['end'][k] for k in ('held', 'pending_down', 'cell_bytes', 'kernel_t'))):
             bad.append(f'not quiescent: {r["end"]}')
-        if row['recovery']['useful'] != row['recovery']['offered']:
+        if broken('recovery_all_useful', row['recovery']['useful'] != row['recovery']['offered']):
             bad.append(f'recovery: {row["recovery"]}')
-        if memory > MEMORY_CAP and args.arm != 'B':
+        if args.arm != 'B' and broken('memory_within_cap', memory > MEMORY_CAP):
             bad.append(f'memory {memory} > cap')
         useful = row['busy_last_second' if args.scenario == 'stream' else 'busy']['useful_ip_bytes']
-        if useful < USEFUL_FLOOR:
+        if broken('useful_by_deadline', useful < USEFUL_FLOOR):
             bad.append(f'useful-by-deadline {useful} IP bytes < {USEFUL_FLOOR:.0f}')
         row['invalid_reasons'] = inv
         row['violations'] = bad
@@ -677,8 +693,9 @@ with tempfile.TemporaryDirectory() as root:
         # The exit dumps every metric; keep what the proxy said otherwise.
         said = [ln for ln in log.read_text().splitlines() if 'zl4_' not in ln and '# TYPE' not in ln]
         row['log_tail'] = said[-6 if row.get('exit') == 0 else -60:]
-    if row.get('exit') not in (0,):
+    if broken('proxy_exit_0', row.get('exit') not in (0,)):
         row.setdefault('violations', []).append(f'proxy exit {row.get("exit")}')
         status = max(status, 1)
+    row['verdict'] = 'pass' if status == 0 else 'fail' if status == 1 else 'error'
     print(json.dumps(row))
     sys.exit(status)

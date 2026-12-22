@@ -16,7 +16,11 @@ come back during the window. Every busy datagram carries its listener, flow
 and sequence, so a client checks exact bytes, no prefix and no duplicate.
 
 Scenarios (each prints one JSON row; exit 0 requirement met, 1 violated with
-valid preconditions or a budget configuration the binary refused, 2 invalid):
+valid preconditions or a budget configuration the binary refused, 2 invalid).
+The row states what it verified as well as what failed (#167): `checks`
+names every rule evaluated, true only if it held; `violations` keeps the
+message of each rule that did not; `verdict` is pass, fail or error as the
+exit status is 0, 1 or 2.
 
   isolate  BUSY busy UDP listeners (cell `bulk`, `max_buffers 40`, each
            listener `max_buffers 32`) against a quiet UDP listener and an
@@ -87,7 +91,7 @@ args = ap.parse_args()
 
 
 def invalid(msg, **extra):
-    print(json.dumps(dict(invalid=msg, **extra)))
+    print(json.dumps(dict(invalid=msg, scenario=args.scenario, label=args.label, verdict='error', **extra)))
     sys.exit(2)
 
 
@@ -348,6 +352,15 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            # violate the protection requirement. control: best effort, must
            # show no cell limit at work.
            role='requirement' if on else ('control' if sc in ('flows', 'retire', 'empty') else 'counterexample'))
+row['checks'] = {}
+
+
+def broken(name, cond):
+    """Record rule `name` as evaluated: ok unless `cond`, its failure test,
+    holds. Returns `cond`, so `if broken(...):` keeps the failure branch.
+    A rule evaluated more than once is ok only if every evaluation was."""
+    row['checks'][name] = row['checks'].get(name, True) and not cond
+    return cond
 
 
 def tcp_echo_server(stop):
@@ -381,8 +394,9 @@ with tempfile.TemporaryDirectory() as root:
     row['check_rc'] = check.returncode
     row['check_log'] = [ln for ln in (check.stdout + check.stderr).splitlines()
                         if 'cell' in ln or 'contention' in ln or 'error' in ln][:40]
-    if check.returncode != 0:
+    if broken('config_accepted', check.returncode != 0):
         row['violations'] = [f'zl4 -t refused the configuration (rc {check.returncode})']
+        row['verdict'] = 'fail'
         print(json.dumps(row))
         sys.exit(1)
     stop_tcp = threading.Event()
@@ -482,19 +496,20 @@ with tempfile.TemporaryDirectory() as root:
                                       flows_peak=val(m3, 'zl4_cell_flows_peak', cell='bulk'))
             bad = []
             if on:
-                if len(admitted) != 4 or sorted(echo1) != admitted:
+                if broken('flows.first_wave_admits_4', len(admitted) != 4 or sorted(echo1) != admitted):
                     bad.append(f'first wave admitted {admitted} echoed {echo1}, want exactly 4 echoed')
-                if row['first_wave']['refused'] != 4:
+                if broken('flows.first_wave_refuses_4', row['first_wave']['refused'] != 4):
                     bad.append(f'cell_flows refusals {row["first_wave"]["refused"]} != 4')
-                if row['first_wave']['flows'] != 4:
+                if broken('flows.first_wave_cell_flows_4', row['first_wave']['flows'] != 4):
                     bad.append(f'zl4_cell_flows {row["first_wave"]["flows"]} != 4')
-                if row['after_expiry']['flows'] != 0:
+                if broken('flows.expiry_returns_flows', row['after_expiry']['flows'] != 0):
                     bad.append(f'flows after expiry {row["after_expiry"]["flows"]} != 0')
-                if len(second) != len(refused_socks) or len(echo2) != len(refused_socks):
+                if broken('flows.refused_admitted_after_expiry',
+                          len(second) != len(refused_socks) or len(echo2) != len(refused_socks)):
                     bad.append(f'refused clients not admitted after expiry: {row["second_wave"]}')
-                if row['second_wave']['flows_peak'] != 4:
+                if broken('flows.peak_4', row['second_wave']['flows_peak'] != 4):
                     bad.append(f'flows peak {row["second_wave"]["flows_peak"]} != 4')
-            elif len(admitted) != 8:
+            elif broken('flows.control_admits_all', len(admitted) != 8):
                 bad.append(f'best effort admitted {admitted}, not all 8: the control')
             row['violations'] = bad
             status = 1 if bad else 0
@@ -548,19 +563,19 @@ with tempfile.TemporaryDirectory() as root:
         # a wrong level is a violation, never an invalid row.
         pre_bad = []
         if sc == 'empty':
-            if held0 != 0:
+            if broken('pressure.empty_holds_no_buffer', held0 != 0):
                 pre_bad.append(f'empty replies held {held0} buffers')
-            if on and row['pressure']['cell_pending'] != expect_pending:
+            if on and broken('pressure.pending_at_budget', row['pressure']['cell_pending'] != expect_pending):
                 pre_bad.append(f'pending {row["pressure"]["cell_pending"]} != the budget {expect_pending} under pressure')
-        elif expect_held is not None and held0 != expect_held:
-            if not on:
+        elif expect_held is not None:
+            if held0 != expect_held and not on:
                 invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
             # With several workers the hash decides which listeners' flows a
             # worker holds: one that holds only one listener's flows stops at
             # that listener's cap, below the cell's. The aggregate must not
             # exceed the budget; that the cell cap bound on some worker is
             # checked on its peak below.
-            if workers == 1 or held0 > expect_held:
+            if broken('pressure.held_at_budget', held0 != expect_held and (workers == 1 or held0 > expect_held)):
                 pre_bad.append(f'bufs_held {held0} != the budget {expect_held} under pressure')
 
         extra_rejected = int(first)
@@ -589,10 +604,11 @@ with tempfile.TemporaryDirectory() as root:
                              val(old, 'zl4_cell_shed', cell='bulk', scope=scope, kind='bytes'))
                     row['probes'].append(dict(scope=scope, sent=size, got=len(observed[0]) if observed else None,
                                               source=observed and observed[1], denied=delta))
-                    if observed != ((msg, dsts[n][f]) if size <= room else None) or delta != int(size > room):
+                    if broken(f'bytes.probe_{scope}_{size}',
+                              observed != ((msg, dsts[n][f]) if size <= room else None) or delta != int(size > room)):
                         pre_bad.append(f'{scope} request {size}: wrong peer, payload or shed reason')
                 extra_rejected += 1
-            if select.select(list(backend[n] for n in busy_names), [], [], .03)[0]:
+            if broken('bytes.no_late_request', select.select(list(backend[n] for n in busy_names), [], [], .03)[0]):
                 pre_bad.append('unexpected duplicate or late request')
             for _ in range(2):
                 backend['A0'].sendto(b'', dsts['A0'][0])
@@ -600,9 +616,10 @@ with tempfile.TemporaryDirectory() as root:
                 time.sleep(.05)
             now = scrape()
             row['mixed'] = byte_use(now)
-            if (row['mixed']['payload'], row['mixed']['pending'], row['mixed']['peak'], row['mixed']['listeners']) != (2400, 3, 2700, [2600, 300]):
+            if broken('bytes.mixed_retained', (row['mixed']['payload'], row['mixed']['pending'], row['mixed']['peak'],
+                                               row['mixed']['listeners']) != (2400, 3, 2700, [2600, 300])):
                 pre_bad.append('wrong retained bytes or operation count')
-            if val(now, 'zl4_cell_shed', cell='bulk', scope='cell', kind='pending') != 1:
+            if broken('bytes.second_empty_shed', val(now, 'zl4_cell_shed', cell='bulk', scope='cell', kind='pending') != 1):
                 pre_bad.append('second empty reply not shed at operation cap')
 
         if first:
@@ -632,7 +649,7 @@ with tempfile.TemporaryDirectory() as root:
             expected = dict(pre, shed=pre['shed'] + 1, rejected=pre['rejected'] + 1)
             if args.move_adapter:
                 expected.update(attempts=1, deferred=1, move_budget=1)
-            if unexpected or post != expected:
+            if broken('first.parent_shed_admits_nothing', unexpected or post != expected):
                 pre_bad.append('parent shed must not open a binding, take a flow credit or queue a send')
 
         if sc == 'retire':
@@ -688,17 +705,20 @@ with tempfile.TemporaryDirectory() as root:
                                            flows=val(mf, 'zl4_cell_flows', cell='bulk'))
             bad = list(pre_bad)
             if on:
-                if row['retiring']['flows'] != 1:
+                if broken('retire.flow_charged', row['retiring']['flows'] != 1):
                     bad.append(f'retiring flow not charged: zl4_cell_flows {row["retiring"]["flows"]}')
-                if row['retiring']['cell_held'] != row['retiring']['bufs_held'] or not row['retiring']['bufs_held']:
+                if broken('retire.buffers_charged',
+                          row['retiring']['cell_held'] != row['retiring']['bufs_held'] or not row['retiring']['bufs_held']):
                     bad.append(f'retiring buffers not charged to the cell: {row["retiring"]}')
-                if row['new_while_retiring'] != dict(backend_got=None, refused=1, rejected=1, send_shed=0):
+                if broken('retire.only_flow_refusal',
+                          row['new_while_retiring'] != dict(backend_got=None, refused=1, rejected=1, send_shed=0)):
                     bad.append(f'expected only a flow-credit refusal while retiring: {row["new_while_retiring"]}')
-                if row['after_completion']['flows_before_new'] != 0 or row['after_completion']['cell_held'] != 0:
+                if broken('retire.credits_returned',
+                          row['after_completion']['flows_before_new'] != 0 or row['after_completion']['cell_held'] != 0):
                     bad.append(f'credits not returned on completion: {row["after_completion"]}')
-                if late != b'new2' or echo != b'echo':
+                if broken('retire.new_flow_admitted', late != b'new2' or echo != b'echo'):
                     bad.append(f'new flow not admitted after the retiring one completed: {row["after_completion"]}')
-            elif early is None:
+            elif broken('retire.control_admits_new_flow', early is None):
                 bad.append('best effort refused the new flow: the control')
             row['violations'] = bad
             status = 1 if bad else 0
@@ -853,15 +873,17 @@ with tempfile.TemporaryDirectory() as root:
         if first:
             if args.move_adapter:
                 row['retained'] = exchange(b'unchanged')
-                if row['retained'] != row['original']:
+                if broken('move.original_binding_kept', row['retained'] != row['original']):
                     pre_bad.append('failed move lost the original binding')
             target, src = exchange(b'move-new' if args.move_adapter else b'retry')
             retry = dict(source=src, target=target, **admission(scrape()))
             row['first']['retry'] = retry
-            if args.move_adapter and (target == row['original'][0] or retry['moved'] != 1 or
-                                      retry['attempts'] != 2 or exchange(b'stable') != (target, src)):
+            if args.move_adapter and broken('move.retry_commits_one_move',
+                                            target == row['original'][0] or retry['moved'] != 1 or
+                                            retry['attempts'] != 2 or exchange(b'stable') != (target, src)):
                 pre_bad.append('retry did not commit exactly one move to the other server')
-            if bindings() != [[f'0100007F:{src[1]:04X}', f'0100007F:{targets[target].getsockname()[1]:04X}']]:
+            if broken('first.one_socket_after_relief',
+                      bindings() != [[f'0100007F:{src[1]:04X}', f'0100007F:{targets[target].getsockname()[1]:04X}']]):
                 pre_bad.append('expected one connected socket after relief')
         fin = scrape()
         shed = total(fin, 'zl4_cell_shed') or 0
@@ -880,56 +902,60 @@ with tempfile.TemporaryDirectory() as root:
         # --- verdict ------------------------------------------------------------
         bad = list(pre_bad)
         pr = row['protected']
-        if with_quiet and pr['quiet_before_relief'] != len(q_sent):
+        if with_quiet and broken('quiet_whole_before_relief', pr['quiet_before_relief'] != len(q_sent)):
             bad.append(f'quiet listener {pr["quiet_before_relief"]}/{len(q_sent)} before relief')
-        if with_tcp and not tcp_done.get('ok'):
+        if with_tcp and broken('tcp_done_before_relief', not tcp_done.get('ok')):
             bad.append(f'TCP exchange did not complete before relief: {tcp_done}')
         w = row['window']
         charged = not (sc == 'reserve' and args.bulk_cell == 'shared')
         if on:
             budget_held = {'isolate': 40, 'reserve': 48, 'up': 24, 'empty': 0, 'bytes': 3}[sc]
             if charged and sc == 'bytes':
-                if w['cell_peak'] != 3 or w['cell_pending_peak'] != 3:
+                if broken('bytes.window_charges', w['cell_peak'] != 3 or w['cell_pending_peak'] != 3):
                     bad.append('empty send, operation or buffer charge missing')
             elif charged and sc != 'empty':
-                if w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or \
-                        (sc != 'empty' and w['cell_peak'] != expect_held // workers):
+                if broken('cell_peak_at_budget', w['cell_peak'] is None or w['cell_peak'] > max(budget_held, 0) or
+                          (sc != 'empty' and w['cell_peak'] != expect_held // workers)):
                     bad.append(f'cell peak {w["cell_peak"]} per worker (want {expect_held // workers}, at most {budget_held})')
             per_listener = {'isolate': 32, 'reserve': 40, 'up': 24}.get(sc)
             if per_listener and charged:
                 for n, pk in w['listener_peaks'].items():
-                    if pk is None or pk > per_listener:
+                    if broken(f'listener_peak_within_cap.{n}', pk is None or pk > per_listener):
                         bad.append(f'listener {n} peak {pk} > {per_listener}')
             if sc == 'empty':
-                if w['cell_pending_peak'] is None or w['cell_pending_peak'] != expect_pending:
+                if broken('empty.pending_peak_at_budget',
+                          w['cell_pending_peak'] is None or w['cell_pending_peak'] != expect_pending):
                     bad.append(f'pending peak {w["cell_pending_peak"]} != {expect_pending}')
-                if w['bufs_held'] != 0:
+                if broken('empty.window_holds_no_buffer', w['bufs_held'] != 0):
                     bad.append(f'empty replies held {w["bufs_held"]} buffers')
-            if w['bufs_held'] is None or (sc != 'empty' and w['bufs_held'] > expect_held):
+            if broken('window_held_within_budget',
+                      w['bufs_held'] is None or (sc != 'empty' and w['bufs_held'] > expect_held)):
                 bad.append(f'bufs_held {w["bufs_held"]} above the budget {expect_held} during the window')
-            if not shed:
+            if broken('shed_counted', not shed):
                 bad.append('no shedding counted although the budget bound')
-            if total(fin, 'zl4_udp_rejected', reason='budget') != shed or sum(rejected.values()) != shed:
+            if broken('rejections_reconcile_shed',
+                      total(fin, 'zl4_udp_rejected', reason='budget') != shed or sum(rejected.values()) != shed):
                 bad.append('directional rejections do not reconcile with cell shedding')
         # Reconciliation: every offered datagram arrived exactly or was shed.
         row['relief']['extra_rejected_probes'] = extra_rejected
         offered = sum(sent.values()) + extra_rejected
         row['relief']['qdisc_dropped'] = QDISC_DROPPED[0]
-        if sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered:
+        if broken('offered_reconciles', sum(recv.values()) + shed + QDISC_DROPPED[0] + (kdrops or 0) != offered):
             bad.append(f'reconcile: received {sum(recv.values())} + shed {shed} + qdisc {QDISC_DROPPED[0]} '
                        f'+ kernel {kdrops} != offered {offered}')
-        if kdrops:
+        if broken('no_kernel_drops', kdrops):
             bad.append(f'kernel drops observed {kdrops}: the proxy stopped reading')
         q = row['quiescent']
-        if q['bufs_held'] != 0 or (on and charged and (q['cell_held'] != 0 or q['cell_pending'] != 0
-                                                          or q['cell_pending_bytes'] != 0)) or q['pending'] != 0:
+        if broken('quiescent_after_relief',
+                  q['bufs_held'] != 0 or (on and charged and (q['cell_held'] != 0 or q['cell_pending'] != 0
+                                                              or q['cell_pending_bytes'] != 0)) or q['pending'] != 0):
             bad.append(f'not quiescent after relief: {q}')
-        if any(row['final'][k] for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free',
-                                          'bundle_desync')):
+        if broken('no_unexpected_counters', any(row['final'][k] for k in ('io_errors', 'sq_full', 'cq_overflow',
+                                                                           'stale_gen', 'stale_free', 'bundle_desync'))):
             bad.append(f'unexpected counters {row["final"]}')
-        if row['final']['udp_dropped'] != shed:
+        if broken('udp_dropped_is_shed', row['final']['udp_dropped'] != shed):
             bad.append(f'udp_dropped {row["final"]["udp_dropped"]} != shed {shed}')
-        if not on and sc == 'empty' and (row['pressure']['udp_pending'] or 0) <= 20:
+        if not on and sc == 'empty' and broken('control.empty_exceeds_cap', (row['pressure']['udp_pending'] or 0) <= 20):
             bad.append(f'control: best effort held only {row["pressure"]["udp_pending"]} empty sends, no more than the cap')
         row['violations'] = bad
         status = 1 if bad else 0
@@ -952,11 +978,12 @@ with tempfile.TemporaryDirectory() as root:
                 rc = p.wait()
                 row['exit'] = 'killed'
             row.setdefault('exit', rc)
-        if row.get('exit') not in (0, None):
+        if broken('proxy_exit_0', row.get('exit') not in (0, None)):
             row['proxy_log_tail'] = log.read_text()[-800:]
             if status == 0:
                 status = 1
                 row.setdefault('violations', []).append(f'proxy exit {row["exit"]}')
         row['final_cell_lines'] = [ln for ln in log.read_text().splitlines() if 'zl4_cell_' in ln][:60]
+row['verdict'] = 'pass' if status == 0 else 'fail' if status == 1 else 'error'
 print(json.dumps(row))
 sys.exit(status)

@@ -6,19 +6,31 @@
 #   bash test/wire/udp_retention.sh OUT.jsonl BINARY ARM SCENARIO [--label L]
 #
 # Takes the guest's timing lock exclusively; ZL4_TIMING_LOCK=none when the
-# caller already holds it, so locks never nest. A row the driver did not
-# print (watchdog, crash) is recorded as invalid, never as a pass.
+# caller already holds it, so locks never nest. Appends one judged row
+# (wire_verdict.py: exactly one JSON row for ARM, SCENARIO and the --label
+# given, default empty, a non-empty `checks` map all true, driver status 0,
+# else an error or fail row) to OUT.jsonl and the driver's raw stdout to
+# OUT.jsonl.raw. A row the driver did not print (watchdog, crash) is judged an
+# error, never a pass. Exit 0 only for a pass; otherwise the driver's status
+# if it is 1 (requirement violated) or 2 (invalid), else 1.
 set -euo pipefail
 out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
+arm=${2:-} scenario=${3:-} label= prev=
+for a in "$@"; do
+  [ "$prev" != --label ] || label=$a
+  case $a in --label=*) label=${a#--label=} ;; esac
+  prev=$a
+done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [ "$lock" != none ] || locked=()
-set +e
-row=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/udp_retention.py" "$@" < /dev/null)
-rc=$?
-set -e
-[ -n "$row" ] || row="{\"invalid\":\"no output (watchdog or driver crash)\",\"rc\":$rc,\"args\":\"$*\"}"
-printf '%s\n' "$row" >> "$out"
+rc=0
+raw=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/udp_retention.py" "$@" < /dev/null) || rc=$?
 printf 'rc=%s %s\n' "$rc" "$*" >&2
-exit $rc
+st=0
+wire_judge "$out" "$out.raw" "${label:-$arm-$scenario}" "$label" "$rc" "$raw" \
+  arm="$arm" scenario="$scenario" label="$label" || st=$?
+[ "$st" -ne 0 ] || exit 0
+case $rc in 1|2) exit "$rc" ;; *) exit 1 ;; esac
