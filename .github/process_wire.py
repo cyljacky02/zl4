@@ -267,7 +267,7 @@ SUITES = {
         cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
         main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
         blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
-        timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
+        staged_stop_taken timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
         live_incumbent foreign_socket foreign_socket_no_wait foreign_socket_leaves stop_while_waiting
         refused_values release_lag_2000 release_lag_8000''', minutes=15),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),

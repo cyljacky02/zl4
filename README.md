@@ -381,7 +381,8 @@ tuning flags (see [Required facilities at startup](#required-facilities-at-start
 upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met. The stop's deadline
 (`src/stop_deadline.zig`, #191) is one word, the time the stop was first
-asked for, written once by whichever thread sees the request first.
+asked for, written once by whichever thread sees the request first, and with
+it the signal a thread other than main has taken.
 
 Besides the shared state above, the process-wide structure the data path
 touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
@@ -1320,7 +1321,7 @@ said apart:
   listeners are closed by this process, never shut down, so their holder
   keeps serving.
 - **Stopped before serving**, status 0: a stop signal arrived while the
-  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
+  run was staged and was seen by the decision. `stopped before serving: signal N ...`; the same release.
 - **Serving**: exactly one receipt, `serving: N/M workers running; health
   checks of K server(s); stats endpoint on http://.../metrics (the address
   bound: for port 0, the port the kernel chose; or no stats

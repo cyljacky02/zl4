@@ -450,7 +450,8 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // --- the activation decision (#178) -----------------------------------
     // Every required facility is staged: workers, signals, health, stats.
     // One decision lets all of them serve. A stop signal that arrived while
-    // the run was staged is honoured here: the run ends before it serves,
+    // the run was staged is honoured here, whether main can read it or
+    // another thread has it still: the run ends before it serves,
     // releasing the staged workers and auxiliaries unserved. A signal after
     // this point stops a serving run, through the drain below.
     const queued = signals.pending() catch |e| {
@@ -458,7 +459,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         aux.abandon();
         return e;
     };
-    if (queued) |signo| {
+    if (queued orelse stop_deadline.taken()) |signo| {
         _ = owned_workers.finish();
         aux.abandon();
         stop_deadline.settled(0);

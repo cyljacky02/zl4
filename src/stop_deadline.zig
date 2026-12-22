@@ -57,6 +57,8 @@ pub const Waiting = union(enum) { nothing, staging, worker: u16, health, stats }
 var stop_ms: u64 = 0;
 /// CLOCK_MONOTONIC ns at which the stop was first asked for; 0 before.
 var asked_ns: std.atomic.Value(u64) = .init(0);
+/// The stop signal another thread has taken, before it passes it on; 0 for none.
+var taken_signo: std.atomic.Value(u32) = .init(0);
 var ids: [2]c_int = undefined; // main's, the last
 var main_tid: linux.pid_t = 0;
 /// Written by main alone, read by main's handler.
@@ -105,6 +107,9 @@ pub fn prepare(timeout_ms: u64, counters: []const metrics.Stats) Error!void {
     var set = linux.sigemptyset();
     linux.sigaddset(&set, .ALRM);
     try require("sigprocmask", linux.sigprocmask(linux.SIG.UNBLOCK, &set, null));
+    // Signal 0 is sent to nobody: `onStop` passes a stop to main with this
+    // call, and refused, the run would never drain.
+    try require("tgkill", linux.tgkill(linux.getpid(), main_tid, @fromBackingInt(0)));
     stop_ms = timeout_ms;
 }
 
@@ -118,7 +123,7 @@ fn create(which: usize, event: Event) Error!void {
 fn require(comptime what: []const u8, rc: usize) Error!void {
     const e = linux.errno(rc);
     if (e == .SUCCESS) return;
-    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction and rt_sigprocmask; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
+    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction, rt_sigprocmask and tgkill; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
     return error.StopDeadlineUnavailable;
 }
 
@@ -171,6 +176,13 @@ pub fn letStopsIn() void {
     _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
 }
 
+/// The stop signal another thread has taken, which main's signalfd may not
+/// show yet: that thread may have been stopped before it passed it on.
+pub fn taken() ?u32 {
+    const signo = taken_signo.load(.acquire);
+    return if (signo == 0) null else signo;
+}
+
 /// What main waits for from now on.
 pub fn waitingFor(what: Waiting) void {
     const index: u32 = if (what == .worker) what.worker else 0;
@@ -198,6 +210,7 @@ pub fn settled(status: u8) void {
 /// On whichever thread the kernel chose. Main has the signal blocked, so it
 /// stays pending there and its signalfd reads it as if it had come first.
 fn onStop(s: linux.SIG) callconv(.c) void {
+    taken_signo.store(@intCast(@backingInt(s)), .release);
     arm();
     _ = linux.tgkill(linux.getpid(), main_tid, s);
 }

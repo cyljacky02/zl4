@@ -82,8 +82,8 @@ def ready(fd):
 # ---------------------------------------------------------------------------
 
 AUDIT, NR = {
-    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110)),  # ppoll: aarch64 has no poll
-    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223)),
+    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110, tgkill=131)),  # ppoll: aarch64 has no poll
+    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223, tgkill=234)),
 }.get(platform.machine(), (0, {}))
 NR.update(setup=425, enter=426)
 
@@ -115,7 +115,6 @@ class Supervisor(threading.Thread):
         self.fd, self.rule, self.held, self.done = fd, rule, {}, False
         self.counts = dict(refused=0, delayed=0)
         self.by_nr = {v: k for k, v in NR.items()}
-        self.start()
 
     def run(self):
         poller = select.poll()
@@ -359,6 +358,7 @@ class Zl4:
         self.pidfd, self.status, self.t_exit, self.sup = os.pidfd_open(self.pid), None, None, None
         if notify:
             self.sup = Supervisor(socket.recv_fds(mine, 1, 1)[1][0], lambda name, tid: rule(self, name, tid))
+            self.sup.start()  # only now: a rule reads `z.sup`
         mine.close()
         self.watch = threading.Thread(target=self._watch, daemon=True)
         self.watch.start()
@@ -1105,11 +1105,51 @@ def staged_settles(r):
     r.successor(z)
 
 
+@case(3)
+def staged_stop_taken(r):
+    """The stop comes while staged, and the worker that takes it is held in
+    the call that passes it on to main: the decision honours it all the same."""
+    r.config(workers=2)
+
+    def rule(z, name, tid):
+        # The start asks tgkill once itself, on main, with signal 0.
+        if name == 'tgkill':
+            return 'hold' if z.sup.args[2] else None
+        return 'hold' if tid != z.pid and not z.sup.held else None
+    z = r.start(notify=('setup', 'tgkill'), rule=rule)
+    if not z.sup.wait_held():
+        raise RuntimeError('no worker was held while it was staged')
+    slow = dict(z.sup.held)
+    time.sleep(0.1)
+    other = [t for t in map(int, os.listdir(f'/proc/{z.pid}/task')) if t != z.pid and t not in slow]
+    r.check('the start is staged, not serving', '] serving: ' not in z.text() and not ask('udp', U))
+    # To that worker, as the kernel may choose: it also chooses the held one.
+    r.t0 = now()
+    if len(other) != 1 or libc.syscall(NR['tgkill'], z.pid, other[0], int(signal.SIGTERM)) != 0:
+        raise RuntimeError(f'no worker to send the stop to: {other}')
+    if not z.sup.wait_held(2):
+        raise RuntimeError('no worker took the stop')
+    for nid in slow.values():
+        z.sup.answer(nid)
+    # Main decides once that worker is ready: served, it stays; refused, it
+    # is released, and main joins the one still held.
+    end = time.monotonic() + 0.4
+    while (gone := not any(os.path.exists(f'/proc/{z.pid}/task/{t}') for t in slow)) is False and time.monotonic() < end:
+        time.sleep(0.001)
+    r.check('the start was given up with the signal still on its way', gone and '] serving: ' not in z.text(), z.text()[-300:])
+    for tid, nid in z.sup.held.items():
+        if tid not in slow:
+            z.sup.answer(nid)
+    r.ended(z, 'clean')
+    r.check('stopped before serving', 'stopped before serving: signal 15' in z.text() and '] serving: ' not in z.text())
+    r.successor(z)
+
+
 @case(1)
 def timers_refused(r):
-    """A host that refuses the timers refuses the start: a run whose stop
-    cannot be bounded never serves."""
-    for call in ('timer_create', 'timer_settime'):
+    """A host that refuses a call the deadline needs refuses the start: a run
+    whose stop cannot be bounded, or not be passed on to main, never serves."""
+    for call in ('timer_create', 'timer_settime', 'tgkill'):
         r.config()
         z = r.start(tag=call, notify=(call,), rule=lambda z, name, tid: errno.EPERM)
         st = z.wait(5)
