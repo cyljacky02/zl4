@@ -86,6 +86,7 @@ def ok_row(ident, checks):
 
 # name: (script, driver, argv(bin, out) -> list, how the result is kept, template row or None)
 #   dir: where in the tree the script and driver are, default test/wire.
+#   case_arg: the driver's option that carries the case, if not --case.
 #   kept: 'dir' (OUT/rows.jsonl written by the runner), 'file' (the runner
 #   appends to OUT/rows.jsonl), 'stdout' (the runner's stdout), 'ledger'.
 def specs(case_of):
@@ -142,12 +143,20 @@ def specs(case_of):
                                           case_of('udp_early_datagram.py'), okmap(strays=0)),
         'udp_port_stranger': rows_runner('udp_port_stranger.sh', 'udp_port_stranger.py',
                                          case_of('udp_port_stranger.py'), okmap(taken=0)),
+        'udp_port_reuse': rows_runner('udp_port_reuse.sh', 'udp_port_reuse.py', case_of('udp_port_reuse.py'), okmap(held=1)),
+        'udp_retiring': dict(script='udp_retiring.sh', driver='udp_retiring.py', kept='file',
+                             argv=lambda b, o: [b, f'{o}/rows.jsonl', 'pinned:control'], env={},
+                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'], case_arg='--label',
+                             row=dict(issue=187, case='pinned:control', status=0, errors=[], checks=okmap(checks=1))),
         'udp_move_transactional': dict(script='udp_move_transactional.sh', driver='udp_move_transactional.py',
                                        kept='file', argv=lambda b, o: [b, f'{o}/rows.jsonl', 'full-first'], env={},
                                        row=dict(issue=172, order='@ARG:--order@', status=0, errors=[], checks=BOOL)),
         'udp_move_refusals': dict(script='udp_move_refusals.sh', driver='udp_move_refusals.py', kept='file',
                                   argv=lambda b, o: [b, f'{o}/rows.jsonl', 'socket'], env={},
                                   row=dict(issue=172, case='socket', verdict='pass', failed=[], checks=okmap(seen=1))),
+        'recovery_capacity': dict(script='recovery_capacity.sh', driver='recovery_capacity.py', kept='file',
+                                  argv=lambda b, o: [b, f'{o}/rows.jsonl', 'product'], env={},
+                                  row=dict(issue=173, case='product', verdict='pass', failed=[], checks=okmap(seen=1))),
         'udp_reply_identity': dict(script='udp_reply_identity.sh', driver='udp_reply_identity.py', kept='ledger',
                                    argv=lambda b, o: [b, f'{o}/rows.jsonl', '--phases', 'wire'], env={}, row=None),
         'cell_budget': dict(script='cell_budget.sh', driver='cell_budget.py', kept='file',
@@ -453,7 +462,7 @@ def main(argv):
         (mutdir / 'mode').write_text('ledger' if sp_['kept'] == 'ledger' else 'stdout')
         lists = []
         if 'all_cases' in sp_:
-            every = json.dumps(dict(sp_['row'], case='@ARG:--case@')) + '\n'
+            every = json.dumps(dict(sp_['row'], case=f'@ARG:{sp_.get("case_arg", "--case")}@')) + '\n'
             lists = list_mutations(listed(sp_['driver']), lambda cases: every, sp_['all_cases'])
         elif name == 'control_retirement':
             # Asked for every case, it runs its default of 5 rounds.

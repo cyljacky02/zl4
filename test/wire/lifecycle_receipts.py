@@ -288,7 +288,9 @@ class Proxy:
         return False
 
     def wait_serving(self, timeout=5):
-        """Without reading stderr: until a tagged trip relays."""
+        """Without reading stderr: until the port takes a connection. The run
+        may still be staged then, and a client of a worker that does not
+        start is reset: a partial start's case waits for the activation."""
         end = clock() + timeout
         while clock() < end and self.p.poll() is None:
             if refused():
@@ -486,7 +488,7 @@ def case_log_err_partial(exe, root):
     px = Proxy(exe, root, conf(log='log err', workers=2), 'log_err_partial', wrap=wrap)
     try:
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_text('] serving: ', 5)
         replies = [trip(f'part{i}') for i in range(4)]
         doc = scrape()
         stop = stop_observed(px)
@@ -687,7 +689,7 @@ def case_partial_init_stalled(exe, root):
     try:
         full = px.fill()
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_serving(5) and metric(scrape(5.0), 'zl4_workers_serving') == 1  # answered only once activated
         replies = [trip(f'pi{i}', 2.0) for i in range(6)]
         doc = scrape(2.0)
         counts = {k: metric(doc, f'zl4_workers{k}') for k in ('', '_configured', '_started', '_serving')}
@@ -973,6 +975,10 @@ def case_upstream_tuning(exe, root):
     finally:
         px.close()
     calls = setsockopts(log)
+    # An ended UDP flow's socket, whose port rests, is given the least receive
+    # buffer (#187): no tuning, and the only call that asks for 1.
+    quieted = [c for c in calls if c['opt'] == 'SO_RCVBUF' and c['val'] == 1]
+    calls = [c for c in calls if c not in quieted]
     socks, role = by_socket(calls)
     tuned = [c for c in calls if c['opt'] in KNOBS]
     asked = {o: [c['val'] for c in tuned if c['opt'] == o] for o in KNOBS}
@@ -1002,6 +1008,8 @@ def case_upstream_tuning(exe, root):
                   and all(sockets[o]['listener'] == w['listener'] and sockets[o]['tcp_flow'] == len(roles['tcp_flow']) * (w['tcp_flow'] > 0)
                           and sockets[o]['udp_flow'] == len(roles['udp_flow']) * (w['udp_flow'] > 0) for o, w in want.items()),
                   no_socket_asked_twice=not obs['asked_twice'],
+                  only_ended_udp_flows_quieted=sorted(c['sock'] for c in quieted) == sorted(roles['udp_flow'])
+                  and all(c['rc'] == 0 for c in quieted),
                   none_refused=not obs['refused'],
                   only_int_max_asked=all(v == [2147483647] for v in obs['asked'].values()),
                   upstream_named_once=sorted(l.split('`')[1].split()[0] for l in upstream) == ['notsent_lowat', 'rcvbuf', 'sndbuf']

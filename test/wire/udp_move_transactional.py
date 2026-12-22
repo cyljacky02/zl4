@@ -17,8 +17,9 @@ Phases (the first two in the order given by --order):
             descriptor: a move is refused, the binding stays; restored, the
             same key's next datagram moves (no replay of the refused one).
   source    every free port of the namespace's automatic range occupied: a
-            move is refused, the binding stays and no socket leaks; one port
-            released, the next datagram moves through exactly that port.
+            move is refused (for the ports of the earlier moves, which rest;
+            #187), the binding stays and no socket leaks; one port released,
+            the next datagram moves through exactly that port.
   slot      a second move on the full worker is refused; a filler session on
             that worker ends (its backend's port closed, ICMP refused) and the
             same key's next datagram moves.
@@ -78,7 +79,7 @@ LEGACY = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_d
           'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
           'sq_full', 'udp_sessions_moved', 'cq_overflow', 'udp_refused')
 MOVE_REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket',
-                'source', 'connect', 'buffers', 'submission')
+                'source', 'connect', 'buffers', 'submission', 'reuse_distance')
 FLOW_REASONS = MOVE_REASONS[:8]
 # #172 and #188 series: absent from the baseline.
 LEDGER = (('udp_moves_attempted', 'udp_moves_deferred', 'udp_moves_failed',
@@ -439,8 +440,8 @@ listen udp {listener}:{VIP[1]} {{
 
     def commit(w, client, old, tag, vip=VIP):
         """A move that must commit: B sees the datagram once, the proxy has
-        replaced exactly the old socket by one whose port B saw, and the next
-        datagram uses it."""
+        exactly one socket more, whose port B saw, and the next datagram uses
+        it. The old socket stays connected to A: its port rests (#187)."""
         before, sockets, ring = scrape(), stable_sockets(p.pid), recvs(rings)
         old_ino = binding_of(sockets, old[1])
         check(old_ino is not None and sockets[old_ino][1] == BACKENDS['A'][1], 'os', f'{tag}: prior binding not on A')
@@ -452,12 +453,12 @@ listen udp {listener}:{VIP[1]} {{
         if name != 'B':
             return phase, old
         check(new != old, 'peer', f'{tag}: B saw the old source port')
-        want = {i: v for i, v in sockets.items() if i != old_ino}
+        want = dict(sockets)
         fresh = {i: v for i, v in stable_sockets(p.pid).items() if i not in sockets and v[1] > 0}
         check(len(fresh) == 1 and list(fresh.values())[0] == [new[1], BACKENDS['B'][1]],
               'os', f'{tag}: new socket {fresh} is not the binding B saw')
         want.update(fresh)
-        phase['sockets_after'] = settle_sockets(want, tag + ': old binding retired, new one kept')
+        phase['sockets_after'] = settle_sockets(want, tag + ': one new socket, and the old port rests')
         check(recvs(rings) == ring, 'os', f'{tag}: ring RECVs changed {ring} -> {recvs(rings)}')
         check(exchange(client, tag + ':next', 'B', vip)[1] == new, 'peer', f'{tag}: next datagram left the new binding')
         return phase, new
@@ -688,7 +689,7 @@ listen udp {listener}:{VIP[1]} {{
         try:
             taken = {lp for lp, _ in udp_sockets(p.pid).values()}
             require(all(port in held or port in taken for port in range(lo, hi + 1)), 'automatic range full')
-            phase = refusal(nonfull, client, old, 'move:nosrc', 'source', {'udp_source_unavailable': 1}, vip=addr)
+            phase = refusal(nonfull, client, old, 'move:nosrc', 'reuse_distance', vip=addr)
             phase['held'] = len(held)
             port = min(held)
             held.pop(port).close()
@@ -716,8 +717,8 @@ listen udp {listener}:{VIP[1]} {{
         while recvs(rings) != want and time.monotonic() < end:
             time.sleep(.005)
         require(recvs(rings) == want, f'filler session on the full worker ended: {recvs(rings)} != {want}')
-        gone = binding_of(sockets, fpeer[1])
-        settle_sockets({i: v for i, v in sockets.items() if i != gone}, 'filler socket closed')
+        check(binding_of(sockets, fpeer[1]) is not None, 'os', 'filler binding absent before its end')
+        settle_sockets(sockets, 'filler socket rests')
         phase['filler_end'] = delta(scrape(), before)
         check(not select.select(clients, [], [], .05)[0], 'peer', 'filler-close produced a reply')
         phase['recovery'], _ = commit(full, client, old, 'move:slot:retry', addr)
@@ -772,7 +773,8 @@ listen udp {listener}:{VIP[1]} {{
         final_sockets = stable_sockets(p.pid)
         out['final_sockets'] = final_sockets
         check(endpoint_claims(p.pid) == out['claims'], 'os', 'endpoint claims changed')
-        check(len([v for v in final_sockets.values() if v[1] > 0]) == sum(state) - 1, 'os',
+        # Every flow's, and those whose ports rest: the moved ones' and the filler's.
+        check(len([v for v in final_sockets.values() if v[1] > 0]) == sum(state) - 1 + moved + 1, 'os',
               'wrong final upstream socket count')
         check(not [v for v in final_sockets.values() if v[0] < 0], 'os', 'proxy holds a socket in no table')
     finally:

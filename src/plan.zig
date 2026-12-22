@@ -42,6 +42,15 @@
 //! slot), and minima that with every unfunded checked listener's own slot
 //! exceed the checker's 256 checks in flight. Acquisition, not the plan,
 //! says what is held.
+//!
+//! Recovery minimum (#173). `min_moves N` with `protect recovery` would fund
+//! a cell's UDP binding replacements: the start acquires N reservations on
+//! each worker (`recovery.zig`). The product moves no flow, so its plan
+//! refuses `min_moves`, as it refuses `recovery move`. A build that does
+//! (`Host.moves_flows`) refuses a minimum without `protect recovery`, one in
+//! a cell with no UDP listener that has a second server to move to, and
+//! minima that would leave a worker no session slot, too few submission
+//! entries or, in an enforced cell, no flow credit for Data.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -53,7 +62,9 @@ const udp = @import("udp.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
 const budget = @import("budget.zig");
+const recovery = @import("recovery.zig");
 const stop_deadline = @import("stop_deadline.zig");
+const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -74,6 +85,8 @@ pub const max_start_wait_ms = 10_000;
 /// What the plan needs to know about the host it will run on.
 pub const Host = struct {
     cpus: u32,
+    /// Whether the build that runs there moves flows (`cellsHold`).
+    moves_flows: bool = recovery.moves_flows,
 
     pub fn this() Host {
         return .{ .cpus = sys.cpuCount() };
@@ -149,6 +162,7 @@ pub const Plan = struct {
             cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.lead_ms, stop_deadline.cut_status, note,
         });
         sys.info("start: start_wait={d}ms, the longest it waits for a socket still bound to one of its endpoints to leave; an endpoint a live zl4 run claims is refused at once", .{cfg.start_wait_ms});
+        reuse.report(cfg);
     }
 
     fn reportCell(self: Plan, c: *const config.Cell, index: u16) void {
@@ -186,6 +200,17 @@ pub const Plan = struct {
         const max_flows = if (c.max_flows) |m| std.mem.print(&mb, "{d}", .{m}) catch "?" else "none";
         if (c.guarantee == .enforced) {
             sys.info("cell {s} limits: max_flows={s} min_flows={d}; enforced: max_flows is process-wide and counts every binding from before its socket exists until its slot is free, retiring and replacement bindings included; a new flow above it is refused (zl4_udp_flows_refused reason cell_flows) and a move deferred", .{ c.name, max_flows, c.min_flows });
+            if (c.max_retiring != null or c.flow_max_retiring != null) {
+                var rb: [24]u8 = undefined;
+                var fb: [24]u8 = undefined;
+                sys.info("cell {s} retiring limits enforced on each worker: max_retiring={s} flow_max_retiring={s}; a replaced or closed binding retires until its last completion, and a move that would retire one more than either limit waits: deferred (zl4_udp_moves_refused reason retiring, zl4_cell_moves_deferred by scope), its flow keeping its binding and its datagram dropped. New flows are not refused for it", .{
+                    c.name,
+                    if (c.max_retiring) |m| std.mem.print(&rb, "{d}", .{m}) catch "?" else "none",
+                    if (c.flow_max_retiring) |m| std.mem.print(&fb, "{d}", .{m}) catch "?" else "none",
+                });
+            }
+            if (c.max_resting_ports) |m|
+                sys.info("cell {s} resting ports enforced on each worker: max_resting_ports={d}; while that many source ports of its ended flows still rest (udp_reuse_after), its new flows are refused and its moves deferred (reason reuse_distance), and the other ports are left to other cells", .{ c.name, m });
             if (c.overload == .shed) self.reportBudgets(c, index);
         } else {
             sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: a best_effort cell reserves and enforces no per-cell limit", .{ c.name, max_flows, c.min_flows });
@@ -199,6 +224,13 @@ pub const Plan = struct {
             });
         } else if (c.protect.control) {
             sys.info("cell {s} control: protect control without min_checks funds nothing: its checks take free descriptors and source ports like any other socket", .{c.name});
+        }
+        if (c.min_moves > 0) {
+            sys.info("cell {s} recovery: min_moves={d} on each of {d} workers, {d} reservations in all, funded only by what the start acquires: each is a session slot off its worker's free list, a UDP socket on its own source port for each address family of the cell's servers, {d} submission entries ordinary work leaves free{s}. A replacement uses one or is deferred (zl4_udp_moves_refused reason recovery), never Data's capacity", .{
+                c.name, c.min_moves, cfg.workers, @as(u64, c.min_moves) * cfg.workers, recovery.SQ_ENTRIES, if (c.guarantee == .enforced) " and one of its max_flows credits" else "",
+            });
+        } else if (c.protect.recovery) {
+            sys.info("cell {s} recovery: protect recovery alone funds nothing: a replacement would take a free session slot, descriptor, source port and submission room like any new flow", .{c.name});
         }
         if (c.deadline_ms != null or c.burst != null or c.link_rate != null) {
             var db: [24]u8 = undefined;
@@ -290,9 +322,10 @@ pub const Plan = struct {
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
-            a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
-            free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d} recovery_reservations={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks and the recovery reservations held for their binding replacements", .{
+            a.workers_running,       self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
+            free,                    b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
+            a.recovery_reservations,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
             sys.warn("resources acquired: the descriptor limit allows at most {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
@@ -363,6 +396,7 @@ pub const Plan = struct {
             .stop = stop,
             .stats = stats,
             .budgets = try self.budgets(gpa),
+            .recovery = try recovery.plan(gpa, cfg),
         };
     }
 
@@ -384,10 +418,14 @@ pub const Plan = struct {
                 .min_buffers = c.min_buffers,
                 .max_pending = c.max_pending,
                 .max_bytes = c.max_bytes,
-                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null,
+                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null or c.flow_max_retiring != null,
+                .flow_sends = c.flow_max_pending != null or c.flow_max_bytes != null,
                 .flow_max_bytes = c.flow_max_bytes,
                 .flow_max_pending = c.flow_max_pending orelse udp.MAX_INFLIGHT,
                 .max_flows = c.max_flows,
+                .max_retiring = c.max_retiring,
+                .flow_max_retiring = c.flow_max_retiring,
+                .max_resting_ports = c.max_resting_ports,
             };
             if (out.min_buffers > 0) nreserving += 1;
             if (out.track_flow) flow_limits = true;
@@ -417,7 +455,9 @@ pub const Plan = struct {
             for (lu) |*u| u.* = .{};
             const shed = try gpa.alloc(u64, cfg.cells.len * budget.shed_kinds);
             @memset(shed, 0);
-            led.* = .{ .cells = cu, .listeners = lu, .shed = shed };
+            const moves_deferred = try gpa.alloc(u64, cfg.cells.len * budget.retire_scopes);
+            @memset(moves_deferred, 0);
+            led.* = .{ .cells = cu, .listeners = lu, .shed = shed, .moves_deferred = moves_deferred };
             if (flow_limits) {
                 const slots = wrk.Worker.perWorkerCap(cfg);
                 led.account_of = try gpa.alloc(u32, slots);
@@ -468,6 +508,13 @@ pub const Acquired = struct {
     /// Check slots the funded cells hold (#171): a descriptor and a TCP
     /// source port each, in the snapshot above.
     control_slots: u64 = 0,
+    /// Whole Recovery reservations the funded cells hold (#173), over the
+    /// workers; their descriptors and source ports are in the snapshot above.
+    recovery_reservations: u64 = 0,
+    /// Session slots and automatic source ports the reservations hold, whole
+    /// or not: no new flow can have them.
+    recovery_slots: u64 = 0,
+    recovery_ports: u64 = 0,
 
     pub const Bounds = struct {
         descriptors_free: ?u64,
@@ -475,7 +522,7 @@ pub const Acquired = struct {
         /// descriptor: a slot and two descriptors each.
         tcp_relays_at_most: u64,
         /// UDP sessions likewise: a slot, a descriptor and an automatic
-        /// source port each.
+        /// source port each, beside the slots and ports Recovery holds.
         udp_sessions_at_most: u64,
     };
 
@@ -484,8 +531,8 @@ pub const Acquired = struct {
         // Even without a table snapshot, NOFILE imposes a ceiling; it
         // does not tell us how many descriptors are free.
         const ceiling = free orelse a.nofile;
-        var dgram = @min(a.udp_slots, ceiling);
-        if (a.source_ports) |r| dgram = @min(dgram, r.count());
+        var dgram = @min(a.udp_slots -| a.recovery_slots, ceiling);
+        if (a.source_ports) |r| dgram = @min(dgram, r.count() -| a.recovery_ports);
         return .{
             .descriptors_free = free,
             .tcp_relays_at_most = @min(a.tcp_slots, ceiling / 2),
@@ -536,7 +583,7 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     }
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
     if (!boundsHold(cfg)) refused = true;
-    if (!(cellsHold(cfg) catch {
+    if (!(cellsHold(cfg, host.moves_flows) catch {
         sys.err("out of memory resolving the cells", .{});
         return error.PlanRefused;
     })) refused = true;
@@ -544,7 +591,8 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     return .{ .cfg = cfg };
 }
 
-/// `stop_timeout` against `drain_timeout`, and `start_wait`; logs why not.
+/// `stop_timeout` against `drain_timeout`, `start_wait` and
+/// `udp_reuse_after`; logs why not.
 fn boundsHold(cfg: *const config.Config) bool {
     var ok = true;
     const least = @as(u64, cfg.drain_timeout_ms) + stop_room_ms;
@@ -556,6 +604,10 @@ fn boundsHold(cfg: *const config.Config) bool {
         sys.err("start_wait {d} ms is more than {d} ms: it is for a previous run's sockets, which the kernel releases within milliseconds of its exit; a longer wait would only hide that something else holds the port", .{ cfg.start_wait_ms, max_start_wait_ms });
         ok = false;
     }
+    if (cfg.udp_reuse_after_ms) |ms| if (ms < reuse.min_ms or ms > reuse.max_ms) {
+        sys.err("udp_reuse_after {d} ms is outside {d} ms to {d} ms: with none, or too little, a backend's late reply to a client that is gone reaches the client its source port went to; with more, a port is as good as used once", .{ ms, reuse.min_ms, reuse.max_ms });
+        ok = false;
+    };
     return ok;
 }
 
@@ -565,9 +617,10 @@ fn boundsHold(cfg: *const config.Config) bool {
 /// undeclared one, a cell with no listener, a minimum above its own maximum,
 /// minima that together exceed `max_conns`, an objective the declared link
 /// cannot carry, and what this build cannot keep: unsupported overload,
-/// any recovery but `pinned`, and budgets outside the enforced
-/// envelope (`budgetsHold`).
-fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
+/// any recovery but `pinned`, capacity for moves in a build that makes none
+/// (`recoveryFunded`), and budgets outside the enforced envelope
+/// (`budgetsHold`).
+fn cellsHold(cfg: *config.Config, moves_flows: bool) std.mem.Allocator.Error!bool {
     const alloc = cfg.arena.allocator();
     const declared = cfg.cells;
     var ok = true;
@@ -630,6 +683,7 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         minima += c.min_flows;
     }
     if (!controlFunded(cfg, declared, twice)) ok = false;
+    if (!recoveryFunded(cfg, declared, twice, moves_flows)) ok = false;
     if (minima > cfg.max_conns) {
         sys.err("the cells ask to keep room for {d} flows in all (min_flows), more than max_conns {d} lets the process hold at once: those minima cannot all be met", .{ minima, cfg.max_conns });
         ok = false;
@@ -677,6 +731,54 @@ fn controlFunded(cfg: *const config.Config, declared: []const config.Cell, twice
     }
     if (funded + unfunded > health.MAX_IN_FLIGHT) {
         sys.err("the cells fund {d} check slots in all (min_checks per address family), and {d} unfunded checked listeners keep one check each: more than the {d} checks the health checker keeps in flight", .{ funded, unfunded, health.MAX_IN_FLIGHT });
+        ok = false;
+    }
+    return ok;
+}
+
+/// Submission entries the most demanding ordinary step asks for at once: an
+/// enforced cell's first datagram (`udp.forward`).
+const ordinary_entries = 3;
+
+/// The cells' Recovery minima against their listeners and what each worker
+/// has; logs why not. Run before the implicit cell exists, like
+/// `controlFunded`; `cfg.workers` is resolved. A build that moves no flow
+/// refuses every one, and says only that.
+fn recoveryFunded(cfg: *const config.Config, declared: []const config.Cell, twice: []const bool, moves_flows: bool) bool {
+    var ok = true;
+    var reservations: u64 = 0;
+    for (declared, twice, 0..) |*c, dup, i| {
+        if (dup or c.min_moves == 0) continue;
+        if (!moves_flows) {
+            sys.err("cell {s}: min_moves {d} is not supported: this build moves no flow (recovery {s}), so the session slots, sockets and source ports held for replacements would serve nothing. Remove min_moves", .{ c.name, c.min_moves, @tagName(c.recovery) });
+            ok = false;
+            continue;
+        }
+        if (!c.protect.recovery) {
+            sys.err("cell {s}: min_moves funds the cell's binding replacements, which it does not protect: add `protect recovery`, or remove min_moves", .{c.name});
+            ok = false;
+        }
+        for (cfg.listeners) |*l| {
+            if (l.cell_index == i and l.proto == .udp and l.servers.len > 1) break;
+        } else {
+            sys.err("cell {s}: min_moves {d} funds UDP binding replacements, but no UDP listener of the cell has a second server to move a flow to: the reservations would fund nothing", .{ c.name, c.min_moves });
+            ok = false;
+        }
+        const held = @as(u64, c.min_moves) * cfg.workers;
+        if (c.guarantee == .enforced and c.max_flows != null and held >= c.max_flows.?) {
+            sys.err("cell {s}: min_moves {d} on each of {d} workers holds {d} of its max_flows {d} credits, leaving none for a flow: lower min_moves or raise max_flows", .{ c.name, c.min_moves, cfg.workers, held, c.max_flows.? });
+            ok = false;
+        }
+        reservations += c.min_moves;
+    }
+    if (reservations == 0) return ok;
+    const slots = wrk.Worker.perWorkerCap(cfg);
+    if (reservations >= slots) {
+        sys.err("the cells fund {d} replacement reservations on each worker (min_moves), each a session slot, and a worker has {d}: none is left for a flow. Lower min_moves or raise max_conns", .{ reservations, slots });
+        ok = false;
+    }
+    if (reservations * recovery.SQ_ENTRIES + ordinary_entries > cfg.sq_entries) {
+        sys.err("the cells fund {d} replacement reservations on each worker (min_moves), {d} submission entries each, and ordinary work needs {d} at once: more than sq_entries {d}. Lower min_moves or raise sq_entries", .{ reservations, recovery.SQ_ENTRIES, ordinary_entries, cfg.sq_entries });
         ok = false;
     }
     return ok;
@@ -749,6 +851,10 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
                 sys.err("cell {s}: max_buffers, min_buffers, max_pending, max_bytes, flow_max_pending and flow_max_bytes need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
                 ok = false;
             }
+            if (c.max_retiring != null or c.flow_max_retiring != null or c.max_resting_ports != null) {
+                sys.err("cell {s}: max_retiring, flow_max_retiring and max_resting_ports need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
+                ok = false;
+            }
             continue;
         }
         if (tcp) {
@@ -759,8 +865,16 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             sys.err("cell {s}: guarantee enforced with min_flows {d} is not supported: a flow reserve would need a free slot on the worker the kernel's hash picks, which this build cannot keep. Enforced cells cap flows (max_flows) and reserve buffers (min_buffers)", .{ c.name, c.min_flows });
             ok = false;
         }
-        if (!asks and !listener_asks and c.max_flows == null) {
-            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit or max_flows", .{c.name});
+        if (!asks and !listener_asks and c.max_flows == null and c.max_retiring == null and c.flow_max_retiring == null and c.max_resting_ports == null) {
+            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit, max_flows, a retiring limit or max_resting_ports", .{c.name});
+            ok = false;
+        }
+        if (c.max_resting_ports == 0) {
+            sys.err("cell {s}: max_resting_ports must be at least 1: an ended flow's source port rests before it is used again, so 0 would refuse every flow", .{c.name});
+            ok = false;
+        }
+        if (c.max_retiring == 0 or c.flow_max_retiring == 0) {
+            sys.err("cell {s}: max_retiring and flow_max_retiring must be at least 1: a moved flow's old binding retires until its last completion, so 0 would refuse every move", .{c.name});
             ok = false;
         }
         if (c.max_buffers) |m| {
@@ -1104,6 +1218,10 @@ test "a stop_timeout that would cut every full drain, and an unbounded start_wai
     try expectRefused("drain_timeout 1s\nstop_timeout 1499ms\n" ++ listen);
     try expectRefused("drain_timeout 0\nstop_timeout 0\n" ++ listen);
     try expectRefused("start_wait 10001ms\n" ++ listen);
+    // The reuse distance (#187): no reuse at once, and none beyond a day.
+    try expectRefused("udp_reuse_after 0\n" ++ listen);
+    try expectRefused("udp_reuse_after 999ms\n" ++ listen);
+    try expectRefused("udp_reuse_after 86400001ms\n" ++ listen);
     for ([_][]const u8{
         "drain_timeout 1s\nstop_timeout 1500ms\nstart_wait 10s\n" ++ listen,
         // The default leaves room whatever the drain.
@@ -1297,6 +1415,13 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
     try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
+    // Slots and ports Recovery holds are no new flow's (#173).
+    var held = roomy;
+    held.recovery_slots = 3;
+    try testing.expectEqual(roomy.bounds().udp_sessions_at_most - 3, held.bounds().udp_sessions_at_most);
+    var narrow = a;
+    narrow.recovery_ports = 4;
+    try testing.expectEqual(a.bounds().udp_sessions_at_most - 4, narrow.bounds().udp_sessions_at_most);
 }
 
 // Enforced cells (#182): the envelope, through the same parse, compile and
@@ -1327,7 +1452,7 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     try testing.expect(b.active);
     try testing.expectEqual(@as(usize, 2), b.ledgers.len);
     try testing.expectEqual(@as(usize, 3), b.cells.len);
-    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .flow_sends = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
     try testing.expectEqual(budget.CellLimits{ .enforced = true, .min_buffers = 16, .flow_max_pending = udp.MAX_INFLIGHT }, b.cells[1]);
     // The consenting best-effort cell is uncharged; it respects quiet's reserve.
     try testing.expect(!b.cells[2].enforced);
@@ -1341,6 +1466,37 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     try testing.expectEqual(@as(u32, 9), n);
     // Worker 1's ledger is its own.
     try testing.expect(b.admit(&b.ledgers[1], 1, .{}, 0, 64) == null);
+}
+
+// #187: retiring limits, through the same parse, compile and share as main.
+test "retiring limits compile into the budgets the workers apply, need nothing else and track flows" {
+    var cfg = try compileText(
+        \\workers 2
+        \\cell svc { guarantee enforced flow_max_retiring 1 max_retiring 4 }
+        \\cell any { guarantee enforced max_retiring 2 max_resting_ports 3 }
+        \\listen udp 127.0.0.1:53 { cell svc server 10.0.0.1:1 server 10.0.0.2:1 }
+        \\listen udp 127.0.0.2:53 { cell any server 10.0.0.1:1 }
+    , four_cpus);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const b = try (Plan{ .cfg = &cfg }).budgets(arena.allocator());
+    try testing.expect(b.active);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 4, .flow_max_retiring = 1 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 2, .max_resting_ports = 3 }, b.cells[1]);
+    // Per-flow accounts exist on each worker, and the deferral counters.
+    for (b.ledgers) |*led| {
+        try testing.expectEqual(@as(usize, wrk.Worker.perWorkerCap(&cfg)), led.account_of.len);
+        try testing.expectEqual(cfg.cells.len * budget.retire_scopes, led.moves_deferred.len);
+    }
+    // The plan's own admission: listener 1's cell waits at two retiring.
+    b.opened(&b.ledgers[0], 1);
+    b.retire(&b.ledgers[0], 1);
+    b.opened(&b.ledgers[0], 1);
+    b.retire(&b.ledgers[0], 1);
+    try testing.expectEqual(@as(?budget.RetireScope, .cell), b.admitMove(&b.ledgers[0], 1, 0));
+    try testing.expectEqual(@as(?budget.RetireScope, null), b.admitMove(&b.ledgers[1], 1, 0));
+    try testing.expectEqual(@as(?budget.RetireScope, .flow), b.admitMove(&b.ledgers[1], 0, 1));
 }
 
 test "budgets outside the enforced envelope are refused before anything is bound" {
@@ -1370,6 +1526,15 @@ test "budgets outside the enforced envelope are refused before anything is bound
         "buffers 64\ncell a { guarantee enforced overload shed min_buffers 40 }\ncell b { guarantee enforced overload shed min_buffers 40 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
         // a reserve in a run with a TCP listener anywhere
         "cell a { guarantee enforced overload shed min_buffers 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        // #187: retiring limits in a best_effort cell, at zero, or with a
+        // shed they give no reason for
+        "cell a { max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { max_flows 8 flow_max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced flow_max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { max_flows 8 max_resting_ports 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_resting_ports 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
     }) |text| expectRefused(text) catch |e| {
         std.debug.print("not refused:\n{s}\n", .{text});
         return e;
@@ -1441,10 +1606,10 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
     try testing.expect(pool.slots[0].port != pool.slots[1].port);
     for (pool.slots) |slot| {
         try testing.expectEqual(slot.port, (try sys.localAddr(slot.fd)).port);
-        for ([_]i32{ 0, 1 }) |reuse| {
+        for ([_]i32{ 0, 1 }) |shared| {
             const other = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
             defer sys.closeFd(other);
-            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, reuse);
+            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, shared);
             try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = slot.port }));
         }
     }
@@ -1464,4 +1629,104 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
         defer sys.closeFd(again);
         try sys.bind(again, .{ .family = linux.AF.INET, .port = p });
     }
+}
+
+// Recovery minimum (#173), through the same parse, compile and acquisition
+// as a start.
+
+/// A build that moves flows, as the movement test adapter is (#172).
+const four_cpus_moving = Host{ .cpus = 4, .moves_flows = true };
+
+const two_servers = "listen udp :53 { cell c server 10.0.0.1:1 server 10.0.0.2:1 }";
+
+test "a build that moves no flow refuses a Recovery minimum, and takes the same configuration without it" {
+    var cfg = try config.parse(testing.allocator, "cell c { protect recovery min_moves 1 }\n" ++ two_servers);
+    defer cfg.deinit();
+    try testing.expectError(error.PlanRefused, compile(&cfg, .{ .cpus = 4, .moves_flows = false }));
+    var without = try compileText("cell c { protect recovery }\n" ++ two_servers, .{ .cpus = 4, .moves_flows = false });
+    without.deinit();
+}
+
+test "a Recovery minimum must fund replacements the cell protects and leave every worker room to serve" {
+    inline for (.{
+        // funds replacements the cell does not protect
+        "cell c { min_moves 1 }\n" ++ two_servers,
+        // no UDP listener of the cell has a second server to move to
+        "cell c { protect recovery min_moves 1 }\nlisten udp :53 { cell c server 10.0.0.1:1 }",
+        "cell c { protect recovery min_moves 1 }\nlisten tcp :80 { cell c server 10.0.0.1:1 server 10.0.0.2:1 }",
+        // all 16 session slots of a worker (max(16, 64/4))
+        "max_conns 64\ncell c { protect recovery min_moves 16 }\n" ++ two_servers,
+        // 32 x 4 submission entries and 3 for ordinary work are 131 > 128
+        "sq_entries 128\ncell c { protect recovery min_moves 32 }\n" ++ two_servers,
+        // all 4 of an enforced cell's credits, one on each worker
+        "cell c { protect recovery min_moves 1 guarantee enforced max_flows 4 }\n" ++ two_servers,
+    }) |text| {
+        var cfg = try config.parse(testing.allocator, text);
+        defer cfg.deinit();
+        testing.expectError(error.PlanRefused, compile(&cfg, four_cpus_moving)) catch |e| {
+            std.debug.print("not refused:\n{s}\n", .{text});
+            return e;
+        };
+    }
+    // At the edges: 15 slots of 16, 31 x 4 + 3 = 127 entries, 4 credits of 5.
+    inline for (.{
+        "max_conns 64\ncell c { protect recovery min_moves 15 }\n" ++ two_servers,
+        "sq_entries 128\ncell c { protect recovery min_moves 31 }\n" ++ two_servers,
+        "cell c { protect recovery min_moves 1 guarantee enforced max_flows 5 }\n" ++ two_servers,
+    }) |text| {
+        var edge = try compileText(text, four_cpus_moving);
+        edge.deinit();
+    }
+}
+
+test "Recovery reservations are planned per worker, acquired as slots, held sockets and flow credits Data cannot have, and returned at close" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = try compileText(
+        \\workers 2
+        \\max_conns 32
+        \\cell rec { protect recovery min_moves 2 guarantee enforced max_flows 10 }
+        \\listen udp 127.0.0.1:53 { cell rec server 127.0.0.1:1 server 127.0.0.1:2 }
+        \\listen udp 127.0.0.1:54 { server 127.0.0.1:3 server 127.0.0.1:4 }
+    , four_cpus_moving);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = try (Plan{ .cfg = &cfg }).share(arena.allocator(), &stop);
+    // One pool per worker for the funded cell; the implicit cell has none.
+    try testing.expectEqual(@as(usize, 1), shared.recovery.per_worker);
+    try testing.expectEqual(@as(usize, 2), shared.recovery.all.len);
+    const p = &shared.recovery.ofWorker(0)[0];
+    try testing.expectEqualStrings("rec", p.cell_name);
+    try testing.expectEqual(@as(u32, 2), p.requested());
+    // Planned, not held.
+    try testing.expectEqual(@as(u64, 0), recovery.wholeHeld(shared.recovery.all));
+
+    var w = wrk.Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &shared.stats[0] };
+    try w.sessions.init(wrk.Worker.perWorkerCap(&cfg));
+    defer w.sessions.deinit();
+    w.recovery.pools = shared.recovery.ofWorker(0);
+    recovery.acquire(&w);
+    try testing.expectEqual(recovery.Shortage.none, p.unavailableReason());
+    try testing.expectEqual(@as(u64, 2), recovery.wholeHeld(shared.recovery.all)); // worker 1's are its own
+    try testing.expectEqual(@as(u64, 2), recovery.slotsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u64, 2), recovery.portsHeld(shared.recovery.all)); // IPv4 only
+    try testing.expectEqual(@as(u32, 2), w.sessions.live);
+    try testing.expectEqual(@as(u32, 2), shared.budgets.flows[0].live.load(.monotonic));
+    try testing.expectEqual(@as(u32, 8), w.recovery.sq_keep);
+    // Each socket has a port of its own that no other socket can bind.
+    try testing.expect(p.items[0].ports[0] != p.items[1].ports[0]);
+    for (p.items) |*r| {
+        try testing.expectEqual(r.ports[0], (try sys.localAddr(r.fds[0])).port);
+        const other = try sys.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        defer sys.closeFd(other);
+        try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = r.ports[0] }));
+    }
+
+    recovery.close(&w);
+    try testing.expectEqual(@as(u64, 0), recovery.slotsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u64, 0), recovery.portsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try testing.expectEqual(@as(u32, 0), shared.budgets.flows[0].live.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), w.recovery.sq_keep);
 }

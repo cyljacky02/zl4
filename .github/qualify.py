@@ -54,8 +54,8 @@ SUFFIX = dict(product=TRIPLE, timed=TRIPLE, adapter=' TEST-ADAPTER-172-movement'
 # taken from process_wire.py, so that one lost there is missing here.
 GROUPS = {
     '1 no phantom sessions': 'udp_source_exhaustion udp_admission_pressure udp_local_refusals',
-    '2 health and recovery': 'control_capacity control_ownership health_turns health_evidence recovery_capacity',
-    '3 movement and overload': 'udp_move_pinned',
+    '2 health and recovery': 'control_capacity control_ownership health_turns health_evidence',
+    '3 movement and overload': 'udp_move_pinned recovery_refused',
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
     '6 isolation': 'cell_budget negative_cell_budget_off credit',
@@ -66,7 +66,8 @@ GROUPS = {
     'in the same lanes': 'cell_wire runner_check udp_retiring',
 }
 PRODUCT = ' '.join(GROUPS.values()).split()
-LAB = dict(timed='cell_sustain'.split(), adapter='adapter_moves adapter_refusals adapter_recovery adapter_retiring together'.split())
+LAB = dict(timed='cell_sustain'.split(), adapter='''adapter_moves adapter_refusals adapter_recovery negative_adapter_recovery
+    adapter_retiring together'''.split())
 UNIT_LOGS = 'worker-4 worker-8 slot-mask-4 slot-mask-8 benchmark attempt-store'.split()
 
 

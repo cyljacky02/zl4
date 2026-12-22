@@ -197,6 +197,18 @@ BUDGET_ROWS = {
     'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
 }
 BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
+# The rows of #173 and #187 that need the movement adapter: ORDER-RANGE, and
+# for a move the free ports and the phase of B's check.
+RECOVERY_PAIRS = [f'{o}-{r}' for r in ('small', 'actual') for o in ('AB', 'BA')]
+RECOVERY_ROWS = [f'move-{p}-{n}-{phase}' for p in RECOVERY_PAIRS for n in (1, 2, 3) for phase in ('probe', 'gap')] + [
+    f'{k}-{p}' for k, ps in (('short', RECOVERY_PAIRS), ('simul', RECOVERY_PAIRS), ('ingress', ('AB-small', 'BA-actual')),
+                             ('rollback', ('AB-small', 'BA-actual')), ('families', ('AB-small', 'BA-actual'))) for p in ps]
+RECOVERY_NEGATIVES = [f'unfunded-{p}' for p in RECOVERY_PAIRS]
+RETIRING_ROWS = [f'repeat:{r}' for r in (
+    'control:spare=1:variant=fresh:rate=256', 'control:spare=2:variant=fresh:rate=256', 'capped:spare=1:variant=fresh:rate=256',
+    'capped:spare=2:variant=fresh:rate=256', 'capped:spare=2:variant=standard:rate=256', 'capped:spare=2:variant=quiet:rate=256',
+    'control:spare=2:variant=quiet:rate=256', 'capped:spare=2:variant=standard:rate=0', 'control:spare=2:variant=standard:rate=0')] + [
+    f'simul:{m}:order={o}-first' for m in ('control', 'capped') for o in (0, 1)]
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()
 OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
@@ -226,8 +238,8 @@ SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_stat
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
-    udp_admission_pressure udp_early_datagram udp_port_stranger
-    udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+    udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
+    udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -264,7 +276,7 @@ SUITES = {
         deadline_default health_rise health_rise_default rr_weights'''),
     'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
         alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
-        simultaneous withdrawal residual_socket limit_after_start'''),
+        simultaneous withdrawal residual_socket residual_transparent limit_after_start'''),
     'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
         steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
         degraded_init''',
@@ -278,10 +290,10 @@ SUITES = {
         client_io_reply''', driver='stats_endpoint.py'),
     'stop_deadline': runner('stop_deadline.sh', '''health_groups stop_during_polling silent_metrics idle_workers
         mixed_flows forced_close refused_submission withheld_submission delayed_completion worker_stopped
-        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
+        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped pid1_main_stopped pid1_cut_and_clean main_stopped_later
         main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
         blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
-        timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
+        staged_stop_taken timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
         live_incumbent foreign_socket foreign_socket_no_wait foreign_socket_leaves stop_while_waiting
         refused_values release_lag_2000 release_lag_8000''', minutes=15),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),
@@ -340,6 +352,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed untrusted untrusted_wait cell stop'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
@@ -347,6 +360,12 @@ SUITES = {
     # move cases need the movement adapter (`adapter_moves`).
     'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
                                 rows='full-first nonfull-first', own='order'),
+    # #187's: a binding also retires without a move. Its rows repeat:* and
+    # simul:* need the movement adapter too (`adapter_retiring`).
+    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
+                             lists='udp_retiring.py'),
+    # The product refuses `min_moves` for the same reason (#173).
+    'recovery_refused': appended('recovery_capacity.sh', [('product', ['@BIN@', ROWS])], lists='recovery_capacity.py'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
         (None, ['bash', 'test/wire/udp_reply_identity.sh', '@BIN@', '@OUT@/ledger.jsonl', '--expect-sha256', '@SHA@',
                 '--label', '@LABEL@'], {'GATE_TMP': '@OUT@/tmp'})], adapter='ledger', shape=LEDGER_ROW, minutes=17),
@@ -376,6 +395,14 @@ SUITES = {
                               rows='full-first nonfull-first connect-failure', own='order', lab=True),
     'adapter_refusals': appended('udp_move_refusals.sh', [('refusals', ['@BIN@', ROWS])],
                                  rows='socket memory descriptors submission pending', lab=True),
+    # #173's moves on a reservation, and the same without one, which must fail.
+    'adapter_recovery': appended('recovery_capacity.sh', [('moves', ['@BIN@', ROWS, *RECOVERY_ROWS])], rows=' '.join(RECOVERY_ROWS),
+                                 lists='recovery_capacity.py --list-adapter', minutes=20, lab=True),
+    'negative_adapter_recovery': appended('recovery_capacity.sh', [(i, ['@BIN@', '@OUT@/judged.jsonl', i]) for i in RECOVERY_NEGATIVES],
+                                          adapter='unfunded', shape=POLICY_FAULT_ROW, fails=True, lab=True),
+    # #187's bindings retired by a move.
+    'adapter_retiring': appended('udp_retiring.sh', [('moves', ['@BIN@', ROWS, *RETIRING_ROWS])], rows=' '.join(RETIRING_ROWS),
+                                 lists='udp_retiring.py --list-adapter', minutes=20, lab=True),
 }
 
 # Runners that are not a suite of this lane, and why.
@@ -444,6 +471,19 @@ def adapt_counterexamples(steps, out):
                       for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
         rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
                                 said=r.get('violations')), {'case': st['id']}, 0 if all(checks.values()) else 1, COUNTEREXAMPLE_ROW))
+    return rows
+
+
+def adapt_unfunded(steps, out):
+    path = out / 'judged.jsonl'
+    got = {r.get('case'): r for r in parsed(path.read_text())} if path.exists() else {}
+    rows = []
+    for st in steps:
+        r = got.get(st['id'], {})
+        said = ' '.join(r.get('failed') or [])
+        checks = dict(one_row=bool(r), runner_failed=st['rc'] == 1, not_a_pass=r.get('verdict') == 'fail' and r.get('driver_rc') == 1,
+                      for_want_of_the_reservation='moved.at_the_live_backend_once' in said)
+        rows.append(judged(dict(case=st['id'], said=said, checks=checks), {'case': st['id']}, 0 if all(checks.values()) else 1, POLICY_FAULT_ROW))
     return rows
 
 
@@ -539,8 +579,9 @@ def tree_problems():
             s.shape
         except (OSError, ValueError) as e:
             bad.append(f'suite {name} has no shape of a passing row: {e}')
-        if s.lists and (WIRE / s.lists).exists():
-            got = sp.run([sys.executable, '-IB', str(WIRE / s.lists), '--list'], capture_output=True, text=True)
+        driver, *how = (s.lists or 'none').split()
+        if s.lists and (WIRE / driver).exists():
+            got = sp.run([sys.executable, '-IB', str(WIRE / driver), *(how or ['--list'])], capture_output=True, text=True)
             if got.returncode != 0:
                 bad.append(f'{s.lists} --list exited {got.returncode}: {got.stderr.strip()[-200:]}')
                 continue

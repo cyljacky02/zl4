@@ -1332,18 +1332,20 @@ def _each(name, label, values, directions=('down', 'up')):
 # naming any difference) and what the proxy publishes (`counter_deltas`
 # refuses a snapshot with one missing, which is no account, not a zero, or
 # with one more that this set does not name).
-FLOW_REASONS = ('cell_flows', 'connect', 'descriptors', 'draining', 'memory', 'no_backend', 'sessions', 'socket', 'source')
+FLOW_REASONS = ('cell_flows', 'connect', 'descriptors', 'draining', 'memory', 'no_backend', 'reuse_distance', 'sessions',
+                'socket', 'source')
 OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped', 'zl4_udp_moves_failed')
                  + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'short', 'socket'))
                  + _each('zl4_udp_receive_errors', 'reason', ('buffers', 'interrupted', 'refused', 'socket'))
                  + _each('zl4_udp_rejected', 'reason', ('admission', 'backlog', 'budget', 'closing', 'early', 'malformed', 'move', 'oversized', 'submission'))
                  + _each('zl4_udp_flows_refused', 'reason', FLOW_REASONS, None)
-                 + _each('zl4_udp_moves_refused', 'reason', FLOW_REASONS + ('budget', 'buffers', 'submission'), None)
+                 + _each('zl4_udp_moves_refused', 'reason', FLOW_REASONS + ('budget', 'buffers', 'recovery', 'retiring', 'submission'), None)
                  + tuple(f'zl4_udp_kernel_drop_sample_errors{{direction="{d}"}}' for d in ('down', 'up')))
 
 
 # Error series the README names that these cases' proxies never publish.
 NOT_PUBLISHED_HERE = {'zl4_cell_flows_refused': 'only with an enforced cell', 'zl4_control_acquire_refused': 'only with control slots',
+                      'zl4_recovery_acquire_refused': 'only with Recovery reservations, which the product refuses',
                       'zl4_listener_fail_open': 'only with health checks'}
 
 

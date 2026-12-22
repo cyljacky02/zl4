@@ -727,6 +727,13 @@ def borrow(exe, root, variant):
             old.sup.switch('refuse_all')
         t0 = time.monotonic()
         old.term()
+        if variant == 'fatal':
+            # Until an enter has been refused the worker may still be inside
+            # one that was let through, where its armed accept takes clients
+            # that then die with the run.
+            end = time.monotonic() + 2
+            while not old.sup.counts['refused'] and time.monotonic() < end:
+                time.sleep(0.0005)
         queued = [Pending(P, f'q{i}') for i in range(QUEUED)]
         if variant == 'fatal':
             obs['fatal_logged'] = old.wait_log(re.compile(r'ring unusable'), timeout=3.0)

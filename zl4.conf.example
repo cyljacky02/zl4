@@ -68,6 +68,14 @@ drain_timeout  10s           # how long established connections survive SIGTERM
 # release some milliseconds after that run has exited. Never for a run that is
 # alive. At most 10s; 0 refuses at once.
 start_wait     1s
+# How long a UDP source port must be silent, in both directions, before it
+# carries another flow: a backend's late reply would reach that flow's client.
+# Unset, the longest idle_timeout of a UDP listener, at least 5s (60s if none
+# has one). 1s to 24h. New UDP flows a second are at most the automatic ports
+# divided by the longer of this and idle_timeout. The last uses are kept for
+# the next run in udp_reuse_dir, which must be on tmpfs.
+# udp_reuse_after  60s
+# udp_reuse_dir    /dev/shm
 stats          127.0.0.1:9600
 # Opt-in live routing-policy updates (server weight and assign only):
 #   zl4 -c zl4.conf --update /run/zl4/policy.sock
@@ -88,8 +96,13 @@ log            info          # err | warn | info | debug
 # `overload shed`: even established datagrams can be dropped whole before
 # queueing in either direction. max_buffers, max_pending and max_bytes (actual
 # payload) apply per worker on a cell or listener. flow_max_pending and
-# flow_max_bytes apply per flow. A cell's min_buffers reserve requires
-# every cell to explicitly consent to shed, so no implicit listener or TCP.
+# flow_max_bytes apply per flow. flow_max_retiring and max_retiring (per
+# worker) bound how many replaced or closed bindings may still be retiring
+# before a move of the cell's flows waits, and max_resting_ports (per worker)
+# how many source ports of its ended flows may rest (udp_reuse_after) before
+# its new flows are refused; they need no shed. A cell's min_buffers reserve
+# requires every cell to explicitly consent to shed, so no implicit listener
+# or TCP.
 # `overload queue` and `recovery move` remain unsupported.
 # See "Cells and resource receipts" in the README.
 #

@@ -219,13 +219,13 @@ def relieve():
     """Remove the shaping. Deleting the qdisc discards the datagrams it still
     queues, which the proxy had already handed to the kernel: read that
     backlog first (an independent kernel observation) so reconciliation
-    counts them. Changing the rate in place instead leaves the throttled
-    qdisc waiting out its old timer."""
-    shown = cmd('tc -s qdisc show dev slow')
+    counts them. One tc process does both: a datagram the shaper releases
+    between the two counts as received and as discarded. Changing the rate in
+    place instead leaves the throttled qdisc waiting out its old timer."""
+    shown = sp.check_output(['tc', '-s', '-batch', '-'], text=True, input='qdisc show dev slow\nqdisc del dev slow root\n')
     backlog = re.search(r'backlog \d+b (\d+)p', shown)
     assert backlog, shown
     QDISC_DROPPED[0] += int(backlog.group(1))
-    cmd('tc qdisc del dev slow root')
 
 
 def in_child(make):
@@ -325,6 +325,9 @@ def listener_budget(n):
     return ''
 
 
+# A flow that idled out has rested by then, so its socket goes with it (#187):
+# the cases that end flows look for exactly that.
+config += 'udp_reuse_after 1s\n'
 # Backends and clients.
 backend, client, peer = {}, {}, {}
 if sc == 'up':

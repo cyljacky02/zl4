@@ -61,8 +61,8 @@ list of rows is part of this contract. "Lab" suites run on arm64 only.
 | Group | Suites | In `together` |
 | --- | --- | --- |
 | 1 no phantom sessions | `udp_source_exhaustion` `udp_admission_pressure` `udp_local_refusals` | `admission.*` |
-| 2 health and recovery under contention | `control_capacity` `control_ownership` `health_turns` `health_evidence`; `recovery_capacity` (#173) for one, two and three free ports and both probe phases | `health.*` |
-| 3 movement and overload | the product keeps flows pinned: `udp_move_pinned`. **A real move is shown by the labelled adapter build only**: lab `adapter_moves` `adapter_refusals` `adapter_recovery` (#173) `adapter_retiring` (#187) | `movement.*`, on both builds |
+| 2 health and recovery under contention | `control_capacity` `control_ownership` `health_turns` `health_evidence`; one, two and three free ports in both phases of a probe: lab `adapter_recovery` (#173) | `health.*` |
+| 3 movement and overload | the product keeps flows pinned and refuses `min_moves`: `udp_move_pinned` `recovery_refused`. **A real move is shown by the labelled adapter build only**: lab `adapter_moves` `adapter_refusals` `adapter_recovery` `negative_adapter_recovery` (#173) `adapter_retiring` (#187) | `movement.*`, on both builds |
 | 4 failed startup is harmless | `plan_wire` `endpoint_claim` `staged_start` `aux_startup` `stats_endpoint` `listener_withdrawal` `udp_pktinfo_required` | `startup.*` |
 | 5 cohort-aware updates | `policy_update` `policy_send_refusal` `config_range` `selector_state` | `updates.*` |
 | 6 isolation | `cell_budget` `negative_cell_budget_off` `credit`; lab `cell_sustain` (#185); #184's matched-cost lane, once per arm64 kernel | `isolation.*` |
