@@ -426,9 +426,10 @@ pub const Table = extern struct {
         return left(was, after_ms);
     }
 
-    /// Milliseconds until `after_ms` have passed since `since`.
+    /// Milliseconds until `after_ms` have passed since `since`; all of them
+    /// while `since` is still to come.
     fn left(since: u64, after_ms: u32) u64 {
-        const ns = since + @as(u64, after_ms) * std.time.ns_per_ms -| bootNs();
+        const ns = since +| @as(u64, after_ms) * std.time.ns_per_ms -| bootNs();
         return @min(@divCeil(ns, std.time.ns_per_ms), after_ms);
     }
 
@@ -883,6 +884,9 @@ test "a table is trusted only as this version wrote it for this namespace; other
     const after = Table.adopt(file, "t", 8, boot_a, false);
     try testing.expectEqual(@as(?[]const u8, null), after.why);
     try testing.expect(after.table.?.closedFor(60_000) > 59_000);
+    // A last use that no clock can have shown yet is no rest either.
+    t.ports[0][5].store(Table.in_use - 1, .monotonic);
+    try testing.expectEqual(@as(u64, 60_000), t.restLeft(four(5), 60_000));
     // Not this version's: left alone.
     t.magic = 1;
     try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a, false).table);

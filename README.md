@@ -786,6 +786,10 @@ ended because it was idle that long gives its port back at once.
   start, and the start says so. A run that has no file leaves no record either:
   the next one, if it has a file again, does not know what that run used. Runs
   side by side share the file.
+* Do not delete the file: the next run would take every port for one never
+  used. systemd-logind does that to an ordinary user's files in `/dev/shm` when
+  the user's last session ends, unless its `RemoveIPC` is `no`. Run zl4 as a
+  system user, or set `udp_reuse_dir` to a directory on tmpfs that nothing cleans.
 
 Why the sockets are held and no port is chosen: the kernel is the only one who
 knows which ports other programs, other workers and

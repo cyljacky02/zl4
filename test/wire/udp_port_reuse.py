@@ -28,8 +28,10 @@ the automatic port range the case needs, no root.
              clients at once, and on none of the ports used too recently
   killed     the same after SIGKILL with flows open: nobody recorded their
              end, so their ports rest from their discovery
-  beside     as `killed` with no successor: two runs serve side by side, and one
-             is killed; the other takes none of its ports before they rested
+  beside     as `killed` with no successor: two runs serve side by side, and the
+             first uses its ports just before the second has served for the
+             distance, and is killed; the second takes none of them before
+             they have rested
   heard-stop one automatic port. While it rests, one late datagram reaches it,
              and the run stops before it has looked: its successor lets the
              port carry a flow only after the distance from that datagram
@@ -371,12 +373,14 @@ def successor(a, td, row, check, kill, beside=False):
     conf = 'workers 2\nudp_reuse_after 3s\n' + listener('400ms' if not kill else '0')
     vip = VIP
     if beside:
-        other, vip = Zl4(a, td, conf), OTHER
+        vip = OTHER
         z = Zl4(a, td, conf.replace(f':{VIP[1]}', f':{OTHER[1]}'), STATS2)
-        kept = [zl4.text().count('last uses are kept in') for zl4 in (other, z)]
+        other = Zl4(a, td, conf)
+        end = now() + q - 0.5
+        kept = [zl4.text().count('last uses are kept in') for zl4 in (z, other)]
         check('both runs have the table', kept == [1, 1], held=kept)
-        if kept != [1, 1]:
-            return
+        # A run that could not have it would soon serve all the same.
+        time.sleep(end - now())
     else:
         z = Zl4(a, td, conf)
         require('last uses are kept in' in z.text(), 'the run keeps a table: ' + z.text()[-600:])
