@@ -877,17 +877,19 @@ const Relay = struct {
     client: sys.fd_t,
     backend: sys.fd_t,
     backend2: sys.fd_t,
+    /// Hold every lap of `run` up past its timer, between the submit and the
+    /// reading of its completions, as a stalled machine can.
+    stall: bool,
 
     const timer_ud: u64 = 0x7E57_0000_0000_0001;
 
     fn init(self: *Relay, idle_timeout_ms: u32, ring_flags: u32) !void {
         if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-        const loopback = sys.Addr.parse("127.0.0.1:0") catch unreachable;
-        const listen_fd = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
+        const listen_fd = try ownPort();
         errdefer sys.closeFd(listen_fd);
-        const backend = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
+        const backend = try ownPort();
         errdefer sys.closeFd(backend);
-        const backend2 = try sys.makeListener(loopback, .{ .stream = false, .reuseport = false });
+        const backend2 = try ownPort();
         errdefer sys.closeFd(backend2);
         const client = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
         errdefer sys.closeFd(client);
@@ -895,6 +897,7 @@ const Relay = struct {
         try sys.connectDatagram(client, local);
 
         self.* = .{
+            .stall = false,
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
             .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms },
             .servers = .{ .{ .addr = try sys.localAddr(backend) }, .{ .addr = try sys.localAddr(backend2) } },
@@ -950,6 +953,23 @@ const Relay = struct {
         self.w.bucket_mask = self.buckets.len - 1;
         self.w.rng = pool.Rng.init(1);
         self.w.now = sys.nowMs();
+    }
+
+    /// A UDP socket on a loopback port nobody else has. Not `makeListener`:
+    /// it sets SO_REUSEADDR, and between two UDP sockets that both do, Linux
+    /// does not count a held port as taken when it chooses one for port 0.
+    /// Now and then the listener and a backend, or both backends, had the
+    /// same port, and the datagram went to the wrong one of the two.
+    fn ownPort() !sys.fd_t {
+        const rc = linux.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: sys.fd_t = @intCast(rc);
+        errdefer sys.closeFd(fd);
+        const loopback = sys.Addr.parse("127.0.0.1:0") catch unreachable;
+        var ss: posix.sockaddr.storage = undefined;
+        const len = loopback.toSockaddr(&ss);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&ss), len)));
+        return fd;
     }
 
     /// Put the second backend in the group, round robin: the first session
@@ -1057,16 +1077,23 @@ const Relay = struct {
     /// Turn the worker's loop for `ms`: submit, wait, dispatch each batch and
     /// publish buffers, as `Worker.run` does. Returns the completions it
     /// dispatched.
+    ///
+    /// The worker always has a next lap, which submits what this one queued.
+    /// So the timer ends the waiting, not the laps: held up for `ms` between
+    /// a submit and reading its completions, one batch carries both a
+    /// datagram and the timer, and what that datagram queued (its send, or a
+    /// receive a flush brought back) still has to reach the kernel.
     fn run(self: *Relay, ms: u32) !u64 {
         var ts: linux.kernel_timespec = undefined;
         try self.timer(&ts, ms);
         var dispatched: u64 = 0;
+        var done = false;
         while (true) {
-            _ = try self.w.ring.submit_and_wait(1);
+            _ = try self.w.ring.submit_and_wait(@intFromBool(!done));
+            if (self.stall) sys.sleepMs(ms + 5);
             self.w.now = sys.nowMs();
             var batch: [256]linux.io_uring_cqe = undefined;
             const got = try self.w.ring.copy_cqes(&batch, 0);
-            var done = false;
             for (batch[0..got]) |cqe| {
                 if (cqe.user_data == timer_ud) {
                     done = true;
@@ -1076,7 +1103,7 @@ const Relay = struct {
                 dispatched += 1;
             }
             self.w.publishBuffers();
-            if (done) return dispatched;
+            if (done and self.w.ring.sq_ready() == 0) return dispatched;
         }
     }
 
@@ -1090,9 +1117,6 @@ const Relay = struct {
         try std.testing.expectEqual(@as(usize, 5), linux.write(self.client, "hello", 5));
         self.w.armListener(0);
         _ = try self.run(50);
-        // As in `settle`: the turn that dispatched the datagram may be the one
-        // that ended with the timer and only queued its send.
-        _ = try self.run(10);
         var peer: Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
         var hello: [8]u8 = undefined;
         var pfd = [_]linux.pollfd{.{ .fd = self.backend, .events = linux.POLL.IN, .revents = 0 }};
@@ -1101,12 +1125,9 @@ const Relay = struct {
         return peer;
     }
 
-    /// Turn the loop until what was received has also been sent. `run`
-    /// returns with its timer: on a stalled machine that can be the batch
-    /// that only queued a send, and a second turn submits it.
+    /// Turn the loop until what was received has also been sent.
     fn settle(self: *Relay) !void {
         _ = try self.run(100);
-        _ = try self.run(10);
     }
 
     /// One datagram from the backend to the session, an empty one included.
@@ -1316,6 +1337,18 @@ fn sessionWakesOnFlush(r: *Relay) !void {
     try std.testing.expectEqual(@as(usize, 65), replies.count);
     try std.testing.expectEqualStrings("reply 64", last[0..replies.len]);
     try std.testing.expectEqual(@as(u64, 1), r.stats.buf_exhausted.get());
+}
+
+// Without the lap that submits what the last one queued (`Relay.run`), the
+// first datagram's send stays in the submission queue and never reaches the
+// backend, with every receive armed: the fixture's fault, not the relay's.
+test "a UDP session's return receive is armed again by the flush though every lap is held up past the loop's timer" {
+    try Relay.inChild(0, stalledSessionWakesOnFlush);
+}
+
+fn stalledSessionWakesOnFlush(r: *Relay) !void {
+    r.stall = true;
+    try sessionWakesOnFlush(r);
 }
 
 // The whole-datagram rule, on real sockets and a real ring. A reply is read by
