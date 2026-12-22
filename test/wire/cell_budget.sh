@@ -26,7 +26,7 @@ wire_shape=(--fields 'role binary boot_id budget bulk_cell busy check_log check_
     held mixed new_while_retiring original pressure probes protected quiescent relief retained
     retiring second_wave window connects idle listener_pending phases plant
     geometry load module_sha256 probe_slip_ms shed busy_service ledger plateau cell stuck samples cost
-    quiescent_ms retired_with_replies_pending')
+    proxy_said quiescent_ms retired_with_replies_pending')
 scenario=${2:-} label= prev=
 for a in "$@"; do
   [ "$prev" != --label ] || label=$a

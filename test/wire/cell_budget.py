@@ -480,6 +480,7 @@ with tempfile.TemporaryDirectory() as root:
 
         if sc == 'sustain':
             row['violations'], why = cell_sustain.run(sys.modules[__name__], sustained, p, row, broken, root)
+            row['proxy_said'] = [ln[:300] for ln in log.read_text().splitlines() if re.search('error|warn|failed|refused', ln)][:20]
             if why:
                 row['invalid'] = '; '.join(why)
             status = 2 if why else 1 if row['violations'] else 0
