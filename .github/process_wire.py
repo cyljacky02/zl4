@@ -91,8 +91,9 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own=''):
+                 fails=False, shape=None, own='', lab=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
+        self.lab = lab      # timed: only a laboratory guest runs it, by --only
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
         self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
@@ -188,6 +189,13 @@ BUDGET_ROWS = {
     'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
 }
 BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
+# #185's acceptance, in the order of its contract
+# (docs/research/2026-12-22-issue185-contract.md): five repetitions of every
+# load in both geometries, each time from another place in the list. The rows
+# without the profile must fail their quiet bound, and only that.
+SUSTAIN = [f'{g}-{n}' for g in ('constrained', 'default') for n in ('quiet', 'one', 'two', 'two-off', 'retired', 'tcp')]
+SUSTAIN_ROWS = {f'{i}#{r}': f"sustain --geometry {i.split('-')[0]} --load {i.split('-')[1]} --budget {'off' if i.endswith('off') else 'on'}"
+                for r in range(5) for i in SUSTAIN[2 * r:] + SUSTAIN[:2 * r]}
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()
 OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
@@ -347,6 +355,10 @@ SUITES = {
         shape=PKTINFO_ROW),
 
     'cell_budget': budget([i for i in BUDGET_ROWS if i not in BUDGET_NEGATIVES], ROWS, minutes=15),
+    # Timed rows, for an arm64 laboratory guest: no condition of this lane.
+    'cell_sustain': appended('cell_budget.sh', [(i, ['@OUT@/judged.jsonl', '@BIN@', *a.split(), '--label', i])
+                                                for i, a in SUSTAIN_ROWS.items()], own='scenario', adapter='sustain', fails=True,
+                             minutes=45, lab=True),
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
@@ -420,6 +432,24 @@ def adapt_counterexamples(steps, out):
                       for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
         rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
                                 said=r.get('violations')), {'case': st['id']}, 0 if all(checks.values()) else 1, COUNTEREXAMPLE_ROW))
+    return rows
+
+
+def adapt_sustain(steps, out):
+    """The judged rows as they are, but for those without the profile: a pass
+    is one that failed its quiet bound and nothing else."""
+    path = out / 'judged.jsonl'
+    rows = parsed(path.read_text()) if path.exists() else []
+    for n, r in enumerate(rows):
+        if '-off#' not in str(r.get('label')):
+            continue
+        said = r.get('violations') or []
+        checks = dict(counterexample=r.get('role') == 'counterexample', valid=not r.get('invalid'),
+                      violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
+                      only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):', v) for v in said))
+        rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version')}, case=r['label'],
+                              checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
+        rows[n]['label'] = r['label']
     return rows
 
 
@@ -761,7 +791,7 @@ def suite_problems(lane, name, st, ident):
 
 
 def chosen(only):
-    names = only.split(',') if only else list(SUITES)
+    names = only.split(',') if only else [n for n, s in SUITES.items() if not s.lab]
     for n in names:
         if n not in SUITES:
             raise SystemExit(f'no suite {n}')
@@ -840,7 +870,7 @@ def main():
         for b in bad:
             print(f'::error::process-wire plan: {b}')
         for name, s in SUITES.items():
-            print(f'{name:28} {len(s.rows):3} required rows')
+            print(f'{name:28} {len(s.rows):3} required rows{", laboratory only" if s.lab else ""}')
         for name, why in EXCLUDED.items():
             print(f'{name:28} excluded: {why}')
         return 1 if bad else 0
