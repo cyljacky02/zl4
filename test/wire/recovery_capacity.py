@@ -80,7 +80,7 @@ RANGES = {'small': (40000, 40031), 'actual': (32768, 60999)}
 PLAIN = ('udp_sessions_opened', 'udp_sessions_active', 'udp_sessions_moved', 'udp_moves_attempted', 'udp_moves_deferred',
          'udp_moves_failed', 'udp_dropped', 'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
          'sq_full', 'cq_overflow', 'stale_gen', 'stale_free')
-REASONS = tuple(MOVE_REASONS) + ('cell_flows', 'budget', 'recovery')
+REASONS = tuple(MOVE_REASONS) + ('cell_flows', 'budget')
 PAIRS = [f'{o}-{r}' for r in RANGES for o in ('AB', 'BA')]
 DIAGONAL = ['AB-small', 'BA-actual']
 PRODUCT = ['product']
@@ -318,6 +318,7 @@ class Run:
         out.update({f'refused.{r}': wv.value(series, 'zl4_udp_moves_refused', reason=r) for r in REASONS})
         out['early'] = wv.value(series, 'zl4_udp_rejected', direction='down', reason='early')
         if self.moves:
+            out['refused.recovery'] = wv.value(series, 'zl4_udp_moves_refused', reason='recovery')
             for state in ('requested', 'held', 'outstanding'):
                 out[f'recovery.{state}'] = wv.value(series, 'zl4_recovery_reservations', cell='rec', state=state)
             for name in ('granted', 'returned'):
