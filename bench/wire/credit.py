@@ -889,15 +889,17 @@ def run_stuck():
     before = metrics(STRAND_KEYS, IDLE_KEYS)
     head, far = relay(T_PORT)
     head.setblocking(False)
-    pushed, full = 0, None
+    pushed, full, still = 0, None, 0
     deadline = time.monotonic() + 3
     while time.monotonic() < deadline:
         try:
             pushed += head.send(b'p' * 65536)
-            moved = time.monotonic()
+            moved, still = time.monotonic(), 0
         except BlockingIOError:
-            held = metrics()['bufs_held']
-            if held == count:
+            # Every buffer held once is not yet every buffer stuck: the kernel
+            # may take more, and give one back for the request below.
+            still = still + 1 if metrics()['bufs_held'] == count else 0
+            if still == 20:
                 full = moved
                 break
             time.sleep(.005)
