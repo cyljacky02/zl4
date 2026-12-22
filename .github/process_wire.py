@@ -73,7 +73,9 @@ ELF_MACHINE = {0x3E: 'x86_64', 0xB7: 'aarch64'}
 # @OUT@/run/rows.jsonl, one each.
 
 class Suite:
-    def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None):
+    def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
+                 fails=False):
+        self.fails = fails  # a negative: its runners must fail, which its adapter judges
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
         self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
 
@@ -88,10 +90,14 @@ def runner(script, rows, driver=None, lists=True, labelled=True, minutes=10):
                  lists=driver if lists else None)
 
 
-def appended(script, steps, rows=None, minutes=10):
+def appended(script, steps, rows=None, minutes=10, **kw):
     """A runner that appends one judged row per call to a file it is given."""
     return Suite(script, rows or ' '.join(i for i, _ in steps),
-                 [(i, ['bash', f'test/wire/{script}'] + argv, {}) for i, argv in steps], minutes=minutes)
+                 [(i, ['bash', f'test/wire/{script}'] + argv, {}) for i, argv in steps], minutes=minutes, **kw)
+
+
+def budget(names, rows, **kw):
+    return appended('cell_budget.sh', [(i, [rows, '@BIN@', *BUDGET_ROWS[i].split(), '--label', i]) for i in names], **kw)
 
 
 ROWS = '@OUT@/run/rows.jsonl'
@@ -129,7 +135,10 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183
     'zero-4s': 'zero --burst stop --window 4', 'zero-40': 'zero --burst stop --waiters 40',
     'zero-40-default': 'zero --burst stop --waiters 40 --geometry default', 'nopress': 'nopress',
 }
-BUDGET_ROWS = {  # cell_budget_lane.sh's `all` rows and #182's stream rows
+# cell_budget_lane.sh's `all` rows and #182's stream rows. Without the budget
+# a busy bulk cell starves the protected listener: those rows are
+# counterexamples, which must violate the requirement (BUDGET_NEGATIVES).
+BUDGET_ROWS = {
     **{f'{name}-{b}': f'{args} --budget {b}' for b in ('on', 'off') for name, args in {
         'isolate1': 'isolate --busy 1', 'isolate2': 'isolate --busy 2',
         'reserve-shared': 'reserve --busy 2 --bulk-cell shared',
@@ -142,6 +151,7 @@ BUDGET_ROWS = {  # cell_budget_lane.sh's `all` rows and #182's stream rows
     'reserve-shared-stream': 'reserve --busy 2 --bulk-cell shared --stream 1000',
     'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
 }
+BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
 RETIREMENT = 'idle traffic window refuse delay withhold window_long held held_early held_closed'.split()
 OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
 PLANTS = 'clean truncate wrong-source wrong-recipient duplicate foreign drop-counted prefix-request'.split()
@@ -167,8 +177,9 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_wit
 SUITES = {
     # Planted negatives. A driver that crashes, prints nothing, two rows or a
     # contradicted pass must fail its runner; and a wrong peer observation
-    # must fail its case, for that reason. They run first: without them the
-    # passes below would mean little.
+    # must fail its case, for that reason; and the product with its budget
+    # off must starve the listener the budget protects. They run first:
+    # without them the passes below would mean little.
     'negative_driver_outputs': Suite(
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
@@ -176,7 +187,8 @@ SUITES = {
     'negative_policy_faults': Suite(
         'policy_update.sh', ' '.join(POLICY_FAULTS),
         [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
-         for f, (case, _) in POLICY_FAULTS.items()], adapter='policy_faults', minutes=8),
+         for f, (case, _) in POLICY_FAULTS.items()], adapter='policy_faults', minutes=8, fails=True),
+    'negative_cell_budget_off': budget(BUDGET_NEGATIVES, '@OUT@/judged.jsonl', adapter='counterexamples', minutes=8, fails=True),
     'driver_selftests': Suite(
         '', SELFTESTS, [(d, in_netns(120, '', f'test/wire/{d}.py', '--selftest'), {}) for d in SELFTESTS.split()],
         adapter='status_only', minutes=6),
@@ -263,8 +275,7 @@ SUITES = {
         for o in opts for c in ('check', 'start')), [
         (None, in_netns(90, '', 'test/wire/udp_pktinfo_required.py', '@BIN@'), {})], adapter='pktinfo', ident='id'),
 
-    'cell_budget': appended('cell_budget.sh', [(i, [ROWS, '@BIN@', *a.split(), '--label', i]) for i, a in BUDGET_ROWS.items()],
-                            minutes=15),
+    'cell_budget': budget([i for i in BUDGET_ROWS if i not in BUDGET_NEGATIVES], ROWS, minutes=15),
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', '@OUT@/raw.jsonl', '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], adapter='credit', ident='label', minutes=12),
@@ -325,6 +336,20 @@ def adapt_policy_faults(steps, out):
                       for_the_planted_reason=bool(re.search(reason, said)))
         rows.append(judged(dict(case=st['id'], policy_case=case, said=said[:600], checks=checks), {},
                            0 if all(checks.values()) else 1))
+    return rows
+
+
+def adapt_counterexamples(steps, out):
+    path = out / 'judged.jsonl'
+    got = {r.get('label'): r for r in parsed(path.read_text())} if path.exists() else {}
+    rows = []
+    for st in steps:
+        r = got.get(st['id'], {})
+        checks = dict(one_row=bool(r), counterexample=r.get('role') == 'counterexample',
+                      violated=st['rc'] == r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
+                      for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
+        rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
+                                said=r.get('violations')), {}, 0 if all(checks.values()) else 1))
     return rows
 
 
@@ -421,6 +446,7 @@ def tree_problems():
             got = sp.run([sys.executable, '-IB', str(WIRE / s.lists), '--list'], capture_output=True, text=True)
             if got.returncode != 0:
                 bad.append(f'{s.lists} --list exited {got.returncode}: {got.stderr.strip()[-200:]}')
+                continue
             lost = {r.split('#')[0] for r in s.rows} - set(got.stdout.replace(',', ' ').split())
             bad += [f'suite {name} requires {r}, which {s.lists} does not list' for r in sorted(lost)]
     # The guest is the VM lanes' guest: the same steps, their condition aside.
@@ -576,7 +602,6 @@ def run_suite(name, s, a, work, deadline):
         problems.append(f'left {len(left)} zl4 running')
         for pid in left:
             os.kill(pid, signal.SIGKILL)
-    # A negative's runner fails by design; its adapter judged that.
     rcs = {st['id'] or name: st['rc'] for st in steps}
     return dict(suite=name, seconds=round(time.monotonic() - t0, 1), steps=len(steps), want_steps=len(s.steps), rcs=rcs,
                 problems=problems)
@@ -634,7 +659,7 @@ def suite_problems(lane, name, st, ident):
     s, bad = SUITES[name], list(st['problems'])
     if st['steps'] != st['want_steps']:
         bad.append(f"ran {st['steps']} of {st['want_steps']} steps")
-    if s.adapter != 'policy_faults':
+    if not s.fails:
         bad += [f'{k} exited {rc}' for k, rc in st['rcs'].items() if rc != 0]
     path, rows, seen = lane / name / 'run/rows.jsonl', [], {}
     try:

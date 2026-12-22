@@ -33,7 +33,7 @@ def lane(root):
     with open(d / 'status.jsonl', 'w') as f:
         for name, s in pw.SUITES.items():
             f.write(json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
-                                    rcs={sid or name: int(s.adapter == 'policy_faults') for sid, _, _ in s.steps})) + '\n')
+                                    rcs={sid or name: int(s.fails) for sid, _, _ in s.steps})) + '\n')
             (d / name / 'run').mkdir(parents=True)
             rows = [{s.ident: r, 'label': 'x', s.ident + '_': 0, 'verdict': 'pass', 'checks': {'relayed': True}, 'driver_rc': 0,
                      'kernel': KERNEL, 'boot_id': BOOT, 'identity': {'binary_sha256': SHA}} | {s.ident: r} for r in s.rows]
@@ -125,8 +125,8 @@ CASES = {
     'absent tool': (lambda d: (ident(d, problems=['missing tool: strace']), died(d, 0), (d / 'status.jsonl').unlink()),
                     ['missing tool: strace', 'no readable suite status: FileNotFoundError', 'the lane did not finish: the guest or its script died first']
                     + [f'{n}: 0 runs of this suite, want 1' for n in pw.SUITES]),
-    'guest died': (lambda d: died(d, 30), ['the lane did not finish: the guest or its script died first']
-                   + [f'{n}: 0 runs of this suite, want 1' for n in list(pw.SUITES)[30:]]),
+    'guest died': (lambda d: died(d, ALL - 1), ['the lane did not finish: the guest or its script died first']
+                   + [f'{n}: 0 runs of this suite, want 1' for n in list(pw.SUITES)[ALL - 1:]]),
     'guest never booted': (lambda d: shutil.rmtree(d), ['no identity of the guest: it did not boot, or died at once (FileNotFoundError)']),
     'lab lane': (lambda d: ident(d, lab=['credit', '']), ["the lane's lab is ['credit', ''], not None"]),
     'non-release build': (lambda d: ident(d, version=IDENT['version'] + ' -Dcpu=native'),

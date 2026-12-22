@@ -9,7 +9,8 @@
 #
 # - /tmp is a fresh tmpfs, with a copy of the tests and the binary in it, so
 #   that nothing under test depends on the shared root filesystem;
-# - the traffic-control and link modules are loaded (no driver loads one);
+# - the traffic-control, link and socket-diagnosis modules are loaded (no
+#   driver loads one);
 # - the descriptor and locked-memory limits are a distribution's defaults;
 # - `sudo -n` works. The guest has none: it shares the runner's files but not
 #   their owners, so the runner's setuid sudo is not root's here. In its
@@ -32,8 +33,8 @@ fail() { echo "::error::process-wire $kernel: $*"; exit 1; }
 for tool in install mount modprobe setpriv; do
   command -v "$tool" > /dev/null || fail "missing tool: $tool"
 done
-for module in cls_u32 dummy sch_prio sch_tbf veth; do
-  [ -d "/sys/module/$module" ] || modprobe "$module" || fail "missing kernel module: $module"
+for module in cls_u32 dummy sch_prio sch_tbf tcp_diag udp_diag veth; do
+  modprobe "$module" || fail "missing kernel module: $module"
 done
 
 lane=/run/zl4-process-wire
