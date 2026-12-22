@@ -75,6 +75,7 @@ case's expectation, 2 if a precondition failed (the row is not evidence).
 
 import argparse
 import ctypes
+import errno
 import hashlib
 import json
 import os
@@ -90,7 +91,7 @@ import time
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
-# seccomp user notification, io_uring_enter only
+# seccomp user notification: io_uring_enter, and on request datagram sockets
 # ---------------------------------------------------------------------------
 
 ARCH = {
@@ -98,6 +99,7 @@ ARCH = {
     'x86_64': (0xC000003E, 317),
 }
 NR_IO_URING_ENTER = 426
+NR_SOCKET = {'aarch64': 198, 'x86_64': 41}
 SECCOMP_SET_MODE_FILTER = 1
 SECCOMP_FILTER_FLAG_NEW_LISTENER = 1 << 3
 SECCOMP_RET_ALLOW = 0x7FFF0000
@@ -116,14 +118,23 @@ IOCTL_SEND = _iowr(1, RESP_SIZE)
 libc = ctypes.CDLL(None, use_errno=True)
 
 
-def install_notify_filter():
-    """In the child, before exec: io_uring_enter goes to the supervisor."""
+def install_notify_filter(dgram_sockets=False):
+    """In the child, before exec: io_uring_enter goes to the supervisor, and
+    with `dgram_sockets` so does socket(2) for a datagram socket. A stream
+    socket (a health check's, the stats endpoint's) never does."""
     audit, nr_seccomp = ARCH[platform.machine()]
+    more = [
+        (0x15, 0, 4, NR_SOCKET[platform.machine()]),  # jeq socket ? next : allow
+        (0x20, 0, 0, 24),  # ld the low word of args[1], the type
+        (0x54, 0, 0, 0xF),  # and SOCK_TYPE_MASK
+        (0x15, 0, 1, int(socket.SOCK_DGRAM)),  # jeq ? notify : allow
+    ] if dgram_sockets else []
     ins = [
         (0x20, 0, 0, 4),  # ld arch
-        (0x15, 0, 3, audit),  # jeq audit ? next : allow
+        (0x15, 0, 3 + len(more), audit),  # jeq audit ? next : allow
         (0x20, 0, 0, 0),  # ld nr
-        (0x15, 0, 1, NR_IO_URING_ENTER),
+        (0x15, len(more), 0 if more else 1, NR_IO_URING_ENTER),  # jeq ? notify : next
+        *more,
         (0x06, 0, 0, SECCOMP_RET_USER_NOTIF),
         (0x06, 0, 0, SECCOMP_RET_ALLOW),
     ]
@@ -140,7 +151,7 @@ def install_notify_filter():
 
 
 class Supervisor(threading.Thread):
-    """Answers zl4's io_uring_enter calls: pass, refuse or delay them."""
+    """Answers zl4's notified calls: pass, refuse or delay them."""
 
     def __init__(self, fd):
         super().__init__(daemon=True)
@@ -157,6 +168,12 @@ class Supervisor(threading.Thread):
             self.mode = mode
             self.delay_s = delay_ms / 1000
             self.until = time.monotonic() + window_ms / 1000
+
+    def refusal(self, mode, nr, args):
+        """The errno to answer a call with, or 0 to let it through."""
+        to_submit, min_complete = args[1] & 0xFFFFFFFF, args[2] & 0xFFFFFFFF
+        refuse = mode in ('refuse_all', 'refuse_window') or (mode == 'refuse_submit' and min_complete == 0 and to_submit > 0)
+        return errno.EAGAIN if refuse else 0
 
     def run(self):
         poller = select.poll()
@@ -179,13 +196,12 @@ class Supervisor(threading.Thread):
                 mode, delay = self.mode, self.delay_s
                 if mode == 'refuse_window' and time.monotonic() >= self.until:
                     mode = 'pass'
-            to_submit, min_complete = args[1] & 0xFFFFFFFF, args[2] & 0xFFFFFFFF
-            refuse = mode in ('refuse_all', 'refuse_window') or (mode == 'refuse_submit' and min_complete == 0 and to_submit > 0)
+            err = self.refusal(mode, nr, args)
             if self.mode != 'pass':
                 self.counts['after_switch'] += 1
-            if refuse:
+            if err:
                 self.counts['refused'] += 1
-                resp = struct.pack('=QqiI', nid, 0, -11, 0)  # EAGAIN
+                resp = struct.pack('=QqiI', nid, 0, -err, 0)
             else:
                 if mode == 'delay':
                     self.counts['delayed'] += 1
@@ -325,7 +341,7 @@ def write_config(root, udp, sq, tick_ms=20, drain_ms=300):
     return path
 
 
-def launch(binary, cfg, log, notify):
+def launch(binary, cfg, log, notify, dgram_sockets=False):
     """Fork, optionally install the notify filter, exec zl4. Returns (pid, fd)."""
     parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -336,7 +352,7 @@ def launch(binary, cfg, log, notify):
             os.dup2(out, 1)
             os.dup2(out, 2)
             if notify:
-                fd = install_notify_filter()
+                fd = install_notify_filter(dgram_sockets)
                 socket.send_fds(child_sock, [b'n'], [fd])
                 os.close(fd)
             child_sock.close()
