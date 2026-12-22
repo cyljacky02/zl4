@@ -871,7 +871,7 @@ fn waitsForUs(w: *Worker, ci: u32) bool {
     const c = w.conns.at(ci);
     for (&c.dirs, 0..) |*d, i| {
         if (d.send.status() == .ready) return true;
-        if (d.arm.inFlight() or d.flags.paused or d.flags.eof) continue;
+        if (d.flags.paused or d.flags.eof) continue;
         if (sys.readable(srcFd(c, @intCast(i)))) return true;
     }
     return false;
@@ -1578,9 +1578,8 @@ test "relay: idle_timeout does not end a relay whose peer's bytes or end of stre
         for (bids[0..held]) |bid| t.w.br.release(bid);
         t.w.publishBuffers();
         const rearmed = while (try t.nextSqe()) |s| {
-            if (s.opcode != .TIMEOUT) break s;
+            if (s.opcode == .RECV) break s; // past the ticks' own entries
         } else return error.TestExpectedSubmission;
-        try std.testing.expectEqual(linux.IORING_OP.RECV, rearmed.opcode);
         try std.testing.expectEqual(r.recv(0), rearmed.user_data);
         if (waits == .end) {
             t.complete(r.recv(0), 0, 0);

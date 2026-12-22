@@ -554,8 +554,7 @@ backpressure pauses with zero data loss.
 for that long. Waiting for zl4 is not silence (#185). While every buffer is
 held, or the ring refuses submissions, zl4 reads nothing: a peer's bytes, its
 end of stream or its datagrams stay in the socket. So when the deadline
-passes, a relay whose receive is not in flight asks the kernel whether
-anything is there to read.
+passes, zl4 asks the kernel whether anything is there to read.
 
 - **Nothing is.** The peers are idle, and the relay ends on time, shortage or
   not (`zl4_timeouts`).
@@ -1877,7 +1876,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
 | `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
 | `zl4_timeouts` | TCP relays and UDP sessions ended by `idle_timeout`: their peers were silent for all of it. |
-| `zl4_local_waits` | Idle deadlines that passed while zl4 itself was what the relay or session waited for: something its peer had sent was still unread for want of a buffer, or received and not sent because the ring refused it. The peer is not idle, so the relay is kept (see "Idle timeouts"). A TCP relay counts once per `idle_timeout` it is kept, a UDP session once per wait. Rising means zl4 is short, most often of `buffers`. |
+| `zl4_local_waits` | Idle deadlines that passed while zl4 itself was what the relay or session waited for: something its peer had sent was still unread for want of a buffer, or received and not sent because the ring refused it. The peer is not idle, so the relay is kept (see "Idle timeouts"). A relay counts once per `idle_timeout` it is kept. Rising means zl4 is short, most often of `buffers`. |
 | `zl4_local_wait_closed` | TCP relays ended at such a deadline all the same, because they also held buffers for a peer that had taken none of the bytes for `idle_timeout`. What waited unread was not relayed. Not in `zl4_timeouts`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |

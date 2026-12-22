@@ -107,8 +107,6 @@ pub const Session = struct {
     /// A request has been sent on `fd_up`, so what it receives may be a
     /// reply (`ask`).
     asked: bool = false,
-    /// Its idle deadline found something waiting for zl4 (`onTimeout`).
-    waited: bool = false,
     /// The return receive; rearm.zig says when it is due.
     arm: rearm.Arm = .{},
 
@@ -907,38 +905,35 @@ pub fn retry(w: *Worker, si: u32) void {
 /// `idle_timeout` ends a session whose client and backend are silent, not one
 /// for which something waits until zl4 can read it (#185): a reply ended with
 /// the session is lost, and a client's datagram would open another one, from
-/// another source port. Such a session is looked at every tick, and once
-/// nothing waits any more, one tick later again: what waited is read first,
-/// and starts the clock again like any datagram. So does one that zl4 sheds:
-/// its peer was not silent.
+/// another source port. What waits has been sent, so it starts the clock
+/// again, as it will once more when it is read. So does a datagram that zl4
+/// sheds: its peer was not silent.
 pub fn onTimeout(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     const lc = w.listeners[s.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
-    const idle = w.now -| s.last_ms;
-    const over = idle >= lc.idle_timeout_ms;
-    const waits = over and waitsForUs(w, s);
-    if (over and !waits and !s.waited) {
-        w.stats.timeouts.inc();
-        return closeSession(w, si);
+    if (w.now -| s.last_ms >= lc.idle_timeout_ms) {
+        if (!waitsForUs(w, s)) {
+            w.stats.timeouts.inc();
+            return closeSession(w, si);
+        }
+        w.stats.local_waits.inc();
+        s.last_ms = w.now;
     }
-    if (waits and !s.waited) w.stats.local_waits.inc();
-    s.waited = waits;
     // A return receive a full submission queue left unarmed is armed
     // again here; one parked for buffers waits for their flush.
     armUpstreamRecv(w, si);
-    w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms -| idle);
+    w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms - (w.now -| s.last_ms));
 }
 
 /// Whether something waits for zl4 that may be this session's: a reply on its
 /// own socket, or a datagram on its listener's, whose sender nobody knows
-/// before it is read. Only while the receive that would read it is not in
-/// flight, so a listener that is merely busy keeps no idle session.
+/// before it is read. The listener's counts only while the receive that would
+/// read it is not in flight, so one that is merely busy keeps no idle session.
 fn waitsForUs(w: *Worker, s: *const Session) bool {
     const l = &w.listeners[s.lid];
-    return (!s.arm.inFlight() and sys.readable(s.fd_up)) or
-        (!l.arm.inFlight() and sys.readable(l.fd));
+    return sys.readable(s.fd_up) or (!l.arm.inFlight() and sys.readable(l.fd));
 }
 
 // ---------------------------------------------------------------------------
@@ -1507,7 +1502,8 @@ fn waitsPastIdle(r: *Relay, waiting: Waiting) !void {
     const kept: u32 = @intFromBool(waiting != .nothing);
     try std.testing.expectEqual(kept, w.sessions.live);
     try std.testing.expectEqual(@as(u64, 1 - kept), r.stats.timeouts.get());
-    try std.testing.expectEqual(@as(u64, kept), r.stats.local_waits.get());
+    // Kept once an idle_timeout: 600 ms, looked at on ticks of 250.
+    try std.testing.expect((r.stats.local_waits.get() > 0) == (kept == 1));
     if (waiting == .nothing) return;
 
     // The buffers come back, and what waited passes on the same session.

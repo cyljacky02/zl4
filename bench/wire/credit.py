@@ -851,10 +851,10 @@ def run_outlast():
         rule('outlast.waiters_idle_out_on_time_afterwards', on_time(age, 15), f'{age} ms after what waited, idle_timeout {IDLE_MS}')
     final = metrics(STRAND_KEYS, IDLE_KEYS)
     moved = {k: (final[k] - before[k]) if final[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
-    # Four flows went silent, two of them after the wait. Kept meanwhile: each
-    # session once, the relay once an idle_timeout.
+    # Four flows went silent, two of them after the wait. Three were kept
+    # meanwhile, each once an idle_timeout.
     rule('outlast.counted_apart', moved['timeouts'] == 4 and moved['local_wait_closed'] == 0 and
-         moved['local_waits'] in ((4, 5, 6) if pressed else (0,)), f'counted {moved}')
+         (moved['local_waits'] or 0) >= (6 if pressed else 0) and (pressed or moved['local_waits'] == 0), f'counted {moved}')
     row['final'] = final
     rule('no_unexpected_counters', not any(final[k] for k in ('bufs_held', 'udp_dropped', 'io_errors', 'cq_overflow', 'sq_full',
                                                               'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
