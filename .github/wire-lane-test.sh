@@ -23,3 +23,12 @@ if [ -e evidence/6.12.115/SHA256SUMS ]; then
   echo '::error::failed attempt left a usable seal over an earlier success'; exit 1
 fi
 echo 'ok   failed attempt left previous evidence intact but unsealed'
+
+# A name the producer has no case for runs nothing, rather than another case
+# under that name. The gate requires the manifest to name exactly its cases.
+if python3 "$here/wire_case.py" /bin/false udp no-such-case 1 0123456789abcdef0123456789abcdef01234567 \
+    unknown.log > log 2>&1 || [ "$(cat log)" != 'wire_case.py: no case udp/no-such-case' ] || [ -e unknown.log ]; then
+  cat log
+  echo '::error::the producer ran a case it does not have'; exit 1
+fi
+echo 'ok   a case the producer does not have is refused'

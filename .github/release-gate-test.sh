@@ -6,6 +6,9 @@
 # fixtures are synthetic: they check what the gate accepts and rejects, not the
 # proxy. The live Process / Wire receipt is produced by .github/wire-lane.sh
 # (#192). The canary has a deliberately wrong expectation and must fail alone.
+#
+# The fixtures spell out the lanes and cases the gate requires, rather than
+# read them from where it does: dropping one from the policy fails here.
 set -euo pipefail
 export LC_ALL=C
 
@@ -17,8 +20,9 @@ failed="$work/failed"
 
 rev=0123456789abcdef0123456789abcdef01234567
 version=1.0.0-beta.1
-kernel=6.12.115+deb13.1-cloud-arm64
-boot=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+# The records of a lane in the gate's order, which is by file name.
+records='control.planted-absent-workload control.planted-altered-payload control.planted-missing-pressure
+control.planted-wrong-recipient tcp.bytes-and-eof udp.established-under-port-exhaustion udp.exact-recipient'
 
 # A candidate: an ELF header for aarch64 (e_machine 0xb7) or x86_64 (0x3e),
 # then bytes that make its digest its own.
@@ -30,15 +34,25 @@ manifest() {
   printf '%s\n' '# synthetic lab manifest' \
     "target	aarch64	 -Dtarget=aarch64-linux.5.10...7.2-musl" \
     'lane	6.12.115' \
+    'lane	6.18.60' \
     'case	udp	exact-recipient	PASS' \
     'case	tcp	bytes-and-eof	PASS' \
-    'case	control	planted-wrong-recipient	FAIL wrong-recipient'
+    'case	udp	established-under-port-exhaustion	PASS' \
+    'case	control	planted-wrong-recipient	FAIL wrong-recipient' \
+    'case	control	planted-altered-payload	FAIL altered-payload' \
+    'case	control	planted-missing-pressure	FAIL missing-pressure' \
+    'case	control	planted-absent-workload	FAIL absent-workload'
 }
 
 live="$here/../docs/research/data/2026-12-20-release-gate"
 # Use the peer observations from a real good attempt, not an invented summary.
-attempt() { # file, suite, case, outcome line, sha
-  local file=$1 suite=$2 case=$3 outcome=$4 sha=$5
+attempt() { # file in its lane's directory, suite, case, outcome line, sha
+  local file=$1 suite=$2 case=$3 outcome=$4 sha=$5 kernel boot
+  case $file in
+    */6.12.115/*) kernel=6.12.115+deb13.1-cloud-arm64 boot=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b ;;
+    */6.18.60/*) kernel=6.18.60-061860-generic boot=ee87f85e-cbb3-4693-b763-9cfcd5366afc ;;
+    *) echo "attempt: no lane in $file" >&2; return 1 ;;
+  esac
   {
     echo 'zl4-wire-attempt 1'
     echo "suite $suite"
@@ -63,16 +77,52 @@ seal() { # lane directory: SHA256SUMS over every attempt, written last
 
 # A known good receipt for the synthetic manifest and candidate.
 good() { # root
-  local root=$1 sha lane
-  mkdir -p "$root/evidence/6.12.115"
+  local root=$1 sha lane record case outcome
+  mkdir -p "$root/evidence"
   manifest > "$root/manifest.tsv"
   candidate "$root/zl4" b7 good
   sha=$(sha256sum "$root/zl4" | cut -d' ' -f1)
-  lane="$root/evidence/6.12.115"
-  attempt "$lane/udp.exact-recipient.1.log" udp exact-recipient PASS "$sha"
-  attempt "$lane/tcp.bytes-and-eof.1.log" tcp bytes-and-eof PASS "$sha"
-  attempt "$lane/control.planted-wrong-recipient.1.log" control planted-wrong-recipient 'FAIL wrong-recipient' "$sha"
-  seal "$lane"
+  for lane in "$root/evidence/6.12.115" "$root/evidence/6.18.60"; do
+    mkdir "$lane"
+    for record in $records; do
+      case=${record#*.} outcome=PASS
+      case $case in planted-*) outcome="FAIL ${case#planted-}" ;; esac
+      attempt "$lane/$record.1.log" "${record%%.*}" "$case" "$outcome" "$sha"
+    done
+    seal "$lane"
+  done
+}
+
+# For a mutation: these cases leave the manifest and every lane's evidence
+# together, resealed, so that what remains is consistent and passes.
+drop() { # <suite>.<case>...
+  local record lane
+  for record; do
+    grep -v "^case	${record%%.*}	${record#*.}	" manifest.tsv > m
+    mv m manifest.tsv
+    for lane in evidence/*; do rm "$lane/$record".*.log; done
+  done
+  for lane in evidence/*; do seal "$lane"; done
+}
+
+# For a mutation: the wrong-recipient control becomes another case, in the
+# manifest and in every lane's evidence.
+refile() { # suite, case, outcome
+  local lane was=control.planted-wrong-recipient
+  sed -i "s/^case	${was/./	}	.*/case	$1	$2	$3/" manifest.tsv
+  for lane in evidence/*; do
+    sed -i "s/^suite .*/suite $1/; s/^case .*/case $2/; s/^outcome .*/outcome $3/" "$lane/$was.1.log"
+    mv "$lane/$was.1.log" "$lane/$1.$2.1.log"
+    seal "$lane"
+  done
+}
+
+# For a mutation: run this case with its own copy of the gate and of the two
+# files it reads the required coverage from, to edit.
+own_gate() {
+  mkdir -p .github/workflows
+  cp "$here/release-gate.py" "$here/wire_case.py" .github/
+  cp "$here/workflows/test.yml" .github/workflows/
 }
 
 report() { # name, problems
@@ -80,13 +130,14 @@ report() { # name, problems
 }
 
 # name, expected exit, the ::error:: lines exactly (newline-separated; {lane}
-# is the lane directory), then a mutation script run in the case root.
+# is the first lane's directory), then a mutation script run in the case root.
 case_() {
-  local name=$1 want=$2 errors=$3 mutate=$4 root="$work/$1" got=0 problem=''
+  local name=$1 want=$2 errors=$3 mutate=$4 root="$work/$1" got=0 problem='' gate="$here/release-gate.py"
   mkdir -p "$root"
   good "$root"
   (cd "$root" && lane="$root/evidence/6.12.115" sha=$(sha256sum zl4 | cut -d' ' -f1) && eval "$mutate")
-  python3 "$here/release-gate.py" "$root/manifest.tsv" "$root/zl4" "$rev" "$version" "$root/evidence" \
+  if [ -d "$root/.github" ]; then gate="$root/.github/release-gate.py"; fi
+  python3 "$gate" "$root/manifest.tsv" "$root/zl4" "$rev" "$version" "$root/evidence" \
     > "$root/out.txt" 2>&1 || got=$?
   [ "$got" = "$want" ] || problem="exit $got, wanted $want"
   errors=${errors//\{lane\}/$root/evidence/6.12.115}
@@ -98,17 +149,17 @@ case_() {
   report "$name" "$problem" "$root/out.txt"
 }
 
-case_ reversed-product-policy 1 '::error::malformed manifest row 4: case	udp	exact-recipient	FAIL wrong-recipient' \
-  'sed -i "4s/PASS/FAIL wrong-recipient/" manifest.tsv; sed -i "s/^outcome PASS/outcome FAIL wrong-recipient/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
-case_ reversed-control-policy 1 '::error::malformed manifest row 6: case	control	planted-wrong-recipient	PASS' \
-  'sed -i "6s/FAIL wrong-recipient/PASS/" manifest.tsv; sed -i "s/^outcome FAIL wrong-recipient/outcome PASS/" "$lane/control.planted-wrong-recipient.1.log"; seal "$lane"'
+case_ reversed-product-policy 1 '::error::malformed manifest row 5: case	udp	exact-recipient	FAIL wrong-recipient' \
+  'sed -i "5s/PASS/FAIL wrong-recipient/" manifest.tsv; sed -i "s/^outcome PASS/outcome FAIL wrong-recipient/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ reversed-control-policy 1 '::error::malformed manifest row 8: case	control	planted-wrong-recipient	PASS' \
+  'sed -i "8s/FAIL wrong-recipient/PASS/" manifest.tsv; sed -i "s/^outcome FAIL wrong-recipient/outcome PASS/" "$lane/control.planted-wrong-recipient.1.log"; seal "$lane"'
 case_ known-good 0 '' ':'
 case_ negative-counter 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: observations do not establish PASS' \
   'sed -i "s/metric zl4_udp_packets_up 16/metric zl4_udp_packets_up -1/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
 case_ pressure-not-established 1 \
   '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: observations do not establish PASS' \
-  'printf "case\tudp\testablished-under-port-exhaustion\tPASS\n" >> manifest.tsv; attempt "$lane/udp.established-under-port-exhaustion.1.log" udp established-under-port-exhaustion PASS "$sha"; sed -i "s/probe=EAGAIN/probe=EPERM/" "$lane/udp.established-under-port-exhaustion.1.log"; seal "$lane"'
+  'sed -i "s/probe=EAGAIN/probe=EPERM/" "$lane/udp.established-under-port-exhaustion.1.log"; seal "$lane"'
 case_ ambiguous-policy 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: malformed runtime policy' \
   'sed -i "s/uid=501/uid=0 uid=501/" "$lane/udp.exact-recipient.1.log"; seal "$lane"'
@@ -136,8 +187,8 @@ case_ wrong-recipient-outcome 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: FAIL wrong-recipient, expected PASS' \
   'attempt "$lane/udp.exact-recipient.1.log" udp exact-recipient "FAIL wrong-recipient" "$sha"; seal "$lane"'
 
-# Correct aggregate counts, wrong identities: three attempts, as the manifest
-# has three cases, but one names a case the manifest does not.
+# Correct aggregate counts, wrong identities: as many attempts as the manifest
+# has cases, but one names a case the manifest does not.
 case_ renamed-case-same-count 1 \
   '::error::6.12.115 tcp/bytes-only attempt 1: the manifest names no case tcp/bytes-only
 ::error::6.12.115 tcp/bytes-and-eof: no attempt' \
@@ -151,9 +202,79 @@ case_ duplicated-case 1 \
 case_ duplicated-manifest-case 1 '::error::the manifest names case udp/exact-recipient twice' \
   'printf "case\tudp\texact-recipient\tPASS\n" >> manifest.tsv'
 case_ missing-lane 1 '::error::6.18.60: no evidence for this lane' \
-  'printf "lane\t6.18.60\n" >> manifest.tsv'
-case_ extra-lane 1 '::error::the evidence holds a lane the manifest does not name: 6.18.60' \
-  'cp -r evidence/6.12.115 evidence/6.18.60'
+  'rm -r evidence/6.18.60'
+case_ extra-lane 1 '::error::the evidence holds a lane the manifest does not name: 6.18.68' \
+  'cp -r evidence/6.12.115 evidence/6.18.68'
+
+# What a release requires is not the manifest's to decide: each of these
+# receipts is complete and passes by the rows its manifest has left.
+for control in wrong-recipient altered-payload missing-pressure absent-workload; do
+  case_ "dropped-control-$control" 1 \
+    "::error::the manifest does not name the required case control/planted-$control" \
+    "drop control.planted-$control"
+done
+case_ dropped-controls 1 \
+  '::error::the manifest does not name the required case control/planted-absent-workload
+::error::the manifest does not name the required case control/planted-altered-payload
+::error::the manifest does not name the required case control/planted-missing-pressure
+::error::the manifest does not name the required case control/planted-wrong-recipient' \
+  'drop control.planted-absent-workload control.planted-altered-payload control.planted-missing-pressure control.planted-wrong-recipient'
+case_ dropped-suite-tcp 1 \
+  '::error::the manifest names no case of the required suite tcp
+::error::the manifest does not name the required case tcp/bytes-and-eof' \
+  'drop tcp.bytes-and-eof'
+case_ dropped-suite-udp 1 \
+  '::error::the manifest names no case of the required suite udp
+::error::the manifest does not name the required case udp/established-under-port-exhaustion
+::error::the manifest does not name the required case udp/exact-recipient' \
+  'drop udp.exact-recipient udp.established-under-port-exhaustion'
+case_ dropped-case 1 \
+  '::error::the manifest does not name the required case udp/established-under-port-exhaustion' \
+  'drop udp.established-under-port-exhaustion'
+case_ dropped-lane 1 '::error::the manifest does not name the required kernel lane 6.18.60' \
+  'sed -i "/^lane	6.18.60$/d" manifest.tsv; rm -r evidence/6.18.60'
+case_ substituted-lane 1 \
+  '::error::the manifest does not name the required kernel lane 6.18.60
+::error::the manifest names lane 6.18.68, which test.yml does not boot' \
+  'sed -i "s/^lane	6.18.60$/lane	6.18.68/" manifest.tsv; mv evidence/6.18.60 evidence/6.18.68
+   sed -i "s/^kernel .*/kernel 6.18.68-061868-generic/" evidence/6.18.68/*.log; seal evidence/6.18.68'
+# As many rows and attempts, one control under another name or in another suite.
+case_ renamed-control 1 \
+  '::error::the manifest does not name the required case control/planted-wrong-recipient
+::error::the manifest names control/planted-duplicate, which wire_case.py does not run
+::error::6.12.115 control/planted-duplicate attempt 1: observations do not establish FAIL duplicate
+::error::6.18.60 control/planted-duplicate attempt 1: observations do not establish FAIL duplicate' \
+  'refile control planted-duplicate "FAIL duplicate"'
+case_ reclassified-control 1 \
+  '::error::the manifest does not name the required case control/planted-wrong-recipient
+::error::the manifest names udp/planted-wrong-recipient, which wire_case.py does not run
+::error::6.12.115 udp/planted-wrong-recipient attempt 1: observations do not establish PASS
+::error::6.18.60 udp/planted-wrong-recipient attempt 1: observations do not establish PASS' \
+  'refile udp planted-wrong-recipient PASS'
+
+# Nor is it any other one file's: an edit to the workflow's kernels or to the
+# producer's cases that the manifest does not share fails, and the suites and
+# controls the gate names stay required when both others drop them.
+case_ own-gate-known-good 0 '' own_gate
+case_ workflow-drops-lane 1 '::error::the manifest names lane 6.18.60, which test.yml does not boot' \
+  'own_gate; sed -i "s/kernel: \[runner, 6.12.115, 6.18.60\]/kernel: [runner, 6.12.115]/" .github/workflows/test.yml'
+case_ workflow-kernels-unreadable 1 \
+  "::error::test.yml's kernel matrix could not be read: $work/workflow-kernels-unreadable/.github/workflows/test.yml" \
+  'own_gate; sed -i "s/kernel: \[runner, 6.12.115, 6.18.60\]/kernel: \${{ fromJSON(inputs.kernels) }}/" .github/workflows/test.yml'
+case_ workflow-missing 1 \
+  "::error::test.yml could not be read: $work/workflow-missing/.github/workflows/test.yml: No such file or directory" \
+  'own_gate; rm .github/workflows/test.yml'
+case_ producer-drops-control 1 \
+  '::error::the manifest names control/planted-altered-payload, which wire_case.py does not run' \
+  'own_gate; sed -i "/^ *\"control\/planted-altered-payload\",$/d" .github/wire_case.py'
+case_ producer-cases-unreadable 1 \
+  "::error::wire_case.py's cases could not be read: $work/producer-cases-unreadable/.github/wire_case.py" \
+  'own_gate; sed -i "s/^CASES = /ALL = /" .github/wire_case.py'
+case_ control-dropped-twice 1 \
+  '::error::the manifest does not name the required case control/planted-altered-payload' \
+  'own_gate; sed -i "/^ *\"control\/planted-altered-payload\",$/d" .github/wire_case.py; drop control.planted-altered-payload'
+case_ suite-dropped-twice 1 '::error::the manifest names no case of the required suite tcp' \
+  'own_gate; sed -i "/^ *\"tcp\/bytes-and-eof\",$/d" .github/wire_case.py; drop tcp.bytes-and-eof'
 # Every retained attempt counts: a pass on retry does not hide a failure.
 case_ failed-retry-retained 1 \
   '::error::6.12.115 udp/exact-recipient attempt 2: FAIL missing-reply, expected PASS' \
@@ -185,7 +306,7 @@ case_ unreadable-manifest 1 "::error::the manifest could not be read: $work/unre
   'rm manifest.tsv; mkdir manifest.tsv'
 case_ truncated-manifest 1 "::error::the manifest's last row is cut off: $work/truncated-manifest/manifest.tsv" \
   'printf "case\tudp\textra\tPASS" >> manifest.tsv'
-case_ malformed-manifest 1 '::error::malformed manifest row 7: case	udp	new	MAYBE' \
+case_ malformed-manifest 1 '::error::malformed manifest row 12: case	udp	new	MAYBE' \
   'printf "case\tudp\tnew\tMAYBE\n" >> manifest.tsv'
 # Build and boot identity: the binary, its identity, the architecture, the
 # kernel and the boot of every attempt.
@@ -193,9 +314,8 @@ case_ stale-binary 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: ran binary 0000000000000000000000000000000000000000000000000000000000000000, not the candidate {sha}' \
   'attempt "$lane/udp.exact-recipient.1.log" udp exact-recipient PASS 0000000000000000000000000000000000000000000000000000000000000000; seal "$lane"'
 case_ rebuilt-candidate 1 \
-  '::error::6.12.115 control/planted-wrong-recipient attempt 1: ran binary {old}, not the candidate {sha}
-::error::6.12.115 tcp/bytes-and-eof attempt 1: ran binary {old}, not the candidate {sha}
-::error::6.12.115 udp/exact-recipient attempt 1: ran binary {old}, not the candidate {sha}' \
+  "$(for l in 6.12.115 6.18.60; do for r in $records; do
+       echo "::error::$l ${r/./\/} attempt 1: ran binary {old}, not the candidate {sha}"; done; done)" \
   'candidate zl4 b7 rebuilt'
 case_ x86_64-candidate 1 "::error::the candidate is built for x86_64, not the manifest's aarch64" \
   'candidate zl4 3e good'
@@ -223,7 +343,7 @@ historical() {
   python3 "$here/release-gate.py" "$root/manifest.tsv" "$root/zl4" fedcba9876543210fedcba9876543210fedcba98 \
     "$version" "$root/evidence" > "$root/out.txt" 2>&1 || got=$?
   [ "$got" = 1 ] || problem="exit $got, wanted 1"
-  [ "$(grep -c "ran revision $rev, not fedcba98" "$root/out.txt")" = 3 ] || problem="$problem not every attempt rejected for its revision"
+  [ "$(grep -c "ran revision $rev, not fedcba98" "$root/out.txt")" = 14 ] || problem="$problem not every attempt rejected for its revision"
   report historical-receipt "$problem" "$root/out.txt"
 }
 historical
@@ -249,8 +369,11 @@ captured() { # name, evidence, then the lines the output must hold exactly
     || problem="$problem not every attempt rejected for its binary"
   report "$name" "$problem" "$root/out.txt"
 }
-captured captured-live-receipt "$live/live/evidence" ''
-captured captured-defective-binary "$live/live/neg-mutant" \
+# Its lab manifest names the one kernel that guest boots, so it could not
+# qualify a release of its own binary either.
+one_lane='::error::the manifest does not name the required kernel lane 6.18.60'
+captured captured-live-receipt "$live/live/evidence" "$one_lane"
+captured captured-defective-binary "$live/live/neg-mutant" "$one_lane" \
   '::error::6.12.115 control/planted-missing-pressure attempt 1: observations do not establish FAIL missing-pressure' \
   '::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient' \
   '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS' \

@@ -33,8 +33,10 @@ jobs:
         # runner: whatever ubuntu-24.04 boots (7.0.0-1017-azure on
         # 2026-11-01). The others are kernel.org versions booted in a guest:
         # the kernel floor at the 6.12 line's latest stable sublevel, and the
-        # recommended kernel. A bump is a one-line change here; the per-line
-        # skip allowances are in .github/expected-skips.tsv.
+        # recommended kernel. A bump changes the lanes here, in
+        # .github/release-evidence.tsv and in the release gate's fixtures,
+        # or the gate fails; keep the list on one line, which the gate reads.
+        # The per-line skip allowances are in .github/expected-skips.tsv.
         kernel: [runner, 6.12.115, 6.18.60]
         optimize: [debug, fast]
         include:

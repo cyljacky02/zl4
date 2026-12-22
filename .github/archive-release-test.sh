@@ -7,8 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-mkdir .github zig-out zig-out/bin evidence
-cp "$here"/{release-gate.py,release-evidence.tsv,archive-release.sh} .github/
+mkdir .github .github/workflows zig-out zig-out/bin evidence
+cp "$here"/{release-gate.py,release-evidence.tsv,wire_case.py,archive-release.sh} .github/
+cp "$here/workflows/test.yml" .github/workflows/
 export VERSION=0.0.0-fixture NAME=fixture NOTES=notes
 touch LICENSE README.md zl4.conf.example notes
 git init -q
