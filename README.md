@@ -570,6 +570,15 @@ kernel was already delivering, on another CPU, when the socket was connected
 late one to the port's earlier user that arrives after the request, which
 nothing on the socket can tell apart.
 
+This is a limit, not a guarantee. The sender of the second kind needs no
+forged address: when the kernel took its datagram the socket had no peer yet.
+A third program that did nothing but send to the only free port got at most
+one datagram in 200 flows through to a client as a reply (Linux 6.12.115 and
+6.18.68, loopback); plain sockets that make the same calls met one in up to 5
+flows in 100, and the acceptance test allows zl4 1 in 40. Where a client must
+not act on such a datagram, its protocol has to recognise its own replies, as
+DNS does by transaction ID and QUIC by connection ID.
+
 **New flows wait for ports; established ones do not wait for new flows.** The
 kernel picks a new upstream socket's port by searching its table of bound
 sockets inside the worker's own `connect`. With most of the automatic range

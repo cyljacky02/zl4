@@ -20,9 +20,9 @@ Run it through udp_early_datagram.sh: a fresh network namespace with only
                can reach the socket after the request was sent, and nothing
                in userspace can tell: with plain sockets, this flood and the
                same steps, up to 5 flows in 100 met one, each stamped by the
-               kernel before the connect returned. So the case allows 1
-               flow in 20. The release before the look relayed more strays
-               than it opened flows.
+               kernel before the connect returned. zl4 met one in at most 1
+               flow in 200 so far, and the case allows 1 in 40. The release
+               before the look relayed more strays than it opened flows.
   connected    strace holds the worker at the return of its connect while the
                backend sends three datagrams, the second one empty
   submitted    the same, held at the entry of io_uring_enter: the flow is
@@ -291,7 +291,7 @@ def stranger_case(a, row, check):
                sessions=m['udp_sessions_opened'])
     require(m['udp_sessions_opened'] >= 100 and opened >= 100, f'enough flows were opened: {opened}')
     require(strays + acc['rejected'].get('early', 0) > 0, 'the third program got in at least once')
-    check('the third program reaches the client in at most 1 flow of 20', strays <= opened / 20 and other == 0,
+    check('the third program reaches the client in at most 1 flow of 40', strays <= opened / 40 and other == 0,
           strays=strays, other=other, opened=opened)
     check('what it got in is counted as early', acc['rejected'].get('early', 0) >= 1 and set(acc['rejected']) <= {'early', 'closing'},
           rejected=acc['rejected'])
