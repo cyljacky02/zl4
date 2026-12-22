@@ -76,9 +76,20 @@ is refused too, with exit status 1, a line naming its endpoint, the port and
 the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
 port, is another claim. A freed claim does not prove the old sockets have
 left the kernel, so a start also checks that a plain bind of each endpoint is
-not refused with `ADDRINUSE`, and refuses if a socket is still bound there. To
-replace a run, stop it, see it exit, and start the new one; there is no
-overlapping handover.
+not refused with `ADDRINUSE`. The kernel can release a run's sockets some
+milliseconds after the run has exited, because an io_uring is torn down
+asynchronously. A start that finds one still bound therefore holds its claims
+and asks again until `start_wait` is spent (1 s by default, at most 10 s, 0 for
+no wait), then refuses with exit status 1 (`EndpointStillBound`). It says once
+that it waited, for what and how long. It waits for sockets alone: a claim held
+by a run that is alive (`EndpointClaimed`), a policy socket path that exists
+and every other obstacle refuse the start at once. To replace a run, stop it,
+see it exit, and start the new one; there is no overlapping handover.
+
+The default comes from the lag as measured (ADR-0008): at most 12.4 ms with one
+accept pending and 44 ms with 8,000 relays open, growing with the operations in
+flight. What the wait costs is that a port held by a program that takes no
+claim is reported `start_wait` later. The wait cannot tell the two apart.
 
 The claim coordinates zl4 runs and nothing else. It does not stop another
 program binding the port: one of the same user can still join zl4's group
@@ -368,7 +379,9 @@ thread that finds the drain flag free writes kept lines out. Neither is
 touched per connection unless that connection logs a line. The upstream
 tuning flags (see [Required facilities at startup](#required-facilities-at-startup-177); two per
 upstream kernel option) are read when a worker opens an upstream socket
-and written the first time a deviation is met.
+and written the first time a deviation is met. The stop's deadline
+(`src/stop_deadline.zig`, #191) is one word, the time the stop was first
+asked for, written once by whichever thread sees the request first.
 
 Besides the shared state above, the process-wide structure the data path
 touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
@@ -991,8 +1004,9 @@ points at it.
 
 ### Graceful shutdown
 
-On `SIGTERM`/`SIGINT`/`SIGQUIT` (delivered via `signalfd` to the main thread,
-with the signal blocked in every other thread so only one observes it):
+On `SIGTERM`/`SIGINT`/`SIGQUIT` (read through a `signalfd` by the main thread,
+the only one that acts on it; the others let the signal in only to start the
+stop's deadline, below, and pass it on):
 
 1. Listening sockets are shut down and closed. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
@@ -1015,9 +1029,44 @@ with the signal blocked in every other thread so only one observes it):
    WorkerUnsettled`) instead of reporting a clean stop (#189).
    This grace is worker-local: the worker checks it only when it observes
    the stop and returns from its own system calls. A worker blocked inside
-   one never reaches it, so it does not bound how long the process takes to
-   stop; a process-wide bound is #191. The 2 s value is a candidate awaiting
-   owner review, not a settled policy.
+   one never reaches it; what bounds the process then is `stop_timeout`,
+   below. The 2 s value is a candidate awaiting owner review, not a settled
+   policy.
+
+**`stop_timeout`** bounds the whole stop (#191): the time from the first stop
+request, a signal or a failure inside zl4 such as an unusable ring, to the end
+of the process, whatever zl4's own threads do. It covers the drain, the grace,
+the health and stats threads, and a stop that arrives while the start is still
+staging its workers. The default is `drain_timeout` + 5 s, a proposal awaiting
+the owner's confirmation: it cuts only what is already past the drain and the
+2 s grace. The plan refuses a `stop_timeout` that does not leave 500 ms past
+`drain_timeout`, for `-t` and a start alike.
+
+Two kernel timers hold it, armed together by whichever thread first sees the
+request, once: a later signal neither shortens nor extends the stop.
+
+- 250 ms before `stop_timeout`, main, wherever it waits, cuts the stop: it
+  removes the run's policy socket path, writes one `[error] stop cut at its
+  deadline` line and exits with status 3. The line names the thread main waited
+  for and the TCP connections, UDP sessions and datagrams still held by the
+  workers' last counts. They are lost: connections are closed by the kernel and
+  unsent data is dropped. What a peer received is not known to zl4.
+- At `stop_timeout` the kernel kills the process (`SIGKILL`, so the wait status
+  is signal 9, or 137 from a shell). This is what is left when main itself is
+  stopped or asleep in a system call. Nothing is logged after `shutting down`,
+  if that, and the policy socket path stays: the next start refuses it until
+  someone removes it. The same status is what an operator's `kill -9` or the
+  OOM killer leaves.
+
+The end of the process is not proof of a delivery or of a free port (see
+`start_wait` in *Build*). Nor can anything inside a process bound every stop:
+if all of its threads were stopped or frozen (`SIGSTOP`, a frozen cgroup)
+before the request, none sees it; a thread in uninterruptible sleep dies only
+when it wakes; a core dump being written is not covered; and a debugger that
+does not reap a thread it traces keeps the process from being reaped. Keep the
+service manager's own limit (`TimeoutStopSec=`, 90 s by default) above
+`stop_timeout` for those. Where it is shorter, 10 s for `docker stop`, it is
+what ends the stop, with signal 9: raise it, or lower `drain_timeout`.
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
@@ -1080,12 +1129,20 @@ its own for that.
 | Status | Meaning | A supervisor should |
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
-| 1 | The start was refused (kernel, io_uring policy, endpoint claim, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
+| 1 | The start was refused (kernel, io_uring policy, endpoint claim, a socket still bound after `start_wait`, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
+| 3 | A stop had not settled 250 ms before `stop_timeout` and main cut it; the log's `stop cut at its deadline` line says what it waited for and what was held. | treat the stop as failed: work was cut. A new start needs nothing cleaned up |
+| signal 9 (137) | Not zl4's own exit. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
+
+Status 0 after a stop means everything settled: every connection finished or
+was closed at `drain_timeout`, which the log counts (`drain deadline reached,
+closing N connections`), and every kernel operation posted its completion. It
+does not mean every connection finished by itself.
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
 drain as for a signal, and the process then exits 1, not 0. Under systemd that
-is `Restart=on-failure` with `RestartPreventExitStatus=2`.
+is `Restart=on-failure` with `RestartPreventExitStatus=2`. If another thread
+never returns, `stop_timeout` ends that stop too, with status 3 or signal 9.
 
 ### Required facilities at startup (#177)
 
@@ -1093,7 +1150,8 @@ What the configuration asks for must work before zl4 serves, or the start is
 refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
-- the stop signals (`signalfd`, and the poll that waits for them);
+- the stop signals (`signalfd`, and the poll that waits for them) and the
+  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of
@@ -1176,9 +1234,14 @@ said apart:
 - **Failed after serving**, status 1: `fatal: <reason>` and `failed after
   serving`, for example a worker's unusable ring.
 
+A stop at any of these points that has not settled in time ends at
+`stop_timeout` instead (status 3 or signal 9, above); one cut before serving
+says `Nothing was served`.
+
 These receipts are written at every `log` level, `log err` included, and so
-are `shutting down`, each `worker N: listeners withdrawn`, `partial start`
-and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
+are `shutting down`, each worker's `draining`, `listeners withdrawn` and
+`drain deadline reached` lines, `stop cut at its deadline`, `start waited`,
+`partial start` and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
 larger than setsockopt's int is asked as 2147483647 and said so; if the
 kernel then refuses it, the line names both the configured value and the
 2147483647 refused). Receipts
@@ -1713,6 +1776,7 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 | `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
 | `src/claim.zig` | Endpoint claims taken before any public bind, and what they do not protect |
 | `src/inherit.zig` | Listening sockets borrowed from the parent (`LISTEN_FDS`), and what borrowing is not |
+| `src/stop_deadline.zig` | `stop_timeout`: the kernel timers that end a stop, and main's receipt of a cut |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |
