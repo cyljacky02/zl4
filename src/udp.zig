@@ -277,7 +277,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     if (cqe.res <= 0) {
         if (cqe.res < 0) w.stats.udp(.up).receiveError(cqe.err());
         if (cqe.res < 0) switch (cqe.err()) {
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             else => w.stats.io_errors.inc(),
         };
         return;
@@ -776,7 +776,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             // ECONNREFUSED on a connected UDP socket means an ICMP port
             // unreachable came back: the backend is not listening.
             .CONNREFUSED => {

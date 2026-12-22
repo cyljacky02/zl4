@@ -585,7 +585,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             else => |e| {
                 sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();

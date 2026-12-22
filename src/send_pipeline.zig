@@ -547,7 +547,11 @@ pub const SendPipeline = struct {
             // else re-kicks a direction whose send just vanished — without
             // this the relay stalls until an unrelated completion or the
             // idle reap (#30).
-            .INTR => return .retry,
+            //
+            // EAGAIN is the same (#185): io_uring polls a full socket for a
+            // request 128 times at most, and then lets a kernel worker try
+            // once, whose EAGAIN is final. Sent again, it is polled for anew.
+            .INTR, .AGAIN => return .retry,
             .INVAL => {
                 // Unreachable at the 6.12 floor (ADR-0027). Removing it is #100:
                 // payoff-contract gate E3 reads zc_unreported.
