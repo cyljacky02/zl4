@@ -8,7 +8,8 @@
 #   bash test/wire/endpoint_claim.sh <zl4 binary> <new output dir> [label] [case...]
 #
 # Rows go to <dir>/rows.jsonl, identity to <dir>/identity.txt. Exit 1 if any
-# row is not a pass. Every case takes the guest's timing lock exclusively;
+# row is not a pass, or if the driver's own offline controls (--selftest, run
+# first, in <dir>/selftest.out) fail. Every case takes the guest's timing lock exclusively;
 # ZL4_TIMING_LOCK=none when the caller already holds it.
 set -euo pipefail
 bin=$(realpath "$1")
@@ -44,6 +45,7 @@ if [ ${#cases[@]} -eq 0 ]; then
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0 raw=$out/raw.now
+python3 -IB "$driver" --selftest > "$out/selftest.out" 2>&1 || { echo "endpoint_claim.py --selftest failed: $out/selftest.out" >&2; fail=1; }
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()

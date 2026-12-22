@@ -8,9 +8,16 @@ driver error is an error row, never a pass.
 
 Independent observers, none of them zl4's own accounting:
 - tagged persistent UDP clients (unconnected sockets with a fixed source
-  port) that check every reply's payload and source address;
+  port) that record every request with the socket that sent it and every
+  datagram with the socket that received it;
 - backend recorders that log each tag with the source tuple they saw, so a
   client that changed upstream binding shows up as a changed tuple;
+- after the last traffic has settled, `reconcile` holds both to one
+  account: each request answered exactly once, at the socket that sent it,
+  '<backend>:<tag>' from the VIP; no datagram at a socket that answers none
+  of its own requests; and each recorder worked exactly the multiset of
+  requests it was expected to (a swapped recipient, duplicate backend work
+  or a request worked elsewhere fails; `--selftest` plants each);
 - strace of every bind() a launched proxy makes;
 - the kernel's own tables: /proc/net/udp{,6} for sockets bound to a port, a
   plain replacement bind without SO_REUSEPORT, and /proc/net/unix plus
@@ -118,13 +125,68 @@ class UdpRecorder:
         self.sock.close()
 
 
+CLIENT_TAG = re.compile(r'c\d+-')
+
+
+def reconcile(sent, got, vip, expect, worked):
+    """The clients' ledger against every client socket and every backend
+    recorder, after the last traffic; pure, so the selftest can plant
+    defects. `sent`: (client index, tag) for every request; `got`: (index of
+    the socket that received it, text, source) for every datagram any
+    client socket received; `expect`: tag -> the backend that must work and
+    answer it; `worked`: recorder name -> every client tag that recorder
+    received. Returns the problems, each a list (all empty: exact):
+      missing   a request with no answer at the socket that sent it;
+      wrong     an answer at the sending socket that is not exactly
+                '<backend>:<tag>' from the VIP;
+      dup       a request answered more than once at its socket;
+      stray     a datagram at a socket that answers none of that socket's
+                own requests (a swapped recipient, a foreign or altered
+                payload);
+      work      a recorder whose client tags differ, as a multiset, from
+                exactly the requests it was expected to work (duplicate
+                backend work, a request worked elsewhere, or not at all)."""
+    from collections import Counter
+    mine = {}
+    for i, tag in sent:
+        mine.setdefault(i, set()).add(tag)
+    answers, stray = {}, []
+    for i, text, src in got:
+        tag = text.split(':', 1)[-1]
+        if tag in mine.get(i, ()):
+            answers.setdefault((i, tag), []).append((text, src))
+        else:
+            stray.append((i, text, list(src)))
+    missing, wrong, dup = [], [], []
+    for i, tag in sent:
+        a = answers.get((i, tag), [])
+        if not a:
+            missing.append(tag)
+            continue
+        if len(a) > 1:
+            dup.append(tag)
+        wrong += [(tag, text, list(src)) for text, src in a
+                  if text != f'{expect.get(tag)}:{tag}' or (norm(src[0]), src[1]) != vip]
+    work = []
+    for name in sorted(set(worked) | set(expect.values())):
+        have = Counter(worked.get(name, []))
+        want = Counter(tag for _, tag in sent if expect.get(tag) == name)
+        if have != want:
+            work.append(dict(recorder=name, extra=sorted((have - want).elements())[:6], missing=sorted((want - have).elements())[:6]))
+    return dict(missing=missing, wrong=wrong, dup=dup, stray=stray, work=work)
+
+
 class Clients:
-    """Persistent unconnected UDP clients, one fixed source port each."""
+    """Persistent unconnected UDP clients, one fixed source port each. Every
+    request is recorded with the socket that sent it, and every datagram
+    with the socket that received it (`reconcile`)."""
 
     def __init__(self, host, port, n=CLIENTS):
         self.vip = (norm(host), port)
         self.socks = []
-        self.replies = {}  # tag -> list of (payload, source)
+        self.sent = []  # (client index, tag)
+        self.tagset = set()
+        self.got = []  # (receiving client index, text, source)
         self.lock = threading.Lock()
         self.sel = selectors.DefaultSelector()
         for i in range(n):
@@ -149,12 +211,16 @@ class Clients:
                     except OSError:
                         break
                     text = data.decode(errors='replace')
-                    tag = text.split(':', 1)[-1]
                     with self.lock:
-                        self.replies.setdefault(tag, []).append((text, src[:2]))
+                        self.got.append((key.data, text, src[:2]))
 
     def send(self, i, label):
         tag = f'c{i}-{label}'
+        with self.lock:
+            if tag in self.tagset:
+                raise RuntimeError(f'driver: tag {tag} sent twice')
+            self.tagset.add(tag)
+            self.sent.append((i, tag))
         try:
             self.socks[i].sendto(tag.encode(), self.vip)
         except OSError:
@@ -164,30 +230,42 @@ class Clients:
     def round(self, label):
         return [self.send(i, label) for i in range(len(self.socks))]
 
+    def answered(self):
+        with self.lock:
+            return {text.split(':', 1)[-1] for _, text, _ in self.got}
+
     def wait(self, tags, timeout=1.0):
         end = time.monotonic() + timeout
         while time.monotonic() < end:
-            with self.lock:
-                if all(t in self.replies for t in tags):
-                    return True
+            if set(tags) <= self.answered():
+                return True
             time.sleep(0.005)
         return False
 
-    def audit(self, tags, want):
-        """Tags not answered exactly once by `want` from the contacted VIP."""
-        missing, wrong, dup = [], [], []
+    def settle(self, quiet=0.3, most=2.0):
+        """After the last traffic: until no datagram has arrived for `quiet`
+        seconds, so a late duplicate is counted."""
+        end = time.monotonic() + most
+        n = -1
+        while time.monotonic() < end:
+            with self.lock:
+                now = len(self.got)
+            if now == n:
+                return
+            n = now
+            time.sleep(quiet)
+
+    def audit(self, expect, recorders):
+        """`reconcile` over every request these clients sent: `expect` maps
+        each tag to the backend that must answer it (a name for all of
+        them, or a dict), `recorders` names every backend recorder that
+        could have received one. Call after `settle`."""
         with self.lock:
-            for t in tags:
-                got = self.replies.get(t)
-                if not got:
-                    missing.append(t)
-                    continue
-                if len(got) > 1:
-                    dup.append(t)
-                text, src = got[0]
-                if text != f'{want}:{t}' or (norm(src[0]), src[1]) != self.vip:
-                    wrong.append((t, text, list(src)))
-        return missing, wrong, dup
+            sent, got = list(self.sent), list(self.got)
+        if isinstance(expect, str):
+            expect = {tag: expect for _, tag in sent}
+        worked = {name: [t for t in r.tags() if CLIENT_TAG.match(t)] for name, r in recorders.items()}
+        return reconcile(sent, got, self.vip, expect, worked)
 
     def close(self):
         self.stop = True
@@ -338,6 +416,17 @@ class Run:
         return out, errs
 
 
+def exact(who, res):
+    """The checks `reconcile`'s problems give for `who`."""
+    return {f'{who}_exact': not res['missing'] and not res['wrong'] and not res['dup'],
+            f'{who}_no_stray_at_clients': not res['stray'], f'{who}_backend_work_exact': not res['work']}
+
+
+def shown(res, who=''):
+    return {f'{who}missing': len(res['missing']), f'{who}wrong': res['wrong'][:4], f'{who}duplicates': len(res['dup']),
+            f'{who}strays': res['stray'][:4], f'{who}work': res['work'][:4]}
+
+
 def warm(cl, label='w', timeout=2.0):
     tags = cl.round(label)
     return tags, cl.wait(tags, timeout)
@@ -416,21 +505,21 @@ def run_contended(exe, root, name):
         con.stop()
         etags = cl.round('end')
         cl.wait(tags + etags, 1.0)
-        missing, wrong, dup = cl.audit(wtags + tags + etags, 'A')
+        cl.settle()
+        res = cl.audit('A', dict(A=ra, B=rb))
         after = {i: set(v) for i, v in ra.tuples().items()}
         changed = sorted(i for i in after if after[i] != tuples.get(i))
         refusal, errs = con.refusal(P, inc.pid, words=('udp',))
         held_after = abstract_names()
         inc_rc = inc.stop()
         checks = dict(precondition_ready=up and warmed and len(tuples) == CLIENTS,
-                      exited_by_itself=exited, **refusal,
-                      incumbent_exact=not missing and not wrong and not dup,
+                      exited_by_itself=exited, **refusal, **exact('incumbent', res),
                       tuples_kept=not changed, nothing_diverted=not rb.tags(),
                       incumbent_kept_claim=bool(names_for(held_after, inc.pid)),
                       incumbent_clean_exit=inc_rc == 0)
         obs = dict(kind='refuse', incumbent=inc_addr, contender=con_addr, window_s=window, sent=len(tags),
                    contender_rc=con.rc, contender_errors=errs, inet_binds=pw.inet_binds(con.trace())[:6],
-                   missing=len(missing), wrong=wrong[:4], duplicates=len(dup), changed_tuples=changed[:16],
+                   **shown(res), changed_tuples=changed[:16],
                    backend=dict(A=len(ra.tags()), B=len(rb.tags())),
                    claims_before=held_before, claims_after=held_after, incumbent_pid=inc.pid, incumbent_rc=inc_rc)
         cl.close()
@@ -538,16 +627,17 @@ def run_control(exe, root, name):
         con_replies = [(f'b-{k}', pw.exchange(probe[0], L4, probe[2], f'b-{k}')[0]) for k in range(16)]
         etags = cl.round('end')
         cl.wait(tags + etags, 1.0)
-        missing, wrong, dup = cl.audit(wtags + tags + etags, 'A')
+        cl.settle()
+        res = cl.audit('A', dict(A=ra, B=rb))
         after = {i: set(v) for i, v in ra.tuples().items()}
         changed = sorted(i for i in after if after[i] != tuples.get(i))
         con_rc = con.stop()
         inc_rc = inc.stop()
         con_bad = [(t, r) for t, r in con_replies if r != f'B:{t}']
         checks = dict(precondition_ready=up and warmed, contender_served=con_up and not con_bad,
-                      contender_clean_exit=con_rc == 0, incumbent_exact=not missing and not wrong and not dup,
+                      contender_clean_exit=con_rc == 0, **exact('incumbent', res),
                       tuples_kept=not changed, incumbent_clean_exit=inc_rc == 0)
-        obs = dict(kind='control', contender=con_l[:2], missing=len(missing), wrong=wrong[:4], changed_tuples=changed[:16],
+        obs = dict(kind='control', contender=con_l[:2], **shown(res), changed_tuples=changed[:16],
                    contender_bad=con_bad[:4], contender_rc=con_rc, incumbent_rc=inc_rc,
                    contender_errors=pw.errors(con.log()), backend=dict(A=len(ra.tags()), B=len(rb.tags())))
         cl.close()
@@ -657,7 +747,8 @@ def run_final_claim_fails(exe, root):
         ctl_rc = ctl.stop()
         etags = cl.round('end')
         cl.wait(tags + etags, 1.0)
-        missing, wrong, dup = cl.audit(wtags + tags + etags, 'A')
+        cl.settle()
+        res = cl.audit('A', dict(A=ra, B=rb, B_tcp=tb))
         after = {i: set(v) for i, v in ra.tuples().items()}
         changed = sorted(i for i in after if after[i] != tuples.get(i))
         refusal, errs = con.refusal(P + 2, inc.pid)
@@ -665,10 +756,10 @@ def run_final_claim_fails(exe, root):
         diverted = [t for t in rb.tags() if t.startswith('c')]
         checks = dict(precondition_ready=up and warmed, exited_by_itself=exited, **refusal,
                       no_claim_left=not leftovers, later_run_served=ctl_up and ctl_ok, later_clean_exit=ctl_rc == 0,
-                      incumbent_exact=not missing and not wrong and not dup, tuples_kept=not changed,
+                      **exact('incumbent', res), tuples_kept=not changed,
                       nothing_diverted=not diverted, incumbent_clean_exit=inc_rc == 0)
         obs = dict(kind='refuse', contender_rc=con.rc, contender_errors=errs, inet_binds=pw.inet_binds(con.trace())[:6],
-                   claims_after_refusal=held, leftovers=leftovers, missing=len(missing), wrong=wrong[:4],
+                   claims_after_refusal=held, leftovers=leftovers, **shown(res),
                    changed_tuples=changed[:16], diverted=len(diverted), control_rc=ctl_rc, incumbent_rc=inc_rc)
         cl.close()
         return obs, checks
@@ -694,7 +785,7 @@ def run_withdrawal(exe, root):
         early.stop()
         refusal, errs = early.refusal(P, inc.pid)
         cl.wait(tags, 1.0)
-        missing, wrong, dup = cl.audit(wtags + tags, 'A')
+        cl.settle()
         inc_rc = inc.stop()  # returns once the process is reaped
         at_reap = dict(sockets=sockets_on(P), claims=abstract_names())
         retired_after = withdrawn(P)
@@ -703,18 +794,25 @@ def run_withdrawal(exe, root):
         s_up = ready_udp(L4, P, 'B')
         stags = cl.round('s')
         cl.wait(stags, 1.0)
-        s_missing, s_wrong, s_dup = cl.audit(stags, 'B')
+        cl.settle()
+        # One account over both phases: the incumbent's requests worked and
+        # answered by A only, the successor's by B only.
+        expect = dict.fromkeys(wtags + tags, 'A') | dict.fromkeys(stags, 'B')
+        res = cl.audit(expect, dict(A=ra, B=rb))
+        a_bad = [t for k in ('missing', 'dup') for t in res[k] if expect[t] == 'A'] + [w for w in res['wrong'] if expect[w[0]] == 'A']
+        b_bad = [t for k in ('missing', 'dup') for t in res[k] if expect[t] == 'B'] + [w for w in res['wrong'] if expect[w[0]] == 'B']
         succ_claims = names_for(abstract_names(), succ.pid)
         succ_rc = succ.stop()
         checks = dict(precondition_ready=up and warmed, early_exited_by_itself=early_exited,
                       **{f'early_{k}': v for k, v in refusal.items()},
-                      incumbent_exact_while_contended=not missing and not wrong and not dup,
+                      incumbent_exact_while_contended=not a_bad,
                       incumbent_clean_exit=inc_rc == 0, kernel_retired_sockets=retired_after is not None,
-                      no_claim_left=not claims_left, successor_served=s_up and not s_missing and not s_wrong and not s_dup,
+                      no_claim_left=not claims_left, successor_served=s_up and not b_bad,
+                      no_stray_at_clients=not res['stray'], backend_work_exact=not res['work'],
                       successor_holds_claim=bool(succ_claims), successor_clean_exit=succ_rc == 0)
         obs = dict(kind='control', early_rc=early.rc, early_errors=errs, incumbent_rc=inc_rc, at_reap=at_reap,
                    retired_after_s=retired_after, successor_claims=succ_claims, successor_rc=succ_rc,
-                   missing=len(missing), successor_missing=len(s_missing), successor_wrong=s_wrong[:4],
+                   incumbent_bad=a_bad[:4], successor_bad=b_bad[:4], **shown(res),
                    backend=dict(A=len(ra.tags()), B=len(rb.tags())))
         cl.close()
         return obs, checks
@@ -741,15 +839,16 @@ def run_residual(exe, root):
         run.stop()
         etags = cl.round('end')
         cl.wait(tags + etags, 1.0)
-        missing, wrong, dup = cl.audit(wtags + tags + etags, 'R')
+        cl.settle()
+        res = cl.audit('R', dict(R=held, A=ra))
         refusal, errs = run.refusal(P, words=('ADDRINUSE',))
         checks = dict(precondition_ready=warmed, exited_by_itself=exited, refused=refusal['refused'],
                       no_successful_inet_bind=not ok_binds(run.trace()), names_port=refusal['names_port'],
-                      says_ADDRINUSE=refusal['says_ADDRINUSE'], holder_exact=not missing and not wrong and not dup,
+                      says_ADDRINUSE=refusal['says_ADDRINUSE'], **exact('holder', res),
                       nothing_diverted=not ra.tags())
         cl.close()
-        return dict(kind='refuse', rc=run.rc, errors=errs, binds=pw.inet_binds(run.trace())[:6], missing=len(missing),
-                    wrong=wrong[:4], backend=dict(A=len(ra.tags()), R=len(held.tags()))), checks
+        return dict(kind='refuse', rc=run.rc, errors=errs, binds=pw.inet_binds(run.trace())[:6], **shown(res),
+                    backend=dict(A=len(ra.tags()), R=len(held.tags()))), checks
     finally:
         if run:
             run.stop()
@@ -774,8 +873,8 @@ def run_limit(exe, root):
         tags = cl.round('x')
         cl.wait(tags, 1.0)
         got = {}
-        for t in tags:
-            for text, _ in cl.replies.get(t, []):
+        with cl.lock:
+            for _, text, _ in cl.got:
                 got[text.split(':', 1)[0]] = got.get(text.split(':', 1)[0], 0) + 1
         rc = run.stop()
         cl.close()
@@ -792,10 +891,54 @@ CASES = sorted(ALIASES) + ['same_port_tcp', 'stats_port', 'final_claim_fails', '
                            'simultaneous', 'withdrawal', 'residual_socket', 'limit_after_start']
 
 
+def selftest():
+    """Offline planted defects against `reconcile` (no proxy, no network):
+    the clean account passes; a swapped recipient, duplicate backend work,
+    a late duplicate answer, a request worked at an unrelated recorder, a
+    wrong payload, a wrong VIP, a wrong backend and a missing answer each
+    fail. Prints 'ok <name>' or 'FAIL <name>'; status 1 on any FAIL."""
+    vip = (L4, P)
+    results = []
+
+    def clean():
+        sent = [(i, f'c{i}-{k}') for k in ('w', 'd0', 'end') for i in range(4)]
+        got = [(i, f'A:{t}', vip) for i, t in sent]
+        worked = dict(A=[t for _, t in sent], B=[])
+        return dict(sent=sent, got=got, worked=worked)
+
+    def judge(name, refused, plant=None):
+        w = clean()
+        if plant:
+            plant(w)
+        res = reconcile(w['sent'], w['got'], vip, {t: 'A' for _, t in w['sent']}, w['worked'])
+        bad = any(res.values())
+        ok = bad == refused
+        results.append(ok)
+        print('ok' if ok else 'FAIL', name, '' if ok else json.dumps(res, default=list)[:200])
+
+    def swap(w):  # c1's and c2's answers delivered to each other's socket
+        w['got'][1], w['got'][2] = (2, 'A:c1-w', vip), (1, 'A:c2-w', vip)
+
+    judge('reconcile.clean_passes', False)
+    judge('reconcile.swapped_recipient', True, swap)
+    judge('reconcile.duplicate_backend_work', True, lambda w: w['worked']['A'].append('c3-d0'))
+    judge('reconcile.late_duplicate_answer', True, lambda w: w['got'].append((0, 'A:c0-end', vip)))
+    judge('reconcile.worked_at_unrelated_recorder', True, lambda w: w['worked']['B'].append('c2-end'))
+    judge('reconcile.answer_copied_to_another_client', True, lambda w: w['got'].append((3, 'A:c0-w', vip)))
+    judge('reconcile.wrong_payload', True, lambda w: w['got'].__setitem__(5, (1, 'A:c1-d0x', vip)))
+    judge('reconcile.wrong_vip', True, lambda w: w['got'].__setitem__(5, (1, 'A:c1-d0', (L4, P + 1))))
+    judge('reconcile.wrong_backend', True, lambda w: w['got'].__setitem__(5, (1, 'B:c1-d0', vip)))
+    judge('reconcile.missing_answer', True, lambda w: w['got'].pop(7))
+    judge('reconcile.request_never_worked', True, lambda w: w['worked']['A'].remove('c0-w'))
+    return 0 if all(results) else 1
+
+
 def main():
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
         return 0
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
     if sys.argv[1:] == ['--summary']:
         for line in sys.stdin:
             r = json.loads(line)
