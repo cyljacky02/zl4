@@ -16,9 +16,10 @@ table and every runner runs with ZL4_TIMING_LOCK=none (no nested locks).
 Prints one line per runner and mutation, writes OUT_DIR/results.jsonl, exits
 1 if any outcome is not the expected one.
 
-The lane scripts (cell_budget_lane.sh, udp_retention_lane.sh,
-cell_budget_regress.sh) build zl4 and are not run here; their rows come
-from cell_budget.sh and udp_retention.sh, which are.
+Every *.sh in WIRE_DIR is a runner in this table (`specs`) or named in
+NOT_RUN with the reason; any other is a wrong outcome, so a runner cannot be
+left out unnoticed. A runner that also runs its driver's offline --selftest
+(`selftest` in its row) must fail when that fails.
 """
 import json
 import os
@@ -29,7 +30,9 @@ from pathlib import Path
 
 STUB = r'''import os, runpy, sys
 HERE = os.path.dirname(os.path.realpath(__file__))
-if len(sys.argv) > 1 and sys.argv[1] in ('--list', '--summary', '--validate', '--selftest'):
+if sys.argv[1:] == ['--selftest']:
+    sys.exit(int(open(os.path.join(HERE, '.mut', 'selftest_rc')).read()))
+if len(sys.argv) > 1 and sys.argv[1] in ('--list', '--summary', '--validate'):  # --validate: an older tree's
     real = os.path.join(HERE, '.real', os.path.basename(__file__))
     sys.argv[0] = real
     sys.path.insert(0, HERE)
@@ -48,6 +51,13 @@ else:
 os._exit(int(open(os.path.join(mut, 'rc')).read()))
 '''
 
+NOT_RUN = {
+    'wire_verdict.sh': 'sourced by the runners, not one',
+    'cell_budget_lane.sh': 'builds zl4; its rows come from cell_budget.sh',
+    'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
+    'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
+}
+
 BOOL = dict(relayed=True, clean_exit=True)
 OKMAP = dict(relayed=dict(ok=True, seen=3), clean_exit=dict(ok=True, rc=0))
 LIST = [dict(check='relayed', ok=True, detail=3), dict(check='clean exit', ok=True, detail=0)]
@@ -65,12 +75,13 @@ def ok_row(ident, checks):
 #   kept: 'dir' (OUT/rows.jsonl written by the runner), 'file' (the runner
 #   appends to OUT/rows.jsonl), 'stdout' (the runner's stdout), 'ledger'.
 def specs(case_of):
-    def rows_runner(script, driver, case, checks, env=None):
+    def rows_runner(script, driver, case, checks, env=None, selftest=False):
         return dict(script=script, driver=driver, argv=lambda b, o: [b, o, 'mut', case], kept='dir',
-                    row=verdict_row(case, checks), env=env or {})
+                    row=verdict_row(case, checks), env=env or {}, selftest=selftest)
     s = {
         'plan_wire': rows_runner('plan_wire.sh', 'plan_wire.py', case_of('plan_wire.py'), BOOL),
-        'endpoint_claim': rows_runner('endpoint_claim.sh', 'endpoint_claim.py', case_of('endpoint_claim.py'), BOOL),
+        'endpoint_claim': rows_runner('endpoint_claim.sh', 'endpoint_claim.py', case_of('endpoint_claim.py'), BOOL,
+                                      selftest=True),
         'staged_start': rows_runner('staged_start.sh', 'staged_start.py', case_of('staged_start.py'), BOOL),
         'cell_wire': rows_runner('cell_wire.sh', 'cell_wire.py', case_of('cell_wire.py'), BOOL),
         'listener_withdrawal': rows_runner('listener_withdrawal.sh', 'listener_withdrawal.py',
@@ -78,7 +89,10 @@ def specs(case_of):
         'aux_startup': rows_runner('aux_startup.sh', 'aux_startup.py', case_of('aux_startup.py'), BOOL),
         'stats_endpoint': rows_runner('aux_startup.sh', 'stats_endpoint.py', case_of('stats_endpoint.py'), BOOL,
                                       env={'DRIVER': '@WIRE@/stats_endpoint.py'}),
-        'policy_update': rows_runner('policy_update.sh', 'policy_update.py', case_of('policy_update.py'), OKMAP),
+        'policy_update': rows_runner('policy_update.sh', 'policy_update.py', case_of('policy_update.py'), OKMAP,
+                                     selftest=True),
+        'policy_send_refusal': dict(script='policy_send_refusal.sh', driver='policy_update.py', kept='dir',
+                                    argv=lambda b, o: [b, o, 'mut'], row=verdict_row('send_refusal', OKMAP), env={}),
         'lifecycle_receipts': rows_runner('lifecycle_receipts.sh', 'lifecycle_receipts.py',
                                           case_of('lifecycle_receipts.py'), BOOL),
         'config_range': rows_runner('config_range.sh', 'config_range.py', case_of('config_range.py'), OKMAP),
@@ -258,6 +272,10 @@ def main(argv):
         return names[0] if lst.returncode == 0 and names else 'case0'
     table = specs(case_of)
     results, bad = [], 0
+    for f in sorted({p.name for p in wire.glob('[!.]*.sh')} - {t['script'] for t in table.values()} - set(NOT_RUN)):
+        bad += 1
+        results.append(dict(runner=f, mutation='in_this_table', want='listed', outcome='WRONG'))
+        print(f'WRONG {f} is neither in this table nor in NOT_RUN', flush=True)
     for name, sp_ in table.items():
         if only and name not in only:
             continue
@@ -271,9 +289,12 @@ def main(argv):
         (mutdir / 'mode').write_text('ledger' if sp_['kept'] == 'ledger' else 'stdout')
         muts = (stream_mutations() if name == 'control_retirement' else ledger_mutations() if sp_['kept'] == 'ledger'
                 else row_mutations(sp_['row']))
+        if sp_.get('selftest'):
+            muts.append(('selftest_fails', muts[0][1], 0, False))
         for mname, stdout, rc, must_pass in muts:
             (mutdir / 'stdout').write_text(stdout)
             (mutdir / 'rc').write_text(str(rc))
+            (mutdir / 'selftest_rc').write_text('1' if mname == 'selftest_fails' else '0')
             o = out / name / mname
             o.parent.mkdir(parents=True, exist_ok=True)
             if sp_['kept'] != 'dir':
