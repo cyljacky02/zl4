@@ -138,7 +138,7 @@ def in_netns(seconds, ports, *argv, script=NETNS):
     return ['sudo', '-n', 'timeout', '-k', '5', str(seconds), 'unshare', '-n', 'bash', '-ec', script, '_', ports, *argv]
 
 
-CREDIT_ROWS = {  # the merge checkpoint's rows of #183
+CREDIT_ROWS = {  # the merge checkpoint's rows of #183, and #185's
     'credit-stop': 'credit --burst stop', 'credit-live': 'credit --burst live',
     'credit-stop-default': 'credit --burst stop --geometry default',
     'credit-live-default': 'credit --burst live --geometry default',
@@ -163,6 +163,8 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183
     'strand-refuse_long-20ms': 'strand --cause refuse_long --refuse-ms 20',
     'strand-refuse_long-300ms': 'strand --cause refuse_long --refuse-ms 300 --tick 250ms --bound 100',
     'strand-refuse_long-submit': 'strand --cause refuse_long --refusal submit --refuse-ms 2500',
+    # #185: a relay that waits for zl4 longer than idle_timeout is not idle.
+    'outlast': 'outlast', 'outlast-control': 'outlast --pressure off', 'stuck': 'stuck',
 }
 # The refusals under a 2 s tick are red on 1f48e6f: each lap of one spent a
 # waiter's turn, and only the tick brought it back (#183).
