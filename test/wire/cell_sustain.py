@@ -23,7 +23,7 @@ Loads: `quiet` no busy traffic, the control; `one` and `two` busy UDP
 listeners; `retired` two, whose flows end every second with replies still
 pending; `tcp` two, and a TCP listener whose relays are stuck both ways.
 
-Time, from t0: 2 s quiet, then 4 s each of 1, 2 and 4 times what the shaped
+Time, from t0: 2 s quiet, then 4 s each of 1, 4 and 32 times what the shaped
 link carries, then the relief: offers stop and the shaping goes. The quiet
 offers go on for 4 s more; 2 s after the relief every busy flow is answered
 again for 1 s.
@@ -37,7 +37,7 @@ from pathlib import Path
 import re
 import select
 import socket
-import subprocess as sp
+import struct
 import time
 import traceback
 
@@ -45,7 +45,7 @@ LOADS = ('quiet', 'one', 'two', 'retired', 'tcp')
 GEOMETRIES = ('constrained', 'default')
 
 # --- the contract's numbers --------------------------------------------------
-QUIET_S, STEP_S, STEPS = 2.0, 4.0, (1, 2, 4)
+QUIET_S, STEP_S, STEPS = 2.0, 4.0, (1, 4, 32)
 LOAD_S = QUIET_S + STEP_S * len(STEPS)      # the relief, from t0
 AFTER_S = 4.0
 AGAIN_AT, AGAIN_S = 2.0, 1.0
@@ -61,17 +61,20 @@ SIZES = (1200, 0, 64, 1200, 1472, 512, 1200, 1200, 300, 1200, 2048, 1200)
 Q_SIZES = (8, 64, 1200, 1472)
 T_SIZES = (16, 1000)
 MEAN_WIRE = sum(s + 28 + 14 + (34 if s > 1472 else 0) for s in SIZES) / len(SIZES)
-STUCK_RELAYS = 4
+RATE = 1024_000     # of the shaped link, bits a second
 
 GEOMETRY = {
-    # buffers and their size as configured, None for the default; what the
-    # default is; the busy cell's cap, and with a stuck TCP listener beside
-    # it; the shaped link in kbit/s; flows per busy listener; bytes a stuck
-    # peer has to write
-    'constrained': dict(lines='buffers 128\nbuffer_size 4096\n', count=128, cap=112, cap_tcp=64, rate=1024, burst=1540,
-                        flows=8, stuck=4 << 20, stuck_lines=' recv_high 8k\n rcvbuf 4096\n sndbuf 4096\n'),
-    'default': dict(lines='', count=8192, cap=7168, cap_tcp=6144, rate=65536, burst=15400, flows=128, stuck=16 << 20, stuck_lines=''),
+    # The arena as configured, empty for the default, and how many buffers
+    # that is; the busy cell's cap, and with a stuck TCP listener beside it;
+    # the stuck relays, what each of their peers has to write, and the TCP
+    # listener's lines
+    'constrained': dict(lines='buffers 128\nbuffer_size 4096\n', count=128, cap=112, cap_tcp=64,
+                        relays=2, stuck=4 << 20, stuck_lines=' recv_high 8k\n rcvbuf 4096\n sndbuf 4096\n'),
+    'default': dict(lines='', count=8192, cap=112, cap_tcp=112, relays=4, stuck=16 << 20, stuck_lines=''),
 }
+# Flows per busy listener: enough that the relay's own bound of 64 replies a
+# flow is not what limits them. Flows that retire come 16 a second instead.
+FLOWS, RETIRING_FLOWS = 128, 16
 IDLE = {'retired': '250ms'}
 
 
@@ -260,8 +263,9 @@ def busy_backend(ctl, socks, rate):
             now = time.monotonic()
             if j % 16 == 0 or now < when:
                 listen()
-            if now < when:
-                time.sleep(max(0, when - time.monotonic()))
+            while now < when:
+                time.sleep(min(.01, when - now))
+                listen()
                 now = time.monotonic()
             slip = max(slip, now - when)
             for k, s in enumerate(socks):
@@ -321,13 +325,15 @@ def busy_clients(ctl, vips, per, cohorts, ns):
     cohort, asked = 0, time.monotonic()
     while True:
         now = time.monotonic()
-        # A flow begins a cohort's second and is silent after it. The first
-        # one opens before the load, and the last answers after the relief.
-        c = min(int(max(0, now - t0 - QUIET_S)), int(LOAD_S - QUIET_S) - 1) if cohorts else 0
+        # A cohort's flows are answered for one second and silent after it.
+        # The first opens before the load, the last one after the relief.
+        c = int(max(0, now - t0 - QUIET_S)) if cohorts else 0
+        if c >= LOAD_S - QUIET_S:
+            c = int(LOAD_S - QUIET_S) - 1 + (now >= t0 + LOAD_S + AGAIN_AT - .5)
         if c != cohort:
             cohort, fresh = c, open_cohort(c)
             asked = 0
-        if now - asked > .02 and now < t0 + LOAD_S:
+        if now - asked > .1:
             ask(fresh)
             asked = now
         if ctl.poll():
@@ -415,7 +421,7 @@ class Plan:
         self.cap = self.g['cap_tcp' if load == 'tcp' else 'cap']
         self.vips = [('10.52.1.1', 27971 + k) for k in range(self.busy)]
         self.q, self.t, self.p = (host, 27981), (host, 27982), (host, 27983)
-        self.rate = self.g['rate'] * 1000 / 8 / MEAN_WIRE / max(1, self.busy)   # what the link carries, per listener
+        self.rate = RATE / 8 / MEAN_WIRE / max(1, self.busy)   # what the link carries, per listener
 
         def udp():
             s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -438,26 +444,59 @@ class Plan:
         self.config = text
 
 
-SKMEM = re.compile(r'skmem:\(([^)]*)\)')
+SKMEM = ('r', 'rb', 't', 'tb', 'f', 'w', 'o', 'bl', 'd')     # INET_DIAG_SKMEMINFO, as `ss -m` names them
+TCP_LISTEN = 10
 
 
-def sockets(pid):
-    """The proxy's sockets as the kernel accounts them: one record each, with
-    its local port, unread and unsent bytes and `skmem`."""
+def sockets(diag, pid):
+    """The proxy's sockets as the kernel accounts them (sock_diag(7), which is
+    what `ss -m` asks): one record each, with its local port, unread bytes
+    and memory. Asked here because `ss` is a process: without the profile the
+    kernel makes a thread for every reply that waits, and the guest may have
+    no room for one more process."""
+    own = set()
+    for fd in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            own.add(os.readlink(f'/proc/{pid}/fd/{fd}'))
+        except OSError:
+            pass
     out = []
-    for proto in ('u', 't'):
-        said = sp.run(['ss', f'-{proto}amnpHO'], capture_output=True, text=True).stdout
-        for ln in said.splitlines():
-            m = SKMEM.search(ln)
-            if f'pid={pid},' not in ln or not m:
-                continue
-            f = ln.split()
-            mem = {re.match(r'[a-z]+', x).group(): int(re.sub(r'^[a-z]+', '', x)) for x in m.group(1).split(',')}
-            out.append(dict(proto=proto, port=int(f[3].rsplit(':', 1)[1]), listen=f[0] == 'LISTEN', unread=int(f[1]), **mem))
+    for proto, number in (('u', 17), ('t', 6)):
+        # SOCK_DIAG_BY_FAMILY, NLM_F_REQUEST | NLM_F_DUMP, every state.
+        body = struct.pack('BBBBI', socket.AF_INET, number, 1 << 6, 0, 0xffffffff) + bytes(48)
+        diag.send(struct.pack('IHHII', 16 + len(body), 20, 0x301, 0, 0) + body)
+        over = False
+        while not over:
+            data, at = diag.recv(1 << 20), 0
+            while at < len(data):
+                size, kind = struct.unpack_from('IH', data, at)
+                assert kind in (3, 20), f'netlink answered {kind}'
+                over = kind == 3
+                m, at = data[at + 16:at + size], at + (size + 3 & ~3)
+                if over or f'socket:[{struct.unpack_from("I", m, 68)[0]}]' not in own:
+                    continue
+                one = dict(proto=proto, port=struct.unpack_from('>H', m, 4)[0], listen=proto == 't' and m[1] == TCP_LISTEN,
+                           unread=struct.unpack_from('I', m, 56)[0])
+                a = 72
+                while a < len(m):
+                    n, attr = struct.unpack_from('HH', m, a)
+                    if attr == 7:
+                        one.update(zip(SKMEM, struct.unpack_from('9I', m, a + 4)))
+                    a += n + 3 & ~3
+                out.append(one)
     return out
 
 
-def run(lab, plan, p, row, broken):
+def run_later(ctl, argv, out):
+    """Become `argv` when told: a process made before there may be no room
+    for one."""
+    ctl.recv()
+    if out:
+        os.dup2(os.open(out, os.O_WRONLY | os.O_CREAT, 0o600), 1)
+    os.execvp(argv[0], argv)
+
+
+def run(lab, plan, p, row, broken, scratch):
     """Run the row and record its rules. `lab` is cell_budget.py: its scrape,
     val, total, cmd and child namespace. Returns (violations, why invalid)."""
     scrape, val, total = lab.scrape, lab.val, lab.total
@@ -495,16 +534,18 @@ def run(lab, plan, p, row, broken):
     tcp = socket.create_connection(plan.t, 2)
     tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if plan.busy:
-        lab.cmd(f'tc qdisc add dev slow root tbf rate {plan.g["rate"]}kbit burst {plan.g["burst"]} limit 16777216')
+        lab.cmd(f'tc qdisc add dev slow root tbf rate {RATE} burst 1540 limit 16777216')
+        role('relief', run_later, 'tc qdisc change dev slow root tbf rate 10gbit burst 1048576 limit 16777216'.split(), None)
+        role('qdisc', run_later, 'tc -s -j qdisc show dev slow'.split(), f'{scratch}/qdisc')
         role('busy_backend', busy_backend, plan.backends, plan.rate)
-        role('busy_clients', busy_clients, plan.vips, plan.g['flows'], cohorts, lab.child)
+        role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child)
     if plan.load == 'tcp':
         size = plan.g['stuck']
-        role('stuck_servers', stuck_peer, lambda: [plan.stuck.accept()[0] for _ in range(STUCK_RELAYS)], b's', b'c', size)
+        role('stuck_servers', stuck_peer, lambda: [plan.stuck.accept()[0] for _ in range(plan.g['relays'])], b's', b'c', size)
         # One after the other, each accepted before the next: relay k is the
         # same relay to both ends.
         clients = []
-        for _ in range(STUCK_RELAYS):
+        for _ in range(plan.g['relays']):
             clients.append(socket.create_connection(plan.p, 2))
             time.sleep(.05)
         role('stuck_clients', stuck_peer, lambda: clients, b'c', b's', size)
@@ -513,7 +554,7 @@ def run(lab, plan, p, row, broken):
     role('prober', prober, udp, tcp, plan.q)
     udp.close()
     tcp.close()
-    started = [n for n in roles if n != 'quiet_backend']
+    started = [n for n in roles if n not in ('quiet_backend', 'relief', 'qdisc')]
     for n in started:
         hear(n, 10)
     m0 = scrape()
@@ -524,12 +565,21 @@ def run(lab, plan, p, row, broken):
 
     # --- watch, from outside ------------------------------------------------
     def spent():
-        return sum(int((t / 'schedstat').read_text().split()[0]) for t in Path(f'/proc/{p.pid}/task').iterdir())
+        """CPU time of every thread the proxy has had, in ms. The kernel's
+        own workers come and go, and only this total keeps theirs; it counts
+        in ticks of 10 ms."""
+        f = Path(f'/proc/{p.pid}/stat').read_text().rsplit(')', 1)[1].split()
+        return (int(f[11]) + int(f[12])) * 1000 / os.sysconf('SC_CLK_TCK')
 
     samples, cpu = [], {}
+    diag = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 4)
+    diag.settimeout(2)
+
+    def status(name):
+        return int(re.search(rf'^{name}:\s+(\d+)', Path(f'/proc/{p.pid}/status').read_text(), re.M).group(1))
 
     def look():
-        m, socks = scrape(), sockets(p.pid)
+        m, socks = scrape(), sockets(diag, p.pid)
         udp_t = sum(s['t'] for s in socks if s['proto'] == 'u')
         samples.append(dict(
             t=round(time.monotonic() - t0, 3), held=val(m, 'zl4_bufs_held'), pending=total(m, 'zl4_udp_pending'),
@@ -537,7 +587,7 @@ def run(lab, plan, p, row, broken):
             cell_flows=val(m, 'zl4_cell_flows', cell='bulk'), sessions=val(m, 'zl4_udp_sessions_active'), udp_sendq=udp_t,
             tcp_sendq=sum(s['w'] for s in socks if s['proto'] == 't'), receiveq=sum(s['r'] for s in socks),
             unread=sum(s['unread'] for s in socks if not s['listen']),
-            quiet_drops=sum(s.get('d', 0) for s in socks if s['port'] in (plan.q[1], plan.t[1])),
+            threads=status('Threads'), quiet_drops=sum(s.get('d', 0) for s in socks if s['port'] in (plan.q[1], plan.t[1])),
             busy_tb=[s['tb'] for s in socks if s['proto'] == 'u' and s['port'] in [v[1] for v in plan.vips]]))
         return samples[-1]
 
@@ -552,7 +602,9 @@ def run(lab, plan, p, row, broken):
     watch(t0 + LOAD_S)
     qdisc = None
     if plan.busy:
-        lab.cmd('tc qdisc change dev slow root tbf rate 10gbit burst 1048576 limit 16777216')
+        ends['relief'].send('go')
+        roles['relief'].join(5)
+        assert roles['relief'].exitcode == 0, 'the shaping was not lifted'
     cpu['load'] += spent()
     relief = time.monotonic() - t0
     quiescent = None
@@ -568,7 +620,9 @@ def run(lab, plan, p, row, broken):
         time.sleep(.1)
     probe = hear('prober', 15)
     if plan.busy:
-        shown = json.loads(lab.cmd('tc -s -j qdisc show dev slow'))
+        ends['qdisc'].send('go')
+        roles['qdisc'].join(5)
+        shown = json.loads(Path(f'{scratch}/qdisc').read_text())
         qdisc = next(dict(drops=q['drops'], backlog=q['qlen']) for q in shown if q['kind'] == 'tbf')
         sent = hear('busy_backend', 10)
         ends['busy_clients'].send('stop')
@@ -578,7 +632,7 @@ def run(lab, plan, p, row, broken):
     echoed = hear('quiet_backend', 10)
     m1 = scrape()
     snmp1 = lab.snmp()
-    hwm = int(re.search(r'VmHWM:\s+(\d+) kB', Path(f'/proc/{p.pid}/status').read_text()).group(1))
+    hwm = status('VmHWM')
     row['samples'] = samples[::5]
 
     # --- what the peers say ---------------------------------------------------
@@ -613,8 +667,8 @@ def run(lab, plan, p, row, broken):
         rule(f'protected_{name}_on_time', r['on_time'] >= ON_TIME * r['offered'], r)
         rule(f'recovered_{name}_within_1s', r['after_on_time'] == r['after_offered'] > 0, r)
     rule('protected_udp_whole_and_once', not probe['strange'] and not probe['twice'] and not echoed['strange'] and
-         len(echoed['udp']) == len(probe['sent'][0]) and set(echoed['udp'].values()) == {1},
-         f'client: {probe["strange"]} strange, {probe["twice"]} twice; backend: {echoed["strange"]} strange, {len(echoed["udp"])} messages')
+         set(echoed['udp'].values()) == {1},
+         f'client: {probe["strange"]} strange, {probe["twice"]} twice; backend: {echoed["strange"]} strange, {sum(n > 1 for n in echoed["udp"].values())} twice')
     s = probe['stream']
     rule('protected_tcp_exact_both_ways', s['offered'] == s['answered'] and s['sha_offered'] == s['sha_answered'] and
          echoed['tcp'] == [(s['offered'], s['sha_offered'], True)] and probe['eof'], f'{s}, server {echoed["tcp"]}, end {probe["eof"]}')
@@ -656,8 +710,11 @@ def run(lab, plan, p, row, broken):
                 late = sum(q in first and first[q] - when[q] > BUSY_DEADLINE for q in mine)
                 useful = [SIZES[q % len(SIZES)] + 28 for q in mine if q in first and first[q] - when[q] <= BUSY_DEADLINE]
                 if n == len(STEPS):
-                    again['offered'] += len(mine)
-                    again['on_time'] += len(useful)
+                    # An empty one might be paired with an earlier one that
+                    # was shed, and look late.
+                    named = [q for q in mine if SIZES[q % len(SIZES)]]
+                    again['offered'] += len(named)
+                    again['on_time'] += sum(q in first and first[q] - when[q] <= BUSY_DEADLINE for q in named)
                 else:
                     steps.append(dict(listener=k, step=STEPS[n], offered=len(mine), useful=len(useful), late=late,
                                       missing=len(mine) - len(useful) - late, useful_ip_bytes=sum(useful),
@@ -673,8 +730,11 @@ def run(lab, plan, p, row, broken):
         valid('shaped_link_lost_nothing', qdisc['drops'] == 0, qdisc)
         valid('offers_on_schedule', sent['slip'] <= .5 and sent['skipped'] <= .02 * ledger['offered'], row['busy_service'])
         rule('busy_whole_and_once', not read['wrong_n'] and not ledger['twice'], f'{read["wrong_n"]} wrong, {ledger["twice"]} twice')
-        rule('busy_loss_all_named', ledger['offered'] == ledger['received'] + ledger['shed_down'] + kernel['RcvbufErrors'] + kernel['NoPorts'],
-             ledger)
+        # What zl4 did not reject the kernel must have counted: at the full
+        # receive queue of a flow's socket, which its workers do not read
+        # while the arena is exhausted, or for a flow that had ended.
+        ledger['unnamed'] = ledger['offered'] - ledger['received'] - ledger['shed_down']
+        rule('busy_loss_all_named', 0 <= ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'], ledger)
         rule('busy_service_back', again['offered'] and again['on_time'] == again['offered'], again)
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')
@@ -699,7 +759,7 @@ def run(lab, plan, p, row, broken):
                                                  for b in stuck[x]['written_before_relief']), row['stuck'])
         rule('stuck_tcp_exact_both_ways', all(r['exact'] and r['eof'] and not r['error'] for x in ('stuck_clients', 'stuck_servers')
                                               for r in stuck[x]['relays']), row['stuck'])
-    rule('quiet_sockets_dropped_nothing', not max(s['quiet_drops'] for s in samples), 'drops on a quiet socket')
+    rule('protected_sockets_dropped_nothing', not max(s['quiet_drops'] for s in samples), 'drops on a quiet socket')
     row['quiescent_ms'] = round((quiescent - relief) * 1e3, 1) if quiescent else None
     rule('nothing_held_after_10s', quiescent is not None and quiescent - relief <= QUIESCENT_S, samples[-1])
     final = {k: val(m1, 'zl4_' + k) for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free', 'bundle_desync',
@@ -710,7 +770,8 @@ def run(lab, plan, p, row, broken):
     # --- what it cost -------------------------------------------------------------
     sendq = max(s['udp_sendq'] for s in samples)
     row['cost'] = dict(
-        cpu_ms=round(cpu['load'] / 1e6, 1), cpu_us_per_busy_offer=round(cpu['load'] / 1e3 / row['ledger']['offered'], 2) if plan.busy else None,
+        cpu_ms=round(cpu['load']), cpu_us_per_busy_offer=round(cpu['load'] * 1e3 / row['ledger']['offered'], 1) if plan.busy else None,
+        threads_peak=max(s['threads'] for s in samples),
         vmhwm_kib=hwm, udp_send_queue_peak=sendq, tcp_send_queue_peak=max(s['tcp_sendq'] for s in samples),
         receive_queue_peak=max(s['receiveq'] for s in samples), busy_sndbuf=samples[0]['busy_tb'], buffers_held_peak=peak,
         total_peak=hwm * 1024 + max(s['udp_sendq'] + s['tcp_sendq'] + s['receiveq'] for s in samples))

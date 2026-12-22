@@ -574,7 +574,8 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             c.last_ms = w.now;
             if (dir == 0) w.stats.bytes_up.add(n) else w.stats.bytes_down.add(n);
             kick(w, ci, dir);
-            if (d.send.queued >= w.listeners[c.lid].cfg.recv_high) pauseRecv(w, ci, dir);
+            const lc = w.listeners[c.lid].cfg;
+            if (d.send.queued >= lc.recv_high or d.send.held >= buffersHigh(w, lc)) pauseRecv(w, ci, dir);
         }
     } else if (cqe.res == 0) {
         d.flags.eof = true;
@@ -610,6 +611,16 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_sequence = 0;
     }
     if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
+}
+
+/// The buffers at which a direction stops receiving, whatever is in them:
+/// four times what `recv_high` bytes fill. Bytes alone do not bound them
+/// (#185): each short message of a stream takes a buffer of its own, and one
+/// relay whose peer had stopped reading took a worker's whole arena with a
+/// few hundred kilobytes. Bulk data fills its buffers better than a quarter
+/// and meets the bound in bytes first, as before.
+fn buffersHigh(w: *const Worker, lc: *const @import("config.zig").Listener) u32 {
+    return @max(2, 4 * (lc.recv_high / w.br.bsize));
 }
 
 fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
@@ -715,7 +726,7 @@ fn maybeUnpause(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
     const lc = w.listeners[c.lid].cfg;
-    if (d.flags.paused and d.send.queued <= lc.recv_high / 2) {
+    if (d.flags.paused and d.send.queued <= lc.recv_high / 2 and d.send.held <= buffersHigh(w, lc) / 2) {
         d.flags.paused = false;
         armRecv(w, ci, dir);
     }
@@ -892,8 +903,8 @@ fn holdsForPeer(c: *const Conn) bool {
 
 test "Conn stays compact across supported zero-copy slot layouts" {
     const expected_size: usize = switch (ZC_SLOTS) {
-        4 => if (wrk.evidence_enabled) 224 else 152,
-        8 => if (wrk.evidence_enabled) 320 else 184,
+        4 => if (wrk.evidence_enabled) 232 else 160,
+        8 => if (wrk.evidence_enabled) 328 else 192,
         else => unreachable,
     };
     try comptime std.testing.expectEqual(expected_size, @sizeOf(Conn));
@@ -1267,6 +1278,37 @@ test "relay: a receive past recv_high is cancelled, and re-armed once the backlo
     try std.testing.expectEqual(r.recv(0), rearmed.user_data);
     _ = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(b));
     try t.expectNoSqe();
+}
+
+// #185. Short messages that arrive one by one take a whole buffer each. With
+// bytes alone to bound them, a relay whose peer has stopped reading held every
+// buffer of the worker long before `recv_high`, and nothing else was served.
+test "relay: short messages behind a peer that does not read pause the receive by the buffers they hold" {
+    var t: TestWorker = undefined;
+    // Two buffers' worth of bytes, so eight buffers.
+    try t.init(.{ .recv_high = 2 * TestWorker.buffer_size });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const first = t.arrive(r.recv(0), "0", true);
+    const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(first)[0..1]);
+    for (0..6) |_| _ = t.arrive(r.recv(0), "m", true);
+    try t.expectNoSqe();
+    _ = t.arrive(r.recv(0), "m", true);
+    const cancel = try expectCancel(&t, r.recv(0));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].backpressure.get());
+    try std.testing.expectEqual(@as(u32, 8), t.w.br.held);
+    t.complete(cancel.user_data, 0, 0);
+    t.fail(r.recv(0), .CANCELED, 0);
+    try t.expectNoSqe();
+
+    // The peer reads: one buffer back is not yet half, all of them are.
+    t.complete(s.user_data, 1, 0);
+    const rest = try t.expectSqe(.SENDMSG);
+    try t.expectNoSqe();
+    t.complete(rest.user_data, 7, 0);
+    try std.testing.expectEqual(r.recv(0), (try t.expectSqe(.RECV)).user_data);
+    try std.testing.expectEqual(@as(u32, 0), t.w.br.held);
 }
 
 test "relay: closing cancels each operation by its user_data, closes both sockets, and frees after the last completion" {

@@ -166,6 +166,7 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183, and #185's
     'strand-refuse_long-submit': 'strand --cause refuse_long --refusal submit --refuse-ms 2500',
     # #185: a relay that waits for zl4 longer than idle_timeout is not idle.
     'outlast': 'outlast', 'outlast-control': 'outlast --pressure off', 'stuck': 'stuck',
+    'trickle': 'trickle',
 }
 # The refusals under a 2 s tick are red on 1f48e6f: each lap of one spent a
 # waiter's turn, and only the tick brought it back (#183).
@@ -446,7 +447,7 @@ def adapt_sustain(steps, out):
         said = r.get('violations') or []
         checks = dict(counterexample=r.get('role') == 'counterexample', valid=not r.get('invalid'),
                       violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
-                      only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):', v) for v in said))
+                      only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
         rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version')}, case=r['label'],
                               checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
         rows[n]['label'] = r['label']

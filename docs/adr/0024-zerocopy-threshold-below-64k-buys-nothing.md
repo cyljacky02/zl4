@@ -195,13 +195,13 @@ zcrx and a physical NIC (#38); churn.
 
 **Revalidated on writing (2026-09-04; intervention addendum checked
 2026-09-05):** the slot mechanism then lived in TCP's `kick`. Its current
-home is `SendPipeline.submit` (`src/send_pipeline.zig:280-298`, the
+home is `SendPipeline.submit` (`src/send_pipeline.zig:285-303`, the
 `zc_pending` scan over `ZC_SLOTS`; `:323-335`, `slot` staying `COPYING`
 (`0xFFFF`) and the send going `prep_sendmsg` / `prep_send` when no bit is
 clear). `ZC_SLOTS` is the allowlisted build option at
 `src/send_pipeline.zig:72`, four by default and eight experimental only
 (ADR-0026). Issue #72's eligibility predicate and its `zerocopy` / `no_slot`
-accounting now live at `src/send_pipeline.zig:280` and `:355-359`, with the
+accounting now live at `src/send_pipeline.zig:285` and `:360-364`, with the
 payload length prepared on the send SQE; the ENOMEM backoff remains outside
 the predicate. Every figure in the original tables and bullets is
 quoted from `2026-09-04b-linode/tw-bulk.log`'s `AGG RESULTEFF` lines and

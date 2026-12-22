@@ -1,0 +1,129 @@
+# #185 contract: quiet services beside sustained overload
+
+Committed before any counted row. It fixes what zl4 promises for the opt-in
+profile of the README ("Isolating a quiet service from a busy one"), how that
+is measured, and what makes a row invalid. The numbers are the closing
+decisions of 2026-12-22 for #167, taken from the bounds #184 froze. They are
+not tuned after a counted row: a change is a new version of this file, and
+rows keep the version they ran under.
+
+## What is promised
+
+Isolation **between listeners in different cells**, where the busy ones are
+UDP listeners in an enforced cell whose budgets leave the others their
+buffers. For each valid repetition, UDP and TCP judged apart:
+
+| | Bound |
+| --- | --- |
+| Quiet service, during the overload | every message answered, whole and once; at least **99.9 %** within **50 ms**; none shed |
+| After the overload ends | every message sent from **1 s** after it on answered within 50 ms |
+| Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket |
+| Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
+| TCP bytes | never lost, altered or cut short, on any relay |
+
+**Refused, in words and not measured here:** isolation between clients of one
+UDP listener, which share one socket; isolation from a busy TCP listener,
+which cannot be in an enforced cell; isolation of a worker's CPU time.
+
+## Rows
+
+`test/wire/cell_budget.py sustain` (`cell_sustain.py`), through
+`cell_budget.sh` and `wire_verdict.py`, listed as the laboratory suite
+`cell_sustain` of `.github/process_wire.py`. One worker, so every service
+shares it. One row is a geometry and a load:
+
+| Geometry | Arena | Shaped path | Busy cell | Flows per busy listener |
+| --- | --- | --- | --- | --- |
+| `constrained` | 128 x 4 KiB | 1,024 kbit/s | `max_buffers 112` | 8 |
+| `default` | 8,192 x 32 KiB | 65,536 kbit/s | `max_buffers 7168` | 128 |
+
+The cap is 7/8 of the arena in both, about a second of the path. The busy
+listeners have `sndbuf 1`.
+
+| Load | What is added to the quiet services |
+| --- | --- |
+| `quiet` | nothing: the quiet control |
+| `one` | one busy UDP listener |
+| `two` | two |
+| `retired` | two, whose flows are silent after one second and end (`idle_timeout 250ms`) with replies still pending; new flows follow |
+| `tcp` | two, and the reverse pressure: a TCP listener with 4 relays whose clients and servers both write all they have and read nothing until the relief. The cell's cap is 64 (`constrained`) or 6,144 (`default`) here, to leave room for what `recv_high` lets those relays hold |
+| `two-off` | the negative control: the offers of `two` without the profile, no cell and the default send buffer |
+
+- **Credit.** With the profile the arena must never be exhausted (positive
+  credit in every sample). Without it, it must be (zero credit), and the rules
+  for recovery, backlog and TCP bytes hold there all the same: no waiter may
+  be stranded.
+- **Offers.** Open loop: by the clock, whatever was answered. From t0, 2 s of
+  quiet offers alone, then steps of 4 s at one, two and four times what the
+  path carries, then the relief: the offers stop and the shaping is lifted.
+  The quiet offers go on for 4 s more. From 2 s after the relief every open
+  busy flow is answered again for 1 s. `two` and `two-off` are offered the
+  same schedule of datagrams.
+- **Plateau.** The last step must be past it: it carries at most 1.10 times
+  the bytes of the step before, though it is offered twice as many.
+- **Quiet services.** One UDP message and one message on an established TCP
+  relay every 10 ms each (1,200 of each under load), of 8 to 1,472 and 16 or
+  1,000 bytes. A late answer is one after 50 ms, counted from the send. The
+  TCP stream must be exact both ways and end with both ends of stream.
+- **Busy datagrams** of 0, 64, 300, 512, 1,200, 1,472 and 2,048 bytes, each
+  but the empty ones carrying its listener, flow and number. Useful means whole
+  within 1 s; useful, late and missing are reported, not judged.
+- **Peers** are processes of their own: the quiet client, the quiet backend,
+  the busy backends, the busy clients (behind the shaped path, in a network
+  namespace of their own) and the two ends of the stuck relays. Each reports
+  only what it sent and received.
+
+## Order and repetitions
+
+Five repetitions of the twelve rows, per kernel. Repetition `r` starts `2 r`
+places further in the list. One run per kernel on the frozen candidate, arm64,
+6.12.115 and 6.18.68, each under the guest's timing lock with nothing else
+running. A capability shown on arm64 is not claimed as a deadline on x86_64.
+
+## What makes a row invalid
+
+An invalid row says nothing about zl4. It is kept, and the row is run once more
+after the list; if that is invalid too, the value is missing, and is reported
+as missing. A row is **never** invalid for a quiet message that came late.
+
+1. The quiet client fell behind its own clock: any send more than 20 ms late,
+   or more than 1 % over 10 ms.
+2. The busy offers were not made: more than 0.5 s behind schedule, or more
+   than 2 % skipped for want of a flow.
+3. The shaped path's own queue dropped a datagram.
+4. The pressure was not there: the last step still carried more (above); with
+   the profile, the cell was never at its cap or shed nothing; without it, the
+   arena was never exhausted; no flow retired with replies pending
+   (`retired`); the TCP relays were not stuck (`tcp`).
+5. A peer process or the driver failed, or the kernel, boot or binary digest
+   is not the run's.
+
+## Verdict
+
+- A row with the profile **passes** if every bound above holds, every busy
+  datagram offered is received whole or lost under a name (a zl4 rejection by
+  reason, or a kernel counter), and the counters that must stay 0 do.
+- A `two-off` row must be valid and **fail the quiet bound**, and only that.
+  If it holds the quiet bound, the load proves nothing and the criterion is
+  not met.
+- The criterion is met on a kernel when all five repetitions of all twelve
+  rows are as required. One failure is a failure: it is a defect to explain
+  and repair, and the run is repeated whole on the repaired build.
+
+## Reported beside the verdict
+
+For each row, without a limit: the quiet services' on-time share, median and
+oldest wait (an unanswered message counts until the row's end); useful, late
+and missing busy datagrams by listener and step; sheds by scope and kind; the
+kernel's drops; the time to quiescence; the worker's CPU time in all and per
+busy datagram offered; and the total memory: `VmHWM` and the sampled peak of
+every zl4 socket's queues, **UDP send queues included**, which no memory
+cgroup charges. Sampled every 100 ms, so not a true maximum. With and without
+the profile these are read at matched offers.
+
+## Not claimed
+
+One arm64 guest per kernel, loopback and one veth pair. No physical NIC, no
+offers that saturate a worker's CPU, and no fairness between busy clients.
+Rows of the `credit` suite (#183) carry zero and sub-threshold credit in more
+detail, and its `outlast` and `stuck` rows the idle clock during a shortage.

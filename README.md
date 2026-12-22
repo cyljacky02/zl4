@@ -318,8 +318,10 @@ laboratory guests. It is not a deadline on your hardware.
   `flow_max_pending` and `flow_max_bytes` limit what one flow holds, not that.
   Give clients that need isolation a listener of their own, in another cell.
 - **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
-  Each relay is bounded by `recv_high` per direction, in payload bytes, so
-  size `recv_high` and the number of relays to leave the others their buffers.
+  Each direction of a relay is bounded by `recv_high`, and by four times the
+  buffers that many bytes fill, plus what its socket's receive buffer held
+  when the bound was met. Size `recv_high`, `rcvbuf` and the number of relays
+  to leave the others their buffers.
 - **Isolation of CPU time.** Listeners of one worker share its thread. Offers
   that saturate a worker slow every listener on it.
 
@@ -528,8 +530,13 @@ Two independent mechanisms, both necessary:
   half that. The backlog counts everything the connection pins: unsent
   buffers and, since 2026-08-31, bytes held by in-flight zero-copy sends
   awaiting their notification — excluding those was issue #20, and it let a
-  slow zero-copy receiver hold 5x what the bound admitted. One slow
-  destination cannot pin the worker's whole buffer pool.
+  slow zero-copy receiver hold 5x what the bound admitted. The bound holds in
+  buffers too, at four times the number `recv_high` bytes would fill (64 with
+  the defaults): each short message that arrives alone takes a buffer of its
+  own, and with bytes alone one relay to a server that had stopped reading
+  held all 8,192 buffers with 260 KB of 32-byte messages, and everything else
+  on its worker stood still (#185). One slow destination cannot pin the
+  worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
@@ -1735,12 +1742,13 @@ stock does here — and on an RSS NIC it is the mechanism that would create that
 alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
-plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+plus about 160 bytes per connection slot and 92 per UDP session slot. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.
 
-**`recv_high`** bounds how much one connection can hold — unsent backlog and
+**`recv_high`** bounds how much one connection can hold in each direction, in
+bytes and in the buffers they take (see "Flow control") — unsent backlog and
 zero-copy-pinned bytes both, so the sizing rule is honest with `zerocopy_min`
 set. The product of `recv_high` and your expected number of
 simultaneously-backlogged connections should stay well under the arena size,

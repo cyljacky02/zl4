@@ -107,6 +107,13 @@ Scenarios (every one prints one JSON row; see `verdict`):
            peers, give every buffer back, and a request that waited on another
            listener must then arrive. Without that end, nothing would.
 
+  trickle  Reverse pressure from one TCP relay (#185). Its server reads
+           nothing, and once the socket buffers between are full its client
+           writes 32-byte messages, 2,000 a second. Each arrives alone and
+           takes a buffer. With `recv_high` at an eighth of the arena the
+           relay must stop short of taking all of it, and a request to a quiet
+           listener must be answered as fast as before.
+
 Every row names the rules it evaluated in `checks`, true only if held.
 Exit status: 0 requirement met, 1 requirement violated with valid
 preconditions, 2 invalid run (precondition or harness failure); `verdict` is
@@ -135,7 +142,7 @@ SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
-ap.add_argument('scenario', choices=('credit', 'fair', 'zero', 'nopress', 'strand', 'outlast', 'stuck'))
+ap.add_argument('scenario', choices=('credit', 'fair', 'zero', 'nopress', 'strand', 'outlast', 'stuck', 'trickle'))
 ap.add_argument('--geometry', choices=('small', 'default'), default='small')
 ap.add_argument('--free', type=int, default=None)
 ap.add_argument('--paced', action='store_true')
@@ -146,7 +153,7 @@ ap.add_argument('--waiters', type=int, default=1, help='short listeners in fair 
 ap.add_argument('--stream', action='store_true', help='fair: the long listener gets a steady stream for the whole window')
 ap.add_argument('--rate', type=float, default=1000, help='--stream periods per second')
 ap.add_argument('--batch', type=int, default=1, help='--stream requests sent back to back each period')
-ap.add_argument('--tick', default=None, help='worker tick (5s; strand 2s; outlast and stuck 100ms); long so a tick cannot be the recovery path')
+ap.add_argument('--tick', default=None, help='worker tick (5s; strand 2s; outlast, stuck and trickle 100ms); long so a tick cannot be the recovery path')
 ap.add_argument('--cause', choices=('none', 'retire', 'reset', 'reuse', 'refuse', 'refuse_long'), default='none', help='strand')
 ap.add_argument('--pressure', choices=('on', 'off'), default='on', help='strand, outlast: off is the control')
 ap.add_argument('--bound', type=float, default=250, help='strand: ms from the credit to the last waiter')
@@ -179,7 +186,7 @@ count = 8192 if large else 64
 if args.free is None:
     args.free = {'credit': 7, 'fair': 3, 'nopress': count, 'strand': 3}.get(args.scenario, 0)
 strand = args.scenario == 'strand'
-idle = args.scenario in ('outlast', 'stuck')
+idle = args.scenario in ('outlast', 'stuck', 'trickle')
 if idle and (large or args.free or args.tick):
     invalid(f'{args.scenario}: small geometry, nothing free, its own tick')
 args.tick = args.tick or ('2s' if strand else '100ms' if idle else '5s')
@@ -322,9 +329,11 @@ if idle:
     IDLE_MS, TICK_MS = 1000, 100
     tsrv = socket.create_server((host, 0))
     tsrv.settimeout(2)
-    # stuck: a small send buffer, so that the server's silence reaches zl4.
-    config += (f'drain_timeout 1s\nlisten tcp {host}:{T_PORT} {{\n idle_timeout {IDLE_MS}ms\n'
-               f'{" sndbuf 4096" + chr(10) if args.scenario == "stuck" else ""} server {host}:{tsrv.getsockname()[1]}\n}}\n')
+    # A small send buffer, so that the server's silence reaches zl4; and for
+    # trickle a relay that stays, and whose bytes would fill 8 buffers of 64.
+    lines = {'outlast': f' idle_timeout {IDLE_MS}ms\n', 'stuck': f' idle_timeout {IDLE_MS}ms\n sndbuf 4096\n',
+             'trickle': ' idle_timeout 0\n sndbuf 4096\n rcvbuf 16k\n recv_high 32k\n'}[args.scenario]
+    config += (f'drain_timeout 1s\nlisten tcp {host}:{T_PORT} {{\n{lines} server {host}:{tsrv.getsockname()[1]}\n}}\n')
     for n, p in (('X', X_PORT), ('Y', Y_PORT), ('Z', Z_PORT)):
         backend[n], client[n] = udp(), udp()
         client[n].connect((host, p))
@@ -903,6 +912,60 @@ def run_stuck():
                                                               'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
 
 
+def run_trickle():
+    """The `trickle` scenario, from the relay opened to its rules."""
+    w = row['witness'] = {}
+    client['Y'].settimeout(1)
+    backend['Y'].settimeout(1)
+
+    def ask():
+        """How long a request to the quiet listener takes to arrive, or None."""
+        began = time.monotonic()
+        client['Y'].send(b'quiet')
+        try:
+            assert backend['Y'].recvfrom(64)[0] == b'quiet'
+        except socket.timeout:
+            return None
+        return round((time.monotonic() - began) * 1000, 3)
+    w['before_ms'] = ask()
+    head, far = relay(T_PORT)
+    head.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    head.setblocking(False)
+    deadline = time.monotonic() + 3
+    while not metrics()['bufs_held']:      # the buffers between first
+        if time.monotonic() > deadline:
+            invalid('the relay never waited for its server')
+        try:
+            head.send(b'f' * 8192)
+        except BlockingIOError:
+            pass
+        time.sleep(.001)
+    w['held_at_first'] = metrics()['bufs_held']
+    wrote, refused, due = 0, 0, time.monotonic()
+    held, ages = [], []
+    for n in range(4000):
+        try:
+            wrote += head.send(b'm' * 32)
+        except BlockingIOError:
+            refused += 1
+        due += .0005
+        time.sleep(max(0, due - time.monotonic()))
+        if n % 400 == 399:
+            held.append(metrics()['bufs_held'])
+            ages.append(ask())
+    w.update(wrote=wrote, refused=refused, held=held, quiet_ms=ages)
+    # A buffer for each 32-byte message, or most: a pace that let them gather
+    # would press nothing.
+    if wrote < 2000 * 32 and not refused:
+        invalid(f'the client wrote only {wrote} bytes')
+    rule('trickle.arena_not_taken', max(held) < count, f'one relay held {max(held)} of {count} buffers')
+    rule('trickle.quiet_listener_served', all(a is not None and a <= args.bound for a in ages), f'requests took {ages} ms, bound {args.bound}')
+    final = metrics(STRAND_KEYS, IDLE_KEYS)
+    row['final'] = final
+    rule('no_unexpected_counters', not any(final[k] for k in ('udp_dropped', 'io_errors', 'cq_overflow', 'sq_full',
+                                                              'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
+
+
 with tempfile.TemporaryDirectory() as root:
     cfg, log = Path(root) / 'cfg', Path(root) / 'log'
     cfg.write_text(config)
@@ -935,7 +998,7 @@ with tempfile.TemporaryDirectory() as root:
 
         if strand or idle:
             row['pid'] = p.pid
-            {'strand': run_strand, 'outlast': run_outlast, 'stuck': run_stuck}[args.scenario]()
+            {'strand': run_strand, 'outlast': run_outlast, 'stuck': run_stuck, 'trickle': run_trickle}[args.scenario]()
             row['violations'] = bad
             status = 1 if bad else 0
             raise StopIteration

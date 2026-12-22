@@ -479,7 +479,7 @@ with tempfile.TemporaryDirectory() as root:
         row['launch_cell_lines'] = [ln for ln in log.read_text().splitlines() if ' cell ' in ln or 'contention' in ln][:40]
 
         if sc == 'sustain':
-            row['violations'], why = cell_sustain.run(sys.modules[__name__], sustained, p, row, broken)
+            row['violations'], why = cell_sustain.run(sys.modules[__name__], sustained, p, row, broken, root)
             if why:
                 row['invalid'] = '; '.join(why)
             status = 2 if why else 1 if row['violations'] else 0
