@@ -383,7 +383,16 @@ pub const Stats = struct {
     sq_full: Counter = .{},
     buf_exhausted: Counter = .{},
     backpressure: Counter = .{},
+    /// Relays and sessions ended by `idle_timeout`: their peers were silent.
     timeouts: Counter = .{},
+    /// Idle deadlines that found the relay or session waiting for zl4 itself,
+    /// with what a peer had sent still unread for want of a buffer or unsent
+    /// because the ring refused it (#185). Its peer is not idle: it was kept.
+    local_waits: Counter = .{},
+    /// The TCP relays such a deadline ended all the same, because they also
+    /// held buffers for a peer that had taken nothing for `idle_timeout`
+    /// (`tcp.holdsForPeer`). What waited was not relayed. Not in `timeouts`.
+    local_wait_closed: Counter = .{},
     /// Relays ended because the peer went away — reset, aborted or gone before
     /// we could write. Routine at scale, and deliberately kept out of
     /// `io_errors` so that counter stays usable as an alert signal.
@@ -437,13 +446,13 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 86 words (43 scalar counter/gauge fields, the histogram's 18 counter
+    // 88 words (45 scalar counter/gauge fields, the histogram's 18 counter
     // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
     // move refusal reasons, #182 adding `cell_flows` to both and `budget`
     // to moves) plus the two
     // directional ledgers. Keep both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((86 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((88 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];

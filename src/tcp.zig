@@ -839,18 +839,51 @@ pub fn retry(w: *Worker, ci: u32) void {
     }
 }
 
+/// `idle_timeout` ends a relay whose peers are silent, not one that waits for
+/// zl4 (#185). The clock is not stopped while it waits: the deadline comes
+/// when it would have, and what it finds then decides. Kept, the relay is
+/// looked at again an `idle_timeout` later at most. Whatever ended the wait
+/// was activity and started the clock again, so after a wait a silent peer
+/// has one whole `idle_timeout`, as after any other byte.
 pub fn onTimeout(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .free or c.state == .closing) return;
     const lc = w.listeners[c.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
     const idle = w.now -| c.last_ms;
-    if (idle >= lc.idle_timeout_ms) {
+    if (idle < lc.idle_timeout_ms)
+        return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
+    if (!waitsForUs(w, ci)) {
         w.stats.timeouts.inc();
-        beginClose(w, ci);
-    } else {
-        w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
+    } else if (!holdsForPeer(c)) {
+        w.stats.local_waits.inc();
+        return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms);
+    } else w.stats.local_wait_closed.inc();
+    beginClose(w, ci);
+}
+
+/// Whether the relay waits for zl4 itself: for room in the ring to send what
+/// it has received, or for a buffer to read what a peer has sent, an end of
+/// stream included. The kernel says whether anything is there to read, so a
+/// relay whose peers said nothing is idle however short zl4 is. A paused
+/// direction waits for the peer that does not take what zl4 holds for it.
+fn waitsForUs(w: *Worker, ci: u32) bool {
+    const c = w.conns.at(ci);
+    for (&c.dirs, 0..) |*d, i| {
+        if (d.send.status() == .ready) return true;
+        if (d.arm.inFlight() or d.flags.paused or d.flags.eof) continue;
+        if (sys.readable(srcFd(c, @intCast(i)))) return true;
     }
+    return false;
+}
+
+/// Whether the relay holds buffers for a peer: bytes the kernel has been
+/// given and the peer has not taken. Such a relay is not kept for what else
+/// waits. It is part of the shortage, and relays like it could otherwise hold
+/// the whole arena against each other for ever. One that is kept holds none.
+fn holdsForPeer(c: *const Conn) bool {
+    for (&c.dirs) |*d| if (d.send.queued > 0 and d.send.status() != .ready) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1538,6 +1571,7 @@ test "relay: idle_timeout does not end a relay whose peer's bytes or end of stre
         for (0..12) |_| tickAfter(&t, 250);
         try std.testing.expectEqual(State.active, r.state(&t));
         try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
+        try std.testing.expectEqual(@as(u64, 3), t.shared.stats[0].local_waits.get());
 
         // The buffers come back: the receive is submitted, and what waited is
         // relayed.
@@ -1588,6 +1622,7 @@ test "relay: a relay with nothing waiting ends at idle_timeout though its receiv
     for (0..2) |_| tickAfter(&t, 250);
     try std.testing.expectEqual(State.closing, r.state(&t));
     try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].local_waits.get());
 }
 
 // A relay that holds buffers itself is part of the shortage. Were it kept for
@@ -1609,4 +1644,7 @@ test "relay: a relay whose peer took nothing for idle_timeout ends though its ot
     try std.testing.expectEqual(@as(usize, 4), linux.write(peers[1], "held", 4));
     for (0..5) |_| tickAfter(&t, 250);
     try std.testing.expectEqual(State.closing, r.state(&t));
+    // Said for what it was, not as an idle peer.
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].local_wait_closed.get());
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
 }

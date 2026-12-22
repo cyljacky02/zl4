@@ -3860,6 +3860,7 @@ fn refusedSendIsNotIdle(fx: *Fixture) !void {
     fx.tick();
     try std.testing.expectEqual(tcp.State.active, c.state);
     try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.local_waits.get());
 
     try fx.ringAccepts();
     w.finishLap();
