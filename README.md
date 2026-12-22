@@ -547,6 +547,23 @@ under pressure on Linux 6.12.115. There is no kernel-version switch, retry
 queue or ordering guarantee. A successful local send is not proof of receipt;
 stopping the proxy can still cut off pending replies.
 
+**What arrives before a flow's first request is not a reply.** The kernel gives
+a new upstream socket its port before it connects it, and delivers to that port
+from then on: whatever anyone sends in between, and what the backend still
+sends to whoever had the port before. So the first request goes to the kernel
+with a look at the socket right in front of it. A datagram found there, or
+received before the request was sent, is dropped, counted in
+`zl4_udp_rejected{direction="down",reason="early"}`, and ends the flow, since
+more may be waiting that nothing could tell from a reply. The request may still
+reach the backend; it is not replayed, and its reply is lost as a UDP reply can
+be. The client's next datagram opens a flow on a new socket. The two steps are
+neighbours inside one system call. What reaches the socket after the look is
+still taken for a reply: a datagram that lands between the two; one that the
+kernel was already delivering, on another CPU, when the socket was connected
+(seen only with a third program flooding the very port being opened); and a
+late one to the port's earlier user that arrives after the request, which
+nothing on the socket can tell apart.
+
 **New flows wait for ports; established ones do not wait for new flows.** The
 kernel picks a new upstream socket's port by searching its table of bound
 sockets inside the worker's own `connect`. With most of the automatic range
@@ -1664,7 +1681,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, received before the flow's first request, or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
 | `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too), `connect` (the backend's: also in `zl4_connect_failed`) and `cell_flows` (the flow's enforced cell already holds its `max_flows` bindings, retiring ones included; #182). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source` and `cell_flows` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
@@ -1701,7 +1718,8 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 * `received` counts datagrams taken off a socket, even empty and oversized
   ones. `rejected{direction,reason}` partitions pre-queue losses into
   `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`,
-  `move`, `budget`. `flows_refused` breaks down `admission`, `moves_refused`
+  `move`, `budget`, `early` (`down` only: on the flow's upstream socket before
+  its first request was sent). `flows_refused` breaks down `admission`, `moves_refused`
   breaks down `move` (#172; with its own `budget` reason for a move's
   trigger, whose datagram is in `budget`, not `move`), and `zl4_cell_shed`
   breaks down `budget` by cell, scope and kind (#182). `deferred` is a gauge of datagrams
