@@ -175,6 +175,15 @@ each guest, and `dba2290` still fails.
   deadline, and a target has at most one check in flight. Its witnesses are
   #169's exact rise count and the absence of passes at silent backends. No
   row sends a SYN-ACK after the deadline.
+  *(Corrected 2026-12-22: true of the rows recorded here, not of #170's
+  later rows. `late` completes the handshake, SYN-ACK included, only after
+  the deadline while the proxy is paused; `paused` and `greeting` complete
+  it in time but are looked at after the deadline, `greeting` with a
+  banner sent after it. Their records are
+  [`../2026-12-20-issue170-clock/`](../2026-12-20-issue170-clock/README.md)
+  and [`../2026-12-20-issue170-honesty/`](../2026-12-20-issue170-honesty/README.md).
+  The statement above about a late answer, and the record, are otherwise
+  left as they were.)*
 - No real data-path overload competes for the checker's descriptors. Only
   the RLIMIT emulates that.
 - The #162 native UDP candidate is not ported. It stays a separate patch on
