@@ -226,6 +226,21 @@ listen udp 0.0.0.0:5302 { cell quiet server 10.0.0.8:53 }
   is free, after its last send and its close, so retiring bindings and a
   replacement being made both count. A new flow above it is refused under
   `zl4_udp_flows_refused{reason="cell_flows"}`; a move is deferred.
+- Retiring bindings (#187). A binding replaced by a move, or closed with
+  operations still in flight, retires: it has left lookup but keeps its
+  slot, flow credit and sends until its last completion (its own socket,
+  with its descriptor and source port, until that socket's close
+  completes). A cell
+  may bound that overlap: `flow_max_retiring N` (a flow's replaced
+  generations still retiring) and `max_retiring N` (the cell's retiring
+  bindings, per worker), each at least 1, enforced cells only, no
+  `overload shed` needed. A move that would retire one more than either
+  waits: deferred under `zl4_udp_moves_refused{reason="retiring"}` and
+  `zl4_cell_moves_deferred{cell,scope="flow|cell"}`; the flow keeps its
+  binding and the datagram that asked is dropped. New flows are never
+  refused for it, and the limits count retiring bindings, never open ones.
+  The product has no movement policy (#162 is held), so this matters only
+  where a move is made.
 - Buffer and send budgets are per worker; the kernel's hash still picks each
   flow's worker. They count buffers zl4 retains: the kernel picks a buffer
   for an arriving datagram before zl4 sees it, so one that is then shed
@@ -241,13 +256,17 @@ take reserved buffers); an enforced cell with nothing to enforce; budgets in
 a `best_effort` cell (except consent to a sibling's reserve) or on a
 listener outside an enforced one; a zero send or buffer cap, a
 buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
-`flow_max_pending` above 64, and reserves summing to more than the arena.
+`flow_max_pending` above 64, and reserves summing to more than the arena;
+`max_retiring` or `flow_max_retiring` of 0 or in a `best_effort` cell.
 
 The stats endpoint adds, only when some cell is enforced:
 `zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
 held), `zl4_cell_pending`, `zl4_cell_pending_peak`, `zl4_cell_pending_bytes`,
 `zl4_cell_pending_bytes_peak`, `zl4_cell_flows`, `zl4_cell_flows_peak` and `zl4_cell_flows_refused` per
-enforced cell; `zl4_cell_shed` per cell; and `zl4_listener_buffers_held`,
+enforced cell, with `zl4_cell_flows_active`, `zl4_cell_flows_retiring`,
+`zl4_cell_flows_retiring_peak` (the most on any one worker),
+`zl4_cell_flows_allocatable` (credits left under `max_flows`, absent without
+one) and `zl4_cell_moves_deferred{cell,scope}` (#187); `zl4_cell_shed` per cell; and `zl4_listener_buffers_held`,
 `zl4_listener_buffers_peak`, `zl4_listener_pending`,
 `zl4_listener_pending_peak`, `zl4_listener_pending_bytes` and
 `zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
@@ -1786,8 +1805,9 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, received before the flow's first request, or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
 | `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too), `connect` (the backend's: also in `zl4_connect_failed`) and `cell_flows` (the flow's enforced cell already holds its `max_flows` bindings, retiring ones included; #182). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source` and `cell_flows` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot, its flow credit and its send charges until its last one (its upstream socket's descriptor and source port return when that socket's close completes, which can be earlier); and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
-| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park), `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send) and `budget` (the triggering datagram would exceed an enforced cell's send budget; that datagram is counted in `zl4_udp_rejected{direction="up",reason="budget"}`, not under `move`; #182). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
+| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park), `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send), `budget` (the triggering datagram would exceed an enforced cell's send budget; that datagram is counted in `zl4_udp_rejected{direction="up",reason="budget"}`, not under `move`; #182) and `retiring` (an enforced cell's `flow_max_retiring` or `max_retiring` is reached; #187). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused work is asked for again within milliseconds, until the ring takes it, and stalls for as long as the ring refuses; each such retry that is refused counts here too. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |

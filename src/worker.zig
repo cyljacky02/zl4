@@ -490,6 +490,7 @@ pub const Worker = struct {
         }
         if (self.has_udp) {
             try self.sessions.init(per_worker);
+            self.stats.udp_sessions_allocatable.set(per_worker);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
             // A power of two of u32s ends on the alignment `ReplyMsg` needs.
@@ -3670,6 +3671,115 @@ fn udpUnsentFirstRequest(fx: *Fixture) !void {
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
     try std.testing.expectEqual(Op.udp_before_ask, UD.unpack(queued(w, 1).user_data).op);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+}
+
+// #187. A replaced binding retires until its last completion, charged to
+// its flow and cell all the while. A move that would retire one more than
+// the flow's declared limit waits, however few bindings are open, and goes
+// once that last completion has freed the old generation's slot.
+test "a move waits while its flow's replaced generation still retires, and goes once its last completion frees it" {
+    try Fixture.inChild(.{
+        .proto = .udp,
+        .backends = 2,
+        .sessions = 4,
+        .sq_entries = 32,
+        .cell = .{ .name = "svc", .guarantee = .enforced, .max_flows = 8, .flow_max_retiring = 1 },
+    }, retiringGenerationWaits);
+}
+
+fn retiringGenerationWaits(fx: *Fixture) !void {
+    const w = &fx.w;
+    const b = &w.shared.budgets;
+    const led = &b.ledgers[0];
+    const cell = &led.cells[0];
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const listen = UD{ .op = .udp_recv_listen };
+
+    // A flow opens on the first backend, and its backend's reply is queued
+    // towards the client: the generation owes a send.
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+    const s0 = w.sessions.at(0);
+    try std.testing.expectEqual(@as(u16, 0), s0.backend);
+    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 0, .gen = s0.gen }, negErrno(.AGAIN), 0));
+    s0.asked = true; // an earlier request of the flow has been sent
+    const recv0 = UD{ .op = .udp_recv_up, .idx = 0, .gen = s0.gen };
+    const send0 = UD{ .op = .udp_send_up, .idx = 0, .gen = s0.gen, .aux = 0 };
+    w.dispatch(posted(recv0, 4, F_MORE | F_BUFFER | (1 << shift)));
+    var replies_buf: [8]UD = undefined;
+    const replies = queuedReplies(w, &replies_buf);
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    const reply0 = replies[0];
+    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
+    try std.testing.expectEqual(@as(u32, 0), cell.retiring.get());
+    try std.testing.expectEqual(@as(i64, 3), fx.stats.udp_sessions_allocatable.get());
+
+    // The first move commits; generation 0 retires with its sends out, and
+    // keeps its slot, flow credit and charges.
+    const s1i = try udp.replaceSession(w, 0, 0);
+    const s1 = w.sessions.at(s1i);
+    try std.testing.expectEqual(@as(u16, 1), s1.backend);
+    try std.testing.expectEqual(udp.State.closing, s0.state);
+    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
+    try std.testing.expectEqual(@as(u32, 1), cell.retiring.get());
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
+    try std.testing.expectEqual(@as(i64, 2), fx.stats.udp_sessions_allocatable.get());
+    try std.testing.expectEqual(@as(u32, 2), b.flows[0].live.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 1), led.flowRetiring(s1i));
+
+    // The second move waits for it: nothing is taken or queued, the flow
+    // keeps the binding it has.
+    const tail = w.ring.sq.sqe_tail;
+    try std.testing.expectError(error.Deferred, udp.replaceSession(w, s1i, 0));
+    try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
+    try std.testing.expectEqual(udp.State.open, s1.state);
+    try std.testing.expectEqual(@as(u32, 2), w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_moves_refused.get(.retiring));
+    try std.testing.expectEqual(@as(u64, 1), led.movesDeferred(0, .flow));
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_flows_refused.get(.sessions));
+
+    // An unrelated flow opens and ends, its last completion frees its slot:
+    // the active count falls and a slot is free. The flow still waits.
+    const other = try sys.Addr.parse("127.0.0.1:4001");
+    w.dispatch(posted(listen, @intCast(datagram(w, 2, other, "x")), F_MORE | F_BUFFER | (2 << shift)));
+    const s2 = w.sessions.at(2);
+    try std.testing.expectEqual(udp.State.open, s2.state);
+    try std.testing.expectEqual(@as(u32, 2), cell.active.get());
+    udp.closeSession(w, 2);
+    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 2, .gen = s2.gen }, negErrno(.AGAIN), 0));
+    w.dispatch(posted(.{ .op = .udp_send_up, .idx = 2, .gen = s2.gen, .aux = 2 }, 1, 0));
+    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 2, .gen = s2.gen }, negErrno(.CANCELED), 0));
+    w.dispatch(posted(.{ .op = .udp_close, .idx = 2, .gen = s2.gen }, 0, 0));
+    try std.testing.expectEqual(udp.State.free, s2.state);
+    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
+    try std.testing.expectEqual(@as(i64, 2), fx.stats.udp_sessions_allocatable.get());
+    try std.testing.expectError(error.Deferred, udp.replaceSession(w, s1i, 0));
+    try std.testing.expectEqual(@as(u64, 2), led.movesDeferred(0, .flow));
+
+    // Generation 0's completions: only the last one, its close, ends its
+    // retirement and returns what it was charged.
+    w.dispatch(posted(send0, 4, 0));
+    w.dispatch(posted(reply0, 4, 0));
+    w.dispatch(posted(recv0, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(u32, 1), cell.retiring.get());
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
+    try std.testing.expectEqual(@as(u32, 2), b.flows[0].live.load(.monotonic));
+    w.dispatch(posted(.{ .op = .udp_close, .idx = 0, .gen = s0.gen }, 0, 0));
+    try std.testing.expectEqual(udp.State.free, s0.state);
+    try std.testing.expectEqual(@as(u32, 0), cell.retiring.get());
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_retiring.get());
+    try std.testing.expectEqual(@as(i64, 3), fx.stats.udp_sessions_allocatable.get());
+    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 0), led.flowRetiring(s1i));
+
+    // Now the same flow moves.
+    const s3i = try udp.replaceSession(w, s1i, 0);
+    try std.testing.expectEqual(@as(u16, 0), w.sessions.at(s3i).backend);
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_moved.get());
+    try std.testing.expectEqual(@as(u64, 4), fx.stats.udp_moves_attempted.get());
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_deferred.get());
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_refused.get(.retiring));
 }
 
 test "UDP cancellation settles only its target and does not consume another pending send" {

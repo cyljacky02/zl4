@@ -111,6 +111,13 @@ pub const Cell = struct {
     /// UDP sends one flow may have in flight at once; null for the
     /// relay's own bound (`udp.MAX_INFLIGHT`).
     flow_max_pending: ?u32 = null,
+    /// `guarantee enforced` only (#187). Retiring bindings, replaced or
+    /// closed but still owed a completion, the cell may hold at once on each
+    /// worker before a move of one of its flows waits; null when uncapped.
+    max_retiring: ?u32 = null,
+    /// The same limit for one logical flow: its replaced generations still
+    /// retiring. A move that would retire one more waits.
+    flow_max_retiring: ?u32 = null,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -636,6 +643,10 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.flow_max_bytes = try parseSize(val);
         } else if (std.mem.eql(u8, tok, "flow_max_pending")) {
             c.flow_max_pending = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_retiring")) {
+            c.max_retiring = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "flow_max_retiring")) {
+            c.flow_max_retiring = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "burst")) {

@@ -29,6 +29,19 @@
 //! last operation and its close, so a retiring binding and a replacement
 //! being made both count.
 //!
+//! Retiring bindings (#187). A binding that was replaced, or closed with
+//! operations still in flight, retires: it has left lookup but holds its
+//! slot, flow credit and sends until its last completion, and its socket
+//! (descriptor, source port) until that socket's close completes. Each
+//! enforced cell counts its open and retiring bindings per worker, released
+//! at those true events: open at commit, retiring from close until the slot
+//! is free. `flow_max_retiring` bounds one logical flow's replaced
+//! generations still retiring, `max_retiring` the cell's on each worker. A
+//! move that would retire one more waits (`admitMove`): it is deferred, its
+//! flow keeps its binding, and nothing else is refused for it. The limits
+//! count retiring bindings themselves, never infer them from how many are
+//! open, so they hold however far the active count falls.
+//!
 //! Buffers here are retained buffers: the kernel picks a buffer from the
 //! shared ring when a datagram arrives, before anything here sees it, so a
 //! datagram that is then shed held its buffer until the next flush, never
@@ -50,6 +63,11 @@ pub const CellLimits = struct {
     /// Track send limits across replacements only for cells that requested
     /// them; another cell's request must not change this cell's behavior.
     track_flow: bool = false,
+    /// The cell requested flow send limits (`flow_max_pending`,
+    /// `flow_max_bytes`): only then do a flow's charges across replacements
+    /// bind its sends. An account kept for a retiring limit alone (#187)
+    /// sheds nothing.
+    flow_sends: bool = false,
     max_buffers: ?u32 = null,
     min_buffers: u32 = 0,
     max_pending: ?u32 = null,
@@ -57,6 +75,10 @@ pub const CellLimits = struct {
     flow_max_bytes: ?u64 = null,
     flow_max_pending: u32 = std.math.maxInt(u32),
     max_flows: ?u32 = null,
+    /// Retiring bindings on each worker (#187); null when uncapped.
+    max_retiring: ?u32 = null,
+    /// One flow's retiring generations (#187); null when uncapped.
+    flow_max_retiring: ?u32 = null,
 };
 
 /// One listener's budgets and its cell.
@@ -97,6 +119,9 @@ pub const Level = struct {
 pub const Use = struct {
     held: Level = .{},
     pending: Level = .{},
+    /// Bindings open in lookup, and bindings retiring (#187): cells only.
+    active: Level = .{},
+    retiring: Level = .{},
     /// Payload bytes of the pending sends.
     bytes: u64 = 0,
     bytes_peak: u64 = 0,
@@ -145,6 +170,8 @@ pub const Ledger = struct {
     listeners: []Use = &.{},
     /// Per cell, `shed_kinds` counters (`shedIndex`).
     shed: []u64 = &.{},
+    /// Per cell, moves deferred at a retiring limit, by `RetireScope`.
+    moves_deferred: []u64 = &.{},
 
     pub fn attach(self: *Ledger, si: u32, old: ?u32, track: bool) void {
         if (self.account_of.len == 0) return;
@@ -175,7 +202,23 @@ pub const Ledger = struct {
     pub inline fn shedCount(self: *const Ledger, cell: usize, d: Denial) u64 {
         return @atomicLoad(u64, &self.shed[shedIndex(cell, d)], .unordered);
     }
+
+    pub inline fn movesDeferred(self: *const Ledger, cell: usize, scope: RetireScope) u64 {
+        return @atomicLoad(u64, &self.moves_deferred[cell * retire_scopes + @backingInt(scope)], .unordered);
+    }
+
+    /// Replaced generations of the flow `si` serves that are still retiring:
+    /// every binding attached to its account but the open one. Zero when
+    /// its cell tracks no flow accounts.
+    pub fn flowRetiring(self: *Ledger, si: u32) u32 {
+        const f = self.flow(si) orelse return 0;
+        return f.bindings -| 1;
+    }
 };
+
+/// Which retiring limit made a move wait (#187).
+pub const RetireScope = enum { flow, cell };
+pub const retire_scopes = @typeInfo(RetireScope).@"enum".field_names.len;
 
 /// A cell's process-wide flow credits, shared by every worker.
 pub const Flows = struct {
@@ -264,6 +307,45 @@ pub const Budgets = struct {
         @atomicStore(u64, at, at.* + 1, .unordered);
     }
 
+    /// Whether worker `led` may retire one more binding of listener `lid`'s
+    /// cell to move a flow that already has `flow_retiring` generations
+    /// retiring: null when it may, else the first limit that binds, flow
+    /// first. Reads the retiring counts, never the open ones.
+    pub fn admitMove(b: *const Budgets, led: *const Ledger, lid: u16, flow_retiring: u32) ?RetireScope {
+        const ll = b.listeners[lid];
+        if (!ll.enforced) return null;
+        const cl = b.cells[ll.cell];
+        if (cl.flow_max_retiring) |m| if (flow_retiring >= m) return .flow;
+        if (cl.max_retiring) |m| if (led.cells[ll.cell].retiring.now >= m) return .cell;
+        return null;
+    }
+
+    /// Count a move `admitMove` made wait, under its listener's cell.
+    pub fn deferMove(b: *const Budgets, led: *Ledger, lid: u16, scope: RetireScope) void {
+        const at = &led.moves_deferred[@as(usize, b.listeners[lid].cell) * retire_scopes + @backingInt(scope)];
+        @atomicStore(u64, at, at.* + 1, .unordered);
+    }
+
+    /// A binding of listener `lid` was committed to lookup.
+    pub fn opened(b: *const Budgets, led: *Ledger, lid: u16) void {
+        const ll = b.listeners[lid];
+        if (ll.enforced) led.cells[ll.cell].active.up();
+    }
+
+    /// An open binding left lookup and retires until its slot is free.
+    pub fn retire(b: *const Budgets, led: *Ledger, lid: u16) void {
+        const ll = b.listeners[lid];
+        if (!ll.enforced) return;
+        led.cells[ll.cell].active.down();
+        led.cells[ll.cell].retiring.up();
+    }
+
+    /// A retiring binding's last completion came: its slot is free.
+    pub fn retired(b: *const Budgets, led: *Ledger, lid: u16) void {
+        const ll = b.listeners[lid];
+        if (ll.enforced) led.cells[ll.cell].retiring.down();
+    }
+
     pub const Claim = enum {
         /// Not an enforced cell's flow: nothing was charged.
         uncharged,
@@ -313,6 +395,7 @@ const Fixture = struct {
     cell_use: [3]Use = .{ .{}, .{}, .{} },
     listener_use: [4]Use = .{ .{}, .{}, .{}, .{} },
     shed: [3 * shed_kinds]u64 = @splat(0),
+    moves_deferred: [3 * retire_scopes]u64 = @splat(0),
     led: Ledger = .{},
     b: Budgets = .{},
 
@@ -334,7 +417,7 @@ const Fixture = struct {
                 .{ .cell = 2, .enforced = true },
             },
         };
-        fx.led = .{ .cells = &fx.cell_use, .listeners = &fx.listener_use, .shed = &fx.shed };
+        fx.led = .{ .cells = &fx.cell_use, .listeners = &fx.listener_use, .shed = &fx.shed, .moves_deferred = &fx.moves_deferred };
         fx.b = .{ .active = true, .cells = &fx.cells, .listeners = &fx.listeners, .reserving = &fx.reserving, .flows = &fx.flows, .ledgers = (&fx.led)[0..1] };
     }
 
@@ -450,6 +533,48 @@ test "flow credits are process-wide, refused at the cap and returned once" {
     fx.b.releaseFlow(0);
     fx.b.releaseFlow(1);
     try testing.expectEqual(@as(u32, 0), fx.flows[0].live.load(.monotonic));
+}
+
+// #187. Overlap is bounded by what is retiring, whatever is open.
+test "a move waits at its flow's or its cell's retiring limit, counted by scope, however few are open" {
+    var fx: Fixture = undefined;
+    fx.init();
+    fx.cells[0].flow_max_retiring = 1;
+    fx.cells[0].max_retiring = 2;
+    // Three bindings open in bulk, none retiring: any move may go.
+    for (0..3) |_| fx.b.opened(&fx.led, 0);
+    try testing.expectEqual(@as(?RetireScope, null), fx.b.admitMove(&fx.led, 0, 0));
+    // One moves: its old generation retires.
+    fx.b.opened(&fx.led, 0);
+    fx.b.retire(&fx.led, 0);
+    try testing.expectEqual(@as(u32, 3), fx.cell_use[0].active.get());
+    try testing.expectEqual(@as(u32, 1), fx.cell_use[0].retiring.get());
+    // That flow already retires one: it waits. Another flow in the cell,
+    // on the other listener, may still move.
+    try testing.expectEqual(@as(?RetireScope, .flow), fx.b.admitMove(&fx.led, 0, 1));
+    try testing.expectEqual(@as(?RetireScope, null), fx.b.admitMove(&fx.led, 1, 0));
+    fx.b.opened(&fx.led, 1);
+    fx.b.retire(&fx.led, 1);
+    // The cell retires two on this worker: a third flow waits too.
+    try testing.expectEqual(@as(?RetireScope, .cell), fx.b.admitMove(&fx.led, 0, 0));
+    // The open bindings close and the active count falls to zero; the two
+    // generations still retire, and the limit still binds.
+    for (0..3) |_| fx.b.retire(&fx.led, 0);
+    try testing.expectEqual(@as(u32, 0), fx.cell_use[0].active.get());
+    for (0..3) |_| fx.b.retired(&fx.led, 0);
+    try testing.expectEqual(@as(?RetireScope, .cell), fx.b.admitMove(&fx.led, 0, 0));
+    // One generation's last completion: room for one more.
+    fx.b.retired(&fx.led, 0);
+    try testing.expectEqual(@as(?RetireScope, null), fx.b.admitMove(&fx.led, 0, 0));
+    try testing.expectEqual(@as(u32, 5), fx.cell_use[0].retiring.getPeak());
+    // Counted under the cell, by scope; a best-effort cell never waits.
+    fx.b.deferMove(&fx.led, 0, .flow);
+    fx.b.deferMove(&fx.led, 1, .cell);
+    try testing.expectEqual(@as(u64, 1), fx.led.movesDeferred(0, .flow));
+    try testing.expectEqual(@as(u64, 1), fx.led.movesDeferred(0, .cell));
+    try testing.expectEqual(@as(?RetireScope, null), fx.b.admitMove(&fx.led, 2, 99));
+    fx.b.retire(&fx.led, 2);
+    try testing.expectEqual(@as(u32, 0), fx.cell_use[1].retiring.get());
 }
 
 test "shed counts land under the listener's cell, by scope and kind" {

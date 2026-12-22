@@ -186,6 +186,15 @@ pub const Plan = struct {
         const max_flows = if (c.max_flows) |m| std.mem.print(&mb, "{d}", .{m}) catch "?" else "none";
         if (c.guarantee == .enforced) {
             sys.info("cell {s} limits: max_flows={s} min_flows={d}; enforced: max_flows is process-wide and counts every binding from before its socket exists until its slot is free, retiring and replacement bindings included; a new flow above it is refused (zl4_udp_flows_refused reason cell_flows) and a move deferred", .{ c.name, max_flows, c.min_flows });
+            if (c.max_retiring != null or c.flow_max_retiring != null) {
+                var rb: [24]u8 = undefined;
+                var fb: [24]u8 = undefined;
+                sys.info("cell {s} retiring limits enforced on each worker: max_retiring={s} flow_max_retiring={s}; a replaced or closed binding retires until its last completion, and a move that would retire one more than either limit waits: deferred (zl4_udp_moves_refused reason retiring, zl4_cell_moves_deferred by scope), its flow keeping its binding and its datagram dropped. New flows are not refused for it", .{
+                    c.name,
+                    if (c.max_retiring) |m| std.mem.print(&rb, "{d}", .{m}) catch "?" else "none",
+                    if (c.flow_max_retiring) |m| std.mem.print(&fb, "{d}", .{m}) catch "?" else "none",
+                });
+            }
             if (c.overload == .shed) self.reportBudgets(c, index);
         } else {
             sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: a best_effort cell reserves and enforces no per-cell limit", .{ c.name, max_flows, c.min_flows });
@@ -384,10 +393,13 @@ pub const Plan = struct {
                 .min_buffers = c.min_buffers,
                 .max_pending = c.max_pending,
                 .max_bytes = c.max_bytes,
-                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null,
+                .track_flow = c.flow_max_pending != null or c.flow_max_bytes != null or c.flow_max_retiring != null,
+                .flow_sends = c.flow_max_pending != null or c.flow_max_bytes != null,
                 .flow_max_bytes = c.flow_max_bytes,
                 .flow_max_pending = c.flow_max_pending orelse udp.MAX_INFLIGHT,
                 .max_flows = c.max_flows,
+                .max_retiring = c.max_retiring,
+                .flow_max_retiring = c.flow_max_retiring,
             };
             if (out.min_buffers > 0) nreserving += 1;
             if (out.track_flow) flow_limits = true;
@@ -417,7 +429,9 @@ pub const Plan = struct {
             for (lu) |*u| u.* = .{};
             const shed = try gpa.alloc(u64, cfg.cells.len * budget.shed_kinds);
             @memset(shed, 0);
-            led.* = .{ .cells = cu, .listeners = lu, .shed = shed };
+            const moves_deferred = try gpa.alloc(u64, cfg.cells.len * budget.retire_scopes);
+            @memset(moves_deferred, 0);
+            led.* = .{ .cells = cu, .listeners = lu, .shed = shed, .moves_deferred = moves_deferred };
             if (flow_limits) {
                 const slots = wrk.Worker.perWorkerCap(cfg);
                 led.account_of = try gpa.alloc(u32, slots);
@@ -749,6 +763,10 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
                 sys.err("cell {s}: max_buffers, min_buffers, max_pending, max_bytes, flow_max_pending and flow_max_bytes need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
                 ok = false;
             }
+            if (c.max_retiring != null or c.flow_max_retiring != null) {
+                sys.err("cell {s}: max_retiring and flow_max_retiring need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
+                ok = false;
+            }
             continue;
         }
         if (tcp) {
@@ -759,8 +777,12 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             sys.err("cell {s}: guarantee enforced with min_flows {d} is not supported: a flow reserve would need a free slot on the worker the kernel's hash picks, which this build cannot keep. Enforced cells cap flows (max_flows) and reserve buffers (min_buffers)", .{ c.name, c.min_flows });
             ok = false;
         }
-        if (!asks and !listener_asks and c.max_flows == null) {
-            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit or max_flows", .{c.name});
+        if (!asks and !listener_asks and c.max_flows == null and c.max_retiring == null and c.flow_max_retiring == null) {
+            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit, max_flows or a retiring limit", .{c.name});
+            ok = false;
+        }
+        if (c.max_retiring == 0 or c.flow_max_retiring == 0) {
+            sys.err("cell {s}: max_retiring and flow_max_retiring must be at least 1: a moved flow's old binding retires until its last completion, so 0 would refuse every move", .{c.name});
             ok = false;
         }
         if (c.max_buffers) |m| {
@@ -1327,7 +1349,7 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     try testing.expect(b.active);
     try testing.expectEqual(@as(usize, 2), b.ledgers.len);
     try testing.expectEqual(@as(usize, 3), b.cells.len);
-    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .flow_sends = true, .max_buffers = 40, .max_pending = 20, .flow_max_pending = 8, .max_flows = 100 }, b.cells[0]);
     try testing.expectEqual(budget.CellLimits{ .enforced = true, .min_buffers = 16, .flow_max_pending = udp.MAX_INFLIGHT }, b.cells[1]);
     // The consenting best-effort cell is uncharged; it respects quiet's reserve.
     try testing.expect(!b.cells[2].enforced);
@@ -1341,6 +1363,37 @@ test "enforced budgets compile into the budgets the workers apply; a run without
     try testing.expectEqual(@as(u32, 9), n);
     // Worker 1's ledger is its own.
     try testing.expect(b.admit(&b.ledgers[1], 1, .{}, 0, 64) == null);
+}
+
+// #187: retiring limits, through the same parse, compile and share as main.
+test "retiring limits compile into the budgets the workers apply, need nothing else and track flows" {
+    var cfg = try compileText(
+        \\workers 2
+        \\cell svc { guarantee enforced flow_max_retiring 1 max_retiring 4 }
+        \\cell any { guarantee enforced max_retiring 2 }
+        \\listen udp 127.0.0.1:53 { cell svc server 10.0.0.1:1 server 10.0.0.2:1 }
+        \\listen udp 127.0.0.2:53 { cell any server 10.0.0.1:1 }
+    , four_cpus);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const b = try (Plan{ .cfg = &cfg }).budgets(arena.allocator());
+    try testing.expect(b.active);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 4, .flow_max_retiring = 1 }, b.cells[0]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 2 }, b.cells[1]);
+    // Per-flow accounts exist on each worker, and the deferral counters.
+    for (b.ledgers) |*led| {
+        try testing.expectEqual(@as(usize, wrk.Worker.perWorkerCap(&cfg)), led.account_of.len);
+        try testing.expectEqual(cfg.cells.len * budget.retire_scopes, led.moves_deferred.len);
+    }
+    // The plan's own admission: listener 1's cell waits at two retiring.
+    b.opened(&b.ledgers[0], 1);
+    b.retire(&b.ledgers[0], 1);
+    b.opened(&b.ledgers[0], 1);
+    b.retire(&b.ledgers[0], 1);
+    try testing.expectEqual(@as(?budget.RetireScope, .cell), b.admitMove(&b.ledgers[0], 1, 0));
+    try testing.expectEqual(@as(?budget.RetireScope, null), b.admitMove(&b.ledgers[1], 1, 0));
+    try testing.expectEqual(@as(?budget.RetireScope, .flow), b.admitMove(&b.ledgers[1], 0, 1));
 }
 
 test "budgets outside the enforced envelope are refused before anything is bound" {
@@ -1370,6 +1423,13 @@ test "budgets outside the enforced envelope are refused before anything is bound
         "buffers 64\ncell a { guarantee enforced overload shed min_buffers 40 }\ncell b { guarantee enforced overload shed min_buffers 40 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
         // a reserve in a run with a TCP listener anywhere
         "cell a { guarantee enforced overload shed min_buffers 8 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        // #187: retiring limits in a best_effort cell, at zero, or with a
+        // shed they give no reason for
+        "cell a { max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { max_flows 8 flow_max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced flow_max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced overload shed flow_max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
     }) |text| expectRefused(text) catch |e| {
         std.debug.print("not refused:\n{s}\n", .{text});
         return e;

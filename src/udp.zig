@@ -427,7 +427,10 @@ inline fn overBudget(w: *Worker, lid: u16, si: ?u32, buffer: bool, bytes: u32) b
     const b = &w.shared.budgets;
     if (!b.active) return false;
     const led = &b.ledgers[w.id];
-    const flow = if (si != null and b.listeners[lid].enforced) led.flow(si.?) else null;
+    // A flow's account binds its sends only where the cell asked for flow
+    // send limits; one kept for a retiring limit alone does not (#187).
+    const ll = b.listeners[lid];
+    const flow = if (si != null and ll.enforced and b.cells[ll.cell].flow_sends) led.flow(si.?) else null;
     const why = b.admit(led, lid, .{
         .pending = if (flow) |f| f.pending else 0,
         .held_bytes = if (flow) |f| f.bytes else 0,
@@ -466,10 +469,26 @@ inline fn charge(w: *Worker, si: u32, buffer: bool, bytes: u32) void {
 /// One move is counted once in `udp_moves_attempted` and in exactly one of
 /// `udp_sessions_moved` (committed), `udp_moves_deferred` and
 /// `udp_moves_failed`.
+///
+/// A move retires `old`, so it is the one step that adds a retiring
+/// generation by choice. In an enforced cell with a retiring limit (#187) it
+/// waits, deferred as `retiring`, while the flow's own replaced generations
+/// or its cell's retiring bindings on this worker are at their limit,
+/// counted from what is retiring, never from what is open.
 pub fn replaceSession(w: *Worker, old: u32, trigger_bytes: u32) (Refusal || error{Budget})!u32 {
     const s = w.sessions.at(old);
     std.debug.assert(s.state == .open);
     w.stats.udp_moves_attempted.inc();
+    const b = &w.shared.budgets;
+    if (b.active and s.budgeted) {
+        const led = &b.ledgers[w.id];
+        if (b.admitMove(led, s.lid, led.flowRetiring(old))) |scope| {
+            b.deferMove(led, s.lid, scope);
+            w.stats.udp_moves_deferred.inc();
+            w.stats.udp_moves_refused.inc(.retiring);
+            return error.Deferred;
+        }
+    }
     // The trigger is part of admission. This issuer has exclusive use of
     // the ledger through the immediate send, just as for ensureSqRoom.
     // No credit is charged until queueing succeeds. On Budget the caller
@@ -543,7 +562,11 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         w.stats.conns_rejected.inc();
         return refuse(w, moving, .sessions);
     };
-    errdefer w.sessions.free(si);
+    noteSlots(w);
+    errdefer {
+        w.sessions.free(si);
+        noteSlots(w);
+    }
     const s = w.sessions.at(si);
     const gen = s.gen;
     s.* = .{};
@@ -618,7 +641,10 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
 
     // Commit. Publish at the head of the bucket before unlinking the old
     // generation by index. Its existing operations still own their refs.
-    if (s.budgeted) budgets.ledgers[w.id].attach(si, old, budgets.cells[budgets.listeners[lid].cell].track_flow);
+    if (s.budgeted) {
+        budgets.ledgers[w.id].attach(si, old, budgets.cells[budgets.listeners[lid].cell].track_flow);
+        budgets.opened(&budgets.ledgers[w.id], lid);
+    }
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;
@@ -841,10 +867,19 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
 // teardown
 // ---------------------------------------------------------------------------
 
+/// The table's free slots, read from the table itself (#187).
+inline fn noteSlots(w: *Worker) void {
+    w.stats.udp_sessions_allocatable.set(@as(i64, w.sessions.cap) - w.sessions.live);
+}
+
 pub fn closeSession(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     s.state = .closing;
+    // Retiring until `maybeFree` frees the slot (#187): its operations, its
+    // socket's close and its charges are still out.
+    w.stats.udp_sessions_retiring.add(1);
+    if (s.budgeted) w.shared.budgets.retire(&w.shared.budgets.ledgers[w.id], s.lid);
     sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
     // Unlink a parked receive now; an in-flight one stays retired_armed
     // until its final CQE, so teardown can retry a refused cancellation.
@@ -878,6 +913,7 @@ fn maybeFree(w: *Worker, si: u32) void {
         s.acquired = false;
     }
     if (s.budgeted) {
+        w.shared.budgets.retired(&w.shared.budgets.ledgers[w.id], s.lid);
         w.shared.budgets.ledgers[w.id].detach(si);
         w.shared.budgets.releaseFlow(s.lid);
         s.budgeted = false;
@@ -885,6 +921,8 @@ fn maybeFree(w: *Worker, si: u32) void {
     w.sess_wheel.remove(w.sessions.items, si);
     s.state = .free;
     w.sessions.free(si);
+    w.stats.udp_sessions_retiring.add(-1);
+    noteSlots(w);
 }
 
 /// Ask again for what the ring refused this session (`Worker.submitFor`),

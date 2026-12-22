@@ -88,7 +88,9 @@ log            info          # err | warn | info | debug
 # `overload shed`: even established datagrams can be dropped whole before
 # queueing in either direction. max_buffers, max_pending and max_bytes (actual
 # payload) apply per worker on a cell or listener. flow_max_pending and
-# flow_max_bytes apply per flow. A cell's min_buffers reserve requires
+# flow_max_bytes apply per flow. flow_max_retiring and max_retiring (per
+# worker) bound how many replaced or closed bindings may still be retiring
+# before a move of the cell's flows waits; they need no shed. A cell's min_buffers reserve requires
 # every cell to explicitly consent to shed, so no implicit listener or TCP.
 # `overload queue` and `recovery move` remain unsupported.
 # See "Cells and resource receipts" in the README.
