@@ -14,6 +14,12 @@
 //!   the last  at `stop_timeout`: SIGKILL from the kernel. No zl4 thread takes
 //!             part, so nothing is written and the path stays.
 //!
+//! As PID 1 of its PID namespace, a container's entry point, no process gets a
+//! SIGKILL from itself: the kernel drops it, from a timer too. There the last
+//! timer sends SIGALRM to the process, which any thread that can run takes,
+//! and its handler ends the process with SIGKILL's status, 137. That is less:
+//! it takes one zl4 thread that is neither stopped nor asleep in the kernel.
+//!
 //! Main reads the stop signals through its signalfd (main.zig), so a main that
 //! is stopped or asleep would never arm them. Every other thread therefore lets
 //! the stop signals in: the kernel gives a signal sent to the process to a
@@ -44,6 +50,10 @@ const linux = sys.linux;
 /// start or a named failure, 2 a refused command line or configuration.
 pub const cut_status: u8 = 3;
 
+/// The exit status of PID 1 ended by the last timer: what a shell or a
+/// container runtime reports for SIGKILL.
+const last_status = 128 + 9;
+
 /// How long before `stop_timeout` main acts: room to be scheduled late and
 /// still end the run with a receipt and a status of its own.
 pub const lead_ms = 250;
@@ -57,6 +67,8 @@ pub const Waiting = union(enum) { nothing, staging, worker: u16, health, stats }
 var stop_ms: u64 = 0;
 /// CLOCK_MONOTONIC ns at which the stop was first asked for; 0 before.
 var asked_ns: std.atomic.Value(u64) = .init(0);
+/// The stop signal another thread has taken, before it passes it on; 0 for none.
+var taken_signo: std.atomic.Value(u32) = .init(0);
 var ids: [2]c_int = undefined; // main's, the last
 var main_tid: linux.pid_t = 0;
 /// Written by main alone, read by main's handler.
@@ -77,6 +89,8 @@ const Event = extern struct {
     tid: c_int = 0,
     pad: [11]c_int = @splat(0),
 
+    /// `value` of the last timer's signal, where that is a SIGALRM too.
+    const last = 1;
     const signal = 0; // SIGEV_SIGNAL
     const thread_id = 4; // SIGEV_THREAD_ID
 
@@ -96,7 +110,8 @@ pub fn prepare(timeout_ms: u64, counters: []const metrics.Stats) Error!void {
     main_tid = linux.gettid();
     stats = counters;
     try create(0, .{ .signo = @intCast(@backingInt(linux.SIG.ALRM)), .notify = Event.thread_id, .tid = main_tid });
-    try create(1, .{ .signo = @intCast(@backingInt(linux.SIG.KILL)), .notify = Event.signal });
+    const last: linux.SIG = if (isInit()) .ALRM else .KILL;
+    try create(1, .{ .value = Event.last, .signo = @intCast(@backingInt(last)), .notify = Event.signal });
     const alarm = linux.Sigaction{ .handler = .{ .sigaction = onAlarm }, .mask = linux.sigemptyset(), .flags = linux.SA.SIGINFO };
     const stop = linux.Sigaction{ .handler = .{ .handler = onStop }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART };
     try require("sigaction", linux.sigaction(.ALRM, &alarm, null));
@@ -105,7 +120,22 @@ pub fn prepare(timeout_ms: u64, counters: []const metrics.Stats) Error!void {
     var set = linux.sigemptyset();
     linux.sigaddset(&set, .ALRM);
     try require("sigprocmask", linux.sigprocmask(linux.SIG.UNBLOCK, &set, null));
+    // Signal 0 is sent to nobody: `onStop` passes a stop to main with this
+    // call, and refused, the run would never drain.
+    try require("tgkill", linux.tgkill(linux.getpid(), main_tid, @fromBackingInt(0)));
+    // `look` asks this while no other thread may be able to see a stop.
+    try require("rt_sigpending", sigpending(&set));
     stop_ms = timeout_ms;
+}
+
+fn sigpending(set: *linux.sigset_t) usize {
+    return linux.syscall2(.rt_sigpending, @intFromPtr(set), linux.NSIG / 8);
+}
+
+/// Whether this is PID 1 of its PID namespace, to which the kernel gives no
+/// signal from inside that it has no handler for, SIGKILL included.
+fn isInit() bool {
+    return linux.getpid() == 1;
 }
 
 fn create(which: usize, event: Event) Error!void {
@@ -118,7 +148,7 @@ fn create(which: usize, event: Event) Error!void {
 fn require(comptime what: []const u8, rc: usize) Error!void {
     const e = linux.errno(rc);
     if (e == .SUCCESS) return;
-    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction and rt_sigprocmask; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
+    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction, rt_sigprocmask, rt_sigpending and tgkill; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
     return error.StopDeadlineUnavailable;
 }
 
@@ -159,7 +189,7 @@ pub fn request(stop: *std.atomic.Value(bool)) void {
 pub fn look() void {
     if (stop_ms == 0) return;
     var set = linux.sigemptyset();
-    if (linux.errno(linux.syscall2(.rt_sigpending, @intFromPtr(&set), linux.NSIG / 8)) != .SUCCESS) return;
+    if (linux.errno(sigpending(&set)) != .SUCCESS) return;
     for (stops) |s| if (linux.sigismember(&set, s)) return arm();
 }
 
@@ -169,6 +199,13 @@ pub fn letStopsIn() void {
     var set = linux.sigemptyset();
     for (stops) |s| linux.sigaddset(&set, s);
     _ = linux.sigprocmask(linux.SIG.UNBLOCK, &set, null);
+}
+
+/// The stop signal another thread has taken, which main's signalfd may not
+/// show yet: that thread may have been stopped before it passed it on.
+pub fn taken() ?u32 {
+    const signo = taken_signo.load(.acquire);
+    return if (signo == 0) null else signo;
 }
 
 /// What main waits for from now on.
@@ -198,21 +235,27 @@ pub fn settled(status: u8) void {
 /// On whichever thread the kernel chose. Main has the signal blocked, so it
 /// stays pending there and its signalfd reads it as if it had come first.
 fn onStop(s: linux.SIG) callconv(.c) void {
+    taken_signo.store(@intCast(@backingInt(s)), .release);
     arm();
     _ = linux.tgkill(linux.getpid(), main_tid, s);
 }
 
 /// Main's deadline, on main, wherever it was. If one of these system calls
-/// does not return, the last timer still ends the process.
+/// does not return, the last timer still ends the process: as PID 1 through
+/// this handler too, on another thread, since main has the signal blocked
+/// while it is here.
 fn onAlarm(s: linux.SIG, info: *const linux.siginfo_t, _: ?*anyopaque) callconv(.c) void {
     const asked = asked_ns.load(.acquire);
     if (info.code != SI_TIMER or asked == 0) {
-        // Somebody else's SIGALRM: it ends the process, as without a handler.
+        // Somebody else's SIGALRM: it ends the process, as without a handler,
+        // or as PID 1 does nothing, and must not cost it this handler.
+        if (isInit()) return;
         const default = linux.Sigaction{ .handler = .{ .handler = linux.SIG.DFL }, .mask = linux.sigemptyset(), .flags = 0 };
         _ = linux.sigaction(s, &default, null);
         _ = linux.tgkill(linux.getpid(), linux.gettid(), s);
         return;
     }
+    if (info.fields.common.second.value.int == Event.last) linux.exit_group(last_status);
     if (control.load(.acquire)) |c| c.removePath();
     const status = ended.load(.acquire);
     if (status >= 0) linux.exit_group(status);

@@ -380,11 +380,12 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 ///    parked or the kernel has no buffer for it, and what waited would look
 ///    like a reply once it is armed again.
 /// The look asks for no bytes, so it needs no buffer, and never waits. The
-/// two entries are neighbours in one submission: nothing in userspace can
-/// come between them. What is still taken for a reply is a datagram the
-/// kernel puts on the socket after the look: one that lands in its step from
-/// one entry to the other, or one it had begun to deliver, on another CPU,
-/// before the connect and finished after the request.
+/// two entries are neighbours in the ring, and as a rule the kernel takes
+/// both in one enter. It may stop between them, out of memory for the
+/// second, and take that at the worker's next enter. What is still taken for
+/// a reply is a datagram the kernel puts on the socket after the look: one
+/// that lands between the two entries, or one it had begun to deliver, on
+/// another CPU, before the connect and finished after the request.
 fn ask(w: *Worker, s: *Session, request: UD, send: linux.io_uring_sqe) bool {
     var look: linux.io_uring_sqe = undefined;
     look.prep_rw(.RECV, s.fd_up, 0, 0, 0);
@@ -393,9 +394,16 @@ fn ask(w: *Worker, s: *Session, request: UD, send: linux.io_uring_sqe) bool {
 }
 
 fn onBeforeAsk(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
-    // EAGAIN: nothing was there. Any other error is not a datagram either;
-    // the receive or the request meets its own.
-    if (cqe.res < 0) return;
+    if (cqe.res < 0) {
+        // Only EAGAIN says that nothing was there. A look that failed (no
+        // memory, say) saw nothing either way, so what the socket holds
+        // could pass for a reply: the flow ends as for an early datagram,
+        // but none is counted.
+        if (cqe.err() == .AGAIN or w.sessions.at(si).state != .open) return;
+        w.stats.udp(.down).receiveError(cqe.err());
+        w.stats.io_errors.inc();
+        return closeSession(w, si);
+    }
     w.stats.udp(.down).received.inc();
     tooEarly(w, si, NILB);
 }

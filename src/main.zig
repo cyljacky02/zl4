@@ -450,7 +450,8 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // --- the activation decision (#178) -----------------------------------
     // Every required facility is staged: workers, signals, health, stats.
     // One decision lets all of them serve. A stop signal that arrived while
-    // the run was staged is honoured here: the run ends before it serves,
+    // the run was staged is honoured here, whether main can read it or
+    // another thread has it still: the run ends before it serves,
     // releasing the staged workers and auxiliaries unserved. A signal after
     // this point stops a serving run, through the drain below.
     const queued = signals.pending() catch |e| {
@@ -458,7 +459,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         aux.abandon();
         return e;
     };
-    if (queued) |signo| {
+    if (queued orelse stop_deadline.taken()) |signo| {
         _ = owned_workers.finish();
         aux.abandon();
         stop_deadline.settled(0);
@@ -485,7 +486,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null, shared.groups);
     stop_deadline.arm();
 
-    sys.receipt("shutting down: connections have {d} ms to finish (drain_timeout), and the process ends within {d} ms of the stop request (stop_timeout) whatever its threads do: status 0 once all has settled, 1 for a failure named below, {d} if main has to cut the stop, signal 9 if the kernel has to", .{ cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.cut_status });
+    sys.receipt("shutting down: connections have {d} ms to finish (drain_timeout), and the process ends within {d} ms of the stop request (stop_timeout) whatever its threads do: status 0 once all has settled, 1 for a failure named below, {d} if main has to cut the stop, signal 9 if main cannot (137 as PID 1)", .{ cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.cut_status });
     owned_workers.stopAndJoin();
     aux.join();
     const completion = owned_workers.finish();

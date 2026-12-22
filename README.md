@@ -76,7 +76,7 @@ is refused too, with exit status 1, a line naming its endpoint, the port and
 the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
 port, is another claim. A freed claim does not prove the old sockets have
 left the kernel, so a start also checks that a plain bind of each endpoint is
-not refused with `ADDRINUSE`. The kernel can release a run's sockets some
+not refused with `ADDRINUSE` (with `transparent`, where the listener has it). The kernel can release a run's sockets some
 milliseconds after the run has exited, because an io_uring is torn down
 asynchronously. A start that finds one still bound therefore holds its claims
 and asks again until `start_wait` is spent (1 s by default, at most 10 s, 0 for
@@ -381,7 +381,8 @@ tuning flags (see [Required facilities at startup](#required-facilities-at-start
 upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met. The stop's deadline
 (`src/stop_deadline.zig`, #191) is one word, the time the stop was first
-asked for, written once by whichever thread sees the request first.
+asked for, written once by whichever thread sees the request first, and with
+it the signal a thread other than main has taken.
 
 Besides the shared state above, the process-wide structure the data path
 touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
@@ -513,7 +514,11 @@ had inherited the number. `shutdown(2)` never blocks, so it is now a direct
 syscall. The same reasoning applies at drain time: an armed multishot accept
 holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
-entirely if the worker finishes draining before io_uring issues it.
+entirely if the worker finishes draining before io_uring issues it. The
+listener is shut down at once, and its descriptor is closed only once the
+kernel has taken every queued entry that names it, as a UDP reply does. The ring can refuse the drain's submit or take only part of it, and what
+it takes later must not find the number on another thread's socket. If the
+ring never takes them, the descriptor lasts until the process exits.
 
 One submission owner stamps the `user_data` and takes a reference only when
 an operation naming a connection or session is successfully queued. Dispatch
@@ -573,10 +578,14 @@ sends to whoever had the port before. So the first request goes to the kernel
 with a look at the socket right in front of it. A datagram found there, or
 received before the request was sent, is dropped, counted in
 `zl4_udp_rejected{direction="down",reason="early"}`, and ends the flow, since
-more may be waiting that nothing could tell from a reply. The request may still
+more may be waiting that nothing could tell from a reply. A look the kernel
+could not make ends the flow too: what it would have found is unknown. That is
+an I/O error (`zl4_io_errors`, `zl4_udp_receive_errors{direction="down"}`), not
+an early datagram. The request may still
 reach the backend; it is not replayed, and its reply is lost as a UDP reply can
 be. The client's next datagram opens a flow on a new socket. The two steps are
-neighbours inside one system call. What reaches the socket after the look is
+queued side by side and as a rule run in one system call; a kernel short of
+memory for the second can leave it to the worker's next one. What reaches the socket after the look is
 still taken for a reply: a datagram that lands between the two; one that the
 kernel was already delivering, on another CPU, when the socket was connected
 (seen only with a third program flooding the very port being opened); and a
@@ -635,10 +644,13 @@ the namespace's `ip_local_port_range` in force); a connect then stays near
 kernel keeps free for programs that bind port 0. A kernel that refuses the
 option is named once, and the search stays as it was. After a connect to a backend
 found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
-the backends in that state, all of them together, until one finds a port;
-connects in between go to another backend or fail as the kernel's refusal
+the backends in that state, all of them together and each in its turn, until
+one finds a port. A backend keeps its turn until a client comes for it, so a
+busy one that stays without ports does not hold off a quiet one whose ports
+are back; quiet ones may then each ask once at the same moment. Connects in between go to another backend or fail as the kernel's refusal
 would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
-backend is penalised. A backend with ports left is never held for another's.
+backend is penalised. A connect the ring has not taken has not asked, so it
+keeps its turn. A backend with ports left is never held for another's.
 
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
@@ -1088,7 +1100,8 @@ On `SIGTERM`/`SIGINT`/`SIGQUIT` (read through a `signalfd` by the main thread,
 the only one that acts on it; the others let the signal in only to start the
 stop's deadline, below, and pass it on):
 
-1. Listening sockets are shut down and closed. New connections are refused
+1. Listening sockets are shut down at once, and closed as soon as the ring has
+   taken what was queued on them. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
@@ -1136,6 +1149,13 @@ request, once: a later signal neither shortens nor extends the stop.
   if that, and the policy socket path stays: the next start refuses it until
   someone removes it. The same status is what an operator's `kill -9` or the
   OOM killer leaves.
+  As PID 1 of its PID namespace, a container's entry point, zl4 cannot be
+  killed from inside: the kernel drops the signal. The timer then sends one
+  that any zl4 thread can take, and that thread exits with status 137. This
+  covers less than `SIGKILL`: it needs one thread that can run, so with every
+  thread stopped or asleep in the kernel the process stays until the container
+  runtime kills it from outside. Under an init (`docker run --init`) zl4 is
+  not PID 1 and has the full bound.
 
 The end of the process is not proof of a delivery or of a free port (see
 `start_wait` in *Build*). Nor can anything inside a process bound every stop:
@@ -1190,8 +1210,9 @@ zl4 must be able to read the required options, including `SO_PROTOCOL` and
 `defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker
-whose ring becomes unusable cannot cancel its accept: it closes its
-descriptor, says so, and its ring's reference lasts until the process exits.
+whose ring becomes unusable cannot cancel its accept: it lets go of
+its descriptor, unless an entry its ring never took names it, says so, and
+its ring's reference lasts until the process exits.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
@@ -1214,7 +1235,7 @@ main never reads it; another thread sees it, and the run serves on until
 | 1 | The start was refused (kernel, io_uring policy, endpoint claim, a socket still bound after `start_wait`, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
 | 3 | A stop had not settled 250 ms before `stop_timeout` and main cut it; the log's `stop cut at its deadline` line says what it waited for and what was held. | treat the stop as failed: work was cut. A new start needs nothing cleaned up |
-| signal 9 (137) | Not zl4's own exit. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
+| signal 9 (137) | Not zl4's own exit, except 137 as PID 1 of a container. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
 
 Status 0 after a stop means everything settled: every connection finished or
 was closed at `drain_timeout`, which the log counts (`drain deadline reached,
@@ -1233,7 +1254,8 @@ refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
 - the stop signals (`signalfd`, and the poll that waits for them) and the
-  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`);
+  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`,
+  `rt_sigpending`, `tgkill`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of
@@ -1309,7 +1331,7 @@ said apart:
   listeners are closed by this process, never shut down, so their holder
   keeps serving.
 - **Stopped before serving**, status 0: a stop signal arrived while the
-  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
+  run was staged and was seen by the decision. `stopped before serving: signal N ...`; the same release.
 - **Serving**: exactly one receipt, `serving: N/M workers running; health
   checks of K server(s); stats endpoint on http://.../metrics (the address
   bound: for port 0, the port the kernel chose; or no stats

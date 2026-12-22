@@ -250,7 +250,7 @@ SUITES = {
         deadline_default health_rise health_rise_default rr_weights'''),
     'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
         alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
-        simultaneous withdrawal residual_socket limit_after_start'''),
+        simultaneous withdrawal residual_socket residual_transparent limit_after_start'''),
     'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
         steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
         degraded_init''',
@@ -264,10 +264,10 @@ SUITES = {
         client_io_reply''', driver='stats_endpoint.py'),
     'stop_deadline': runner('stop_deadline.sh', '''health_groups stop_during_polling silent_metrics idle_workers
         mixed_flows forced_close refused_submission withheld_submission delayed_completion worker_stopped
-        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
+        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped pid1_main_stopped pid1_cut_and_clean main_stopped_later
         main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
         blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
-        timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
+        staged_stop_taken timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
         live_incumbent foreign_socket foreign_socket_no_wait foreign_socket_leaves stop_while_waiting
         refused_values release_lag_2000 release_lag_8000''', minutes=15),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),

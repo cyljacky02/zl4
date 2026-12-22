@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Process / Wire acceptance for #175 (endpoint claims): every case of
 # endpoint_claim.py in its own fresh network namespace, the proxies and the
-# driver as the calling user without capabilities, each under a watchdog.
+# driver as the calling user without capabilities (CAP_NET_ADMIN alone in
+# `residual_transparent`, for IP_TRANSPARENT), each under a watchdog.
 # Linux guest only; needs passwordless sudo for `unshare -n`, plus strace,
 # setpriv and flock.
 #
@@ -41,7 +42,7 @@ mkdir "$out"
 } > "$out/identity.txt"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 16 || exit 2
+  wire_cases "$driver" 17 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0 raw=$out/raw.now
@@ -49,12 +50,14 @@ python3 -IB "$driver" --selftest > "$out/selftest.out" 2>&1 || { echo "endpoint_
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
+  caps=
+  [ "$c" != residual_transparent ] || caps='--inh-caps=+net_admin --ambient-caps=+net_admin'
   rc=0
-  "${locked[@]}" sudo -n timeout 90s unshare -n bash -ec '
+  "${locked[@]}" sudo -n timeout 90s env CAPS="$caps" unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
-      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+      exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs $CAPS \
         python3 -IuB "$0" "$@"
     ' "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
   # One judgement for every runner (wire_verdict.py): no row, extra output,

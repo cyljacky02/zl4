@@ -70,6 +70,24 @@ def ms(a, b):
     return round((b - a) / 1e6, 2)
 
 
+def child_as_pid1():
+    """Forks a child that is PID 1 of a new PID namespace and holds no
+    capability after its exec. Needs CAP_SYS_ADMIN (stop_deadline.sh)."""
+    mine = os.open('/proc/self/ns/pid', os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if libc.unshare(0x20000000) != 0:  # CLONE_NEWPID: for children only
+            raise OSError(ctypes.get_errno(), 'unshare')
+        pid = os.fork()
+        if pid == 0:
+            if libc.prctl(47, 4, 0, 0, 0) != 0:  # PR_CAP_AMBIENT_CLEAR_ALL
+                os._exit(126)
+        elif libc.setns(mine, 0x20000000) != 0:
+            raise OSError(ctypes.get_errno(), 'setns')
+        return pid
+    finally:
+        os.close(mine)
+
+
 def ready(fd):
     """Until `fd` is readable. poll, not select: release_lag has many."""
     p = select.poll()
@@ -82,8 +100,8 @@ def ready(fd):
 # ---------------------------------------------------------------------------
 
 AUDIT, NR = {
-    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110)),  # ppoll: aarch64 has no poll
-    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223)),
+    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110, tgkill=131, rt_sigpending=136)),  # ppoll: aarch64 has no poll
+    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223, tgkill=234, rt_sigpending=127)),
 }.get(platform.machine(), (0, {}))
 NR.update(setup=425, enter=426)
 
@@ -115,7 +133,6 @@ class Supervisor(threading.Thread):
         self.fd, self.rule, self.held, self.done = fd, rule, {}, False
         self.counts = dict(refused=0, delayed=0)
         self.by_nr = {v: k for k, v in NR.items()}
-        self.start()
 
     def run(self):
         poller = select.poll()
@@ -328,11 +345,11 @@ def ask(kind, port, timeout=0.02):
 # ---------------------------------------------------------------------------
 
 class Zl4:
-    def __init__(self, root, tag, cfg, notify=(), rule=lambda z, name, tid: None, inherit=None, stderr=None):
+    def __init__(self, root, tag, cfg, notify=(), rule=lambda z, name, tid: None, inherit=None, stderr=None, fork=os.fork):
         self.log = Path(root) / f'{tag}.log'
         mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.launched = now()
-        self.pid = os.fork()
+        self.pid = fork()
         if self.pid == 0:
             try:
                 # Whatever this driver was started under: nohup's ignored
@@ -362,6 +379,7 @@ class Zl4:
         self.pidfd, self.status, self.t_exit, self.sup = os.pidfd_open(self.pid), None, None, None
         if notify:
             self.sup = Supervisor(socket.recv_fds(mine, 1, 1)[1][0], lambda name, tid: rule(self, name, tid))
+            self.sup.start()  # only now: a rule reads `z.sup`
         mine.close()
         self.watch = threading.Thread(target=self._watch, daemon=True)
         self.watch.start()
@@ -548,9 +566,9 @@ class Round:
         self.t0 = now()
         os.kill(z.pid, signal.SIGTERM)
 
-    def ended(self, z, how, t0=None, waiting=None):
+    def ended(self, z, how, t0=None, waiting=None, killed='signal 9'):
         """Waits for the end and judges it: 'clean' (0), 'failed' (1), 'cut'
-        (3, main) or 'killed' (signal 9, the kernel's timer)."""
+        (3, main) or 'killed' (signal 9, the kernel's timer; `killed` as PID 1)."""
         t0 = t0 or self.t0
         st = z.wait(self.stop_ms / 1000 + 3)
         took = ms(t0, z.t_exit) if st is not None else None
@@ -560,7 +578,7 @@ class Round:
         if st is None:
             z.kill()
             self.seen['killed_by_driver'] = True
-        early, want, words = self.stop_ms - LEAD_MS, dict(clean=0, failed=1, cut=CUT_STATUS, killed='signal 9')[how], 'stop cut at its deadline'
+        early, want, words = self.stop_ms - LEAD_MS, dict(clean=0, failed=1, cut=CUT_STATUS, killed=killed)[how], 'stop cut at its deadline'
         self.check('status', st == want, dict(got=st, want=want))
         if how in ('clean', 'failed'):
             self.check('settled before main would have cut it', took is not None and took < early, took)
@@ -900,6 +918,42 @@ def main_stopped(r):
     r.successor(z)
 
 
+@case(3)
+def pid1_main_stopped(r):
+    """zl4 is PID 1 of a PID namespace, as in a container, and main is
+    stopped: the kernel gives such a process no SIGKILL of its own, and it
+    ends at its deadline all the same, with SIGKILL's status. A SIGALRM from
+    elsewhere is nothing to it, as without a handler, and costs it nothing."""
+    r.config()
+    z = r.serving(fork=child_as_pid1)
+    inner = re.search(r'^NSpid:.*\t(\d+)$', Path(f'/proc/{z.pid}/status').read_text(), re.M)
+    r.check('it is PID 1', inner is not None and inner[1] == '1', inner and inner[0])
+    os.kill(z.pid, signal.SIGALRM)
+    time.sleep(0.05)
+    r.check('it serves on after a SIGALRM', z.t_exit is None and all(first_replies(z).values()))
+    Stopped(z, z.pid)
+    r.term(z)
+    r.ended(z, 'killed', killed=137)
+    r.successor(z)
+
+
+@case(2)
+def pid1_cut_and_clean(r):
+    """As PID 1, a stop with a worker stopped is cut by main, and one that
+    settles is clean, as anywhere else."""
+    r.config()
+    if r.i % 2:
+        z = r.serving(fork=child_as_pid1)
+        Stopped(z, z.threads('enter', 2)[0])
+        r.term(z)
+        r.ended(z, 'cut', waiting='worker ')
+    else:
+        z = r.serving(fork=child_as_pid1)
+        r.term(z)
+        r.ended(z, 'clean')
+    r.successor(z)
+
+
 @case(5)
 def main_and_worker_stopped(r):
     """Main and one of two workers stopped before the signal."""
@@ -1108,11 +1162,52 @@ def staged_settles(r):
     r.successor(z)
 
 
+@case(3)
+def staged_stop_taken(r):
+    """The stop comes while staged, and the worker that takes it is held in
+    the call that passes it on to main: the decision honours it all the same."""
+    r.config(workers=2)
+
+    def rule(z, name, tid):
+        # The start asks tgkill once itself, on main, with signal 0.
+        if name == 'tgkill':
+            return 'hold' if z.sup.args[2] else None
+        return 'hold' if tid != z.pid and not z.sup.held else None
+    z = r.start(notify=('setup', 'tgkill'), rule=rule)
+    if not z.sup.wait_held():
+        raise RuntimeError('no worker was held while it was staged')
+    slow = dict(z.sup.held)
+    time.sleep(0.1)
+    other = [t for t in map(int, os.listdir(f'/proc/{z.pid}/task')) if t != z.pid and t not in slow]
+    r.check('the start is staged, not serving', '] serving: ' not in z.text() and not ask('udp', U))
+    # To that worker, as the kernel may choose: it also chooses the held one.
+    r.t0 = now()
+    if len(other) != 1 or libc.syscall(NR['tgkill'], z.pid, other[0], int(signal.SIGTERM)) != 0:
+        raise RuntimeError(f'no worker to send the stop to: {other}')
+    if not z.sup.wait_held(2):
+        raise RuntimeError('no worker took the stop')
+    for nid in slow.values():
+        z.sup.answer(nid)
+    # Main decides once that worker is ready: served, it stays; refused, it
+    # is released, and main joins the one still held.
+    end = time.monotonic() + 0.4
+    while (gone := not any(os.path.exists(f'/proc/{z.pid}/task/{t}') for t in slow)) is False and time.monotonic() < end:
+        time.sleep(0.001)
+    r.check('the start was given up with the signal still on its way', gone and '] serving: ' not in z.text(), z.text()[-300:])
+    for tid, nid in z.sup.held.items():
+        if tid not in slow:
+            z.sup.answer(nid)
+    r.ended(z, 'clean')
+    r.check('stopped before serving', 'stopped before serving: signal 15' in z.text() and '] serving: ' not in z.text())
+    r.successor(z)
+
+
 @case(1)
 def timers_refused(r):
-    """A host that refuses the timers refuses the start: a run whose stop
-    cannot be bounded never serves."""
-    for call in ('timer_create', 'timer_settime'):
+    """A host that refuses a call the deadline needs refuses the start: a run
+    whose stop cannot be bounded, seen while staged, or passed on to main,
+    never serves."""
+    for call in ('timer_create', 'timer_settime', 'tgkill', 'rt_sigpending'):
         r.config()
         z = r.start(tag=call, notify=(call,), rule=lambda z, name, tid: errno.EPERM)
         st = z.wait(5)
