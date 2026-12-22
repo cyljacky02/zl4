@@ -2281,7 +2281,10 @@ def case_held_borrow(r):
     require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
     r.wx = udp_client(5101)
     r.x_first = udp_ask(r.wx, X, b'x-admit', want='c1')
-    old = Cohort(r, 'old_a', (5001, 5002, 5003, 5004), 's1', 'b1')
+    # The kernel spreads these over the two workers. With four, all were the
+    # held worker's about one run in sixteen, and none was left to show the
+    # other one serving old A.
+    old = Cohort(r, 'old_a', tuple(range(5001, 5013)), 's1', 'b1')
     hold = hold_class(px.p.pid)
     time.sleep(0.2)
     th = hold.threads()
