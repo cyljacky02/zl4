@@ -72,7 +72,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import plan_wire as pw  # noqa: E402  the wire runners' shared row validation
+import wire_verdict as wv  # noqa: E402  the runners' row judgement, strict /metrics
 
 H = '127.0.0.1'
 STATS = 7991
@@ -141,7 +141,7 @@ class Proxy:
             try:
                 metrics()
                 break
-            except OSError:
+            except (OSError, wv.MetricsError):
                 require(time.monotonic() < end, 'stats never answered')
                 time.sleep(0.02)
 
@@ -160,34 +160,43 @@ class Proxy:
 
 
 def metrics():
+    """The body of one complete GET /metrics answer (wire_verdict.document:
+    status 200, one Content-Length, exactly that many bytes)."""
     with socket.create_connection((H, STATS), 1) as x:
         x.settimeout(2)
         x.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
-        body = x.makefile('rb').read().decode()
-    if '200 OK' not in body.split('\r\n', 1)[0]:
-        raise OSError('stats not 200')
-    return body
+        raw = x.makefile('rb').read()
+    return wv.document(raw)
 
 
-SERIES = re.compile(r'^(zl4_backend_up|zl4_backend_eligible|zl4_listener_fail_open)\{listener="tcp/[^:]+:(\d+)"(?:,server="(\d+)")?[^}]*\} (\d+)$')
+SELECTOR = ('zl4_backend_up', 'zl4_backend_eligible', 'zl4_listener_fail_open')
 
 
 def view(body=None, dups=None):
-    """{(series, vip, server or None): value} for the selector series. A series
-    seen twice keeps its first value and is listed in `dups` when given, else
-    raises: one scrape never says two things about one server."""
-    out = {}
-    for line in (body or metrics()).splitlines():
-        m = SERIES.match(line)
-        if m:
-            key = (m[1], int(m[2]), None if m[3] is None else int(m[3]))
-            if key in out:
-                if dups is None:
-                    raise ValueError(f'duplicate series {key}')
-                dups.append(key)
+    """{(series, vip, server or None): value} for the selector series of one
+    scrape, read strictly (wire_verdict.samples): a malformed line, a series
+    given twice or a selector series whose listener is not this host's
+    address is an error, never resolved by keeping one value. With `dups`
+    given, the error is listed there and the view is empty, else raised."""
+    try:
+        out = {}
+        for (name, labels), v in wv.samples(metrics() if body is None else body).items():
+            if name not in SELECTOR:
                 continue
-            out[key] = int(m[4])
-    return out
+            lab = dict(labels)
+            m = re.fullmatch(r'tcp/(.+):(\d+)', lab.get('listener', ''))
+            if not m or m[1] != H:
+                raise wv.MetricsError(f"{name} listener {lab.get('listener')!r} is not tcp/{H}:<port>")
+            key = (name, int(m[2]), int(lab['server']) if 'server' in lab else None)
+            if key in out:
+                raise wv.MetricsError(f'duplicate series {key}')
+            out[key] = int(v)
+        return out
+    except wv.MetricsError as e:
+        if dups is None:
+            raise
+        dups.append(str(e))
+        return {}
 
 
 def judge_scrape(body, vip, last):
@@ -197,7 +206,7 @@ def judge_scrape(body, vip, last):
     not UP and fail-open. An absent series is never read as 0."""
     dups = []
     v = view(body, dups)
-    problems = [f"duplicate {s.split('_')[-1]} {i}" for s, x, i in dups if x == vip]
+    problems = [f'unreadable scrape: {d}' for d in dups]
     for i in range(last + 1):
         e = v.get(('zl4_backend_eligible', vip, i))
         if e is None:
@@ -561,6 +570,9 @@ def case_concurrent_flip(r):
                 except OSError as e:
                     errors.append(f'scrape {e}')
                     continue
+                except wv.MetricsError as e:  # an incomplete answer is a bad scrape
+                    scrapes.append(dict(ab=(None, None), problems=[f'unreadable answer: {e}']))
+                    continue
                 scrapes.append(judge_scrape(body, VIP, last))
 
         def connector():
@@ -650,16 +662,13 @@ def selftest():
             bad.append(name)
 
     def runner(raw, case, rc):
-        """What selector_state.sh concludes: --validate, then --summary's status."""
-        v = sp.run([sys.executable, '-IB', __file__, '--validate', case, 'L', str(rc)],
+        """What selector_state.sh concludes: wire_verdict.py judge's status."""
+        v = sp.run([sys.executable, '-IB', str(Path(__file__).resolve().parent / 'wire_verdict.py'), 'judge', case, 'L', str(rc)],
                    input=raw, capture_output=True, text=True, timeout=30)
-        if v.returncode != 0:
-            return f'validate exit {v.returncode}'
-        s = sp.run([sys.executable, '-IB', __file__, '--summary'], input=v.stdout,
-                   capture_output=True, text=True, timeout=30)
-        return 'pass' if s.returncode == 0 else 'not pass'
+        return 'pass' if v.returncode == 0 else 'not pass' if v.returncode == 1 else f'judge exit {v.returncode}'
 
-    ok = json.dumps(dict(case='concurrent_flip', verdict='pass', checks={}), sort_keys=True)
+    good = dict(case='concurrent_flip', verdict='pass', checks={'flips.all_applied': dict(ok=True)}, failed=[])
+    ok = json.dumps(good, sort_keys=True)
     nested = dict(ok=True, verdict='pass')
     for name, raw, case, rc, want in (
         ('runner.one_pass_row_status_0', ok, 'concurrent_flip', 0, 'pass'),
@@ -672,6 +681,12 @@ def selftest():
         ('runner.missing_row', '', 'concurrent_flip', 124, 'not pass'),
         ('runner.missing_row_status_0', '', 'concurrent_flip', 0, 'not pass'),
         ('runner.fail_row_status_0', json.dumps(dict(case='concurrent_flip', verdict='fail')), 'concurrent_flip', 0, 'not pass'),
+        ('runner.empty_checks', json.dumps(dict(good, checks={})), 'concurrent_flip', 0, 'not pass'),
+        ('runner.one_check_false', json.dumps(dict(good, checks={'flips.all_applied': dict(ok=False)})), 'concurrent_flip', 0, 'not pass'),
+        ('runner.pass_plus_error', json.dumps(dict(good, error='precondition: x')), 'concurrent_flip', 0, 'not pass'),
+        ('runner.pass_plus_failed', json.dumps(dict(good, failed=['flips.all_applied'])), 'concurrent_flip', 0, 'not pass'),
+        ('runner.duplicate_verdict_key', ok.replace('"verdict": "pass"', '"verdict": "fail", "verdict": "pass"'),
+         'concurrent_flip', 0, 'not pass'),
         ('runner.malformed_row_nested_pass',
          json.dumps(dict(case='concurrent_flip', checks=dict(x=nested))), 'concurrent_flip', 0, 'not pass'),
         ('runner.fail_row_nested_pass',
@@ -694,8 +709,6 @@ def selftest():
         ('scrape.excluded_eligible', _body(el={i: int(i in (0, 7)) for i in range(last + 1)}), ((1, 0), ['eligible 7 = 1'])),
         ('scrape.a_absent', _body(el={i: (None if i == 0 else 0) for i in range(last + 1)}), ((None, 0), ['eligible 0 missing'])),
         ('scrape.both_eligible', _body(el={i: int(i in (0, last)) for i in range(last + 1)}), ((1, 1), [])),
-        ('scrape.duplicate_eligible', _body(extra=['zl4_backend_eligible{listener="tcp/127.0.0.1:7901",server="5"} 0']),
-         ((1, 0), ['duplicate eligible 5'])),
         ('scrape.up_absent', _body(up={i: (None if i == 9 else 1) for i in range(last + 1)}), ((1, 0), ['up 9 missing'])),
         ('scrape.down', _body(up={i: int(i != 9) for i in range(last + 1)}), ((1, 0), ['up 9 = 0'])),
         ('scrape.fail_open_absent', _body(fail_open=None), ((1, 0), ['fail_open missing'])),
@@ -705,6 +718,31 @@ def selftest():
     ):
         s = judge_scrape(body, 7901, last)
         expect(name, (s['ab'], s['problems']), want)
+    # A scrape that cannot be read as one unambiguous document: no value of
+    # it counts, and the first problem names why.
+    for name, body, why in (
+        ('scrape.duplicate_eligible', _body(extra=['zl4_backend_eligible{listener="tcp/127.0.0.1:7901",server="5"} 0']),
+         'duplicate series'),
+        ('scrape.duplicate_contradicting_eligible',
+         _body(extra=['zl4_backend_eligible{listener="tcp/127.0.0.1:7901",server="5"} 1.0']), 'duplicate series'),
+        ('scrape.other_listener_address', _body().replace('tcp/127.0.0.1:7901', 'tcp/127.0.0.2:7901'), 'is not tcp/127.0.0.1'),
+        ('scrape.one_series_other_address',
+         _body(extra=['zl4_listener_fail_open{listener="tcp/10.0.0.1:7901"} 0']), 'is not tcp/127.0.0.1'),
+        ('scrape.malformed_line', _body(extra=['zl4_backend_up{listener="tcp/127.0.0.1:7901",server="3"}']), 'not a sample'),
+    ):
+        s = judge_scrape(body, 7901, last)
+        expect(name, (s['ab'], why in (s['problems'] or [''])[0]), ((None, None), True))
+    for name, raw, want in (
+        ('answer.complete', b'HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx 1\r\n', 'x 1\r\n'),
+        ('answer.truncated', b'HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\nx 1\n', 'error'),
+        ('answer.repeated_length', b'HTTP/1.1 200 OK\r\nContent-Length: 4\r\nContent-Length: 4\r\n\r\nx 1\n', 'error'),
+        ('answer.http_1_0', b'HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nx 1\r\n', 'error'),
+    ):
+        try:
+            got = wv.document(raw)
+        except wv.MetricsError:
+            got = 'error'
+        expect(name, got, want)
 
     # Threads: one still running after its timed join, one that crashed after
     # good work. Neither may count as finished.
@@ -736,14 +774,9 @@ def main():
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
     ap.add_argument('--summary', action='store_true')
-    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
-                    help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
     a = ap.parse_args()
     if a.list:
         print('\n'.join(CASES))
-        return 0
-    if a.validate:
-        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
         return 0
     if a.summary:
         # One validated row; status 0 only for its top-level verdict pass.

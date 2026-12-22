@@ -6,19 +6,37 @@
 #   bash test/wire/cell_budget.sh OUT.jsonl BINARY SCENARIO [cell_budget.py options...]
 #
 # Takes the guest's timing lock exclusively; ZL4_TIMING_LOCK=none when the
-# caller already holds it, so locks never nest. A row the driver did not
-# print (watchdog, crash) is recorded as invalid, never as a pass.
+# caller already holds it, so locks never nest. Appends one judged row
+# (wire_verdict.py: exactly one JSON row for SCENARIO and the --label given,
+# default empty, a non-empty `checks` map all true, driver status 0, else an
+# error or fail row) to OUT.jsonl and the driver's raw stdout to
+# OUT.jsonl.raw. A row the driver did not print (watchdog, crash) is judged an
+# error, never a pass. Exit 0 only for a pass; otherwise the driver's status
+# if it is 1 (requirement violated) or 2 (invalid), else 1.
 set -euo pipefail
 out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'role binary boot_id budget bulk_cell busy check_log check_rc config driver_sha256 exit
+    expect_held expect_pending final final_cell_lines flows kernel launch_cell_lines offer sha256
+    stream version violations:empty window_s workers after_completion after_expiry first first_wave
+    held mixed new_while_retiring original pressure probes protected quiescent relief retained
+    retiring second_wave window')
+scenario=${2:-} label= prev=
+for a in "$@"; do
+  [ "$prev" != --label ] || label=$a
+  case $a in --label=*) label=${a#--label=} ;; esac
+  prev=$a
+done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [ "$lock" != none ] || locked=()
-set +e
-row=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/cell_budget.py" "$@" < /dev/null)
-rc=$?
-set -e
-[ -n "$row" ] || row="{\"invalid\":\"no output (watchdog or driver crash)\",\"rc\":$rc,\"args\":\"$*\"}"
-printf '%s\n' "$row" >> "$out"
+rc=0 raw=$out.now
+"${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/cell_budget.py" "$@" > "$raw" < /dev/null || rc=$?
 printf 'rc=%s %s\n' "$rc" "$*" >&2
-exit $rc
+st=0
+wire_judge "$out" "$out.raw" "${label:-$scenario}" "$label" "$rc" "$raw" scenario="$scenario" label="$label" || st=$?
+[ "$st" -ne 0 ] || exit 0
+case $rc in 1|2) exit "$rc" ;; *) exit 1 ;; esac

@@ -100,9 +100,6 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import plan_wire as pw  # noqa: E402  the runners' shared row validation
-
 H = '127.0.0.1'
 T, U, X = 7101, 7201, 7301
 S1, S2, B1, B2, C1 = 9101, 9102, 9201, 9202, 9301
@@ -1640,12 +1637,7 @@ def main():
     ap.add_argument('--summary', action='store_true')
     ap.add_argument('--selftest', action='store_true', help='offline checks of the /metrics evidence rules')
     ap.add_argument('--fault', choices=sorted(OBSERVER_FAULTS) + sorted(RUNNER_FAULTS))
-    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
-                    help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
     a = ap.parse_args()
-    if a.validate:
-        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
-        return 0
     if a.selftest:
         return selftest()
     if a.list:

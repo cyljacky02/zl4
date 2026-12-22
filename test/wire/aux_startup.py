@@ -58,6 +58,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import plan_wire as pw  # noqa: E402  Proxy (pidfd runner), backends, identity
+import wire_verdict as wv  # noqa: E402  strict /metrics
 
 P, S, A, B = 21000, 21090, 22001, 22002
 L4 = '127.0.0.1'
@@ -96,13 +97,21 @@ def http_get(port, timeout=0.3):
                 data += got
         head, _, body = data.partition(b'\r\n\r\n')
         m = re.match(rb'HTTP/1\.[01] (\d+)', head)
+        if m and m.group(1) == b'200':
+            # A 200 counts only as one complete answer (wire_verdict.document).
+            return 200, wv.document(data)
         return (int(m.group(1)) if m else None), body.decode(errors='replace')
     except OSError as e:
         return None, type(e).__name__
+    except (wv.MetricsError, UnicodeError) as e:
+        return None, f'incomplete answer: {e}'
 
 
 def metric(body, name):
-    return sum(float(m.group(1)) for m in re.finditer(rf'^{name}(?:{{[^}}]*}})? (\S+)$', body, re.M))
+    """The one unlabelled sample `name` of a /metrics body, read strictly
+    (wire_verdict.samples); MetricsError when it is absent or the body is
+    malformed or repeats a series. Never a default of 0."""
+    return wv.value(wv.samples(body), name)
 
 
 class Watch:
@@ -283,15 +292,6 @@ def selftest():
         print(f"{'ok  ' if got == want else 'FAIL'} poll syscall on {m}: {got}")
         if got != want:
             bad.append(f'poll on {m}')
-    # The runner's row validation (`validate`).
-    for raw, rc, want in (('{"case": "valid", "verdict": "pass"}', 0, 'pass'), ('{"case": "valid", "verdict": "pass"}', 1, 'error'),
-                          ('{"case": "valid", "verdict": "pass"}\n{"case": "valid", "verdict": "pass"}', 0, 'error'),
-                          ('', 0, 'error'), ('nope', 0, 'error'), ('{"case": "x", "verdict": "pass"}', 0, 'error'),
-                          ('{"case": "valid", "verdict": "fail"}', 1, 'fail')):
-        got = validate(raw, 'valid', '', rc)['verdict']
-        print(f"{'ok  ' if got == want else 'FAIL'} validate rc={rc} {raw[:40]!r}: {got}")
-        if got != want:
-            bad.append(f'validate {raw[:20]!r} rc={rc}')
     return 1 if bad else 0
 
 
@@ -388,7 +388,10 @@ def serves(root, name, text, strace_args=(), preexec_fn=None, stats=True, full=F
     m1 = http_get(S) if stats else (None, '')
     obs.update(exact=exact, wrong=wrong[:3], each_once=once, metrics=[m0[0], m1[0]])
     if stats and m0[0] == 200 and m1[0] == 200:
-        obs['accepted_delta'] = metric(m1[1], 'zl4_conns_accepted') - metric(m0[1], 'zl4_conns_accepted')
+        try:
+            obs['accepted_delta'] = metric(m1[1], 'zl4_conns_accepted') - metric(m0[1], 'zl4_conns_accepted')
+        except wv.MetricsError as e:
+            obs['metrics_error'] = str(e)
     if full:
         pa, pb = [len([e for e in events(x) if e[1] == 'probe']) for x in (a, b)]
         time.sleep(1.0)
@@ -414,7 +417,10 @@ def served(obs, stats=True):
     c = dict(serves=obs['serving'] and obs['exact'] == 24 and obs['each_once'], clean_exit=obs['rc'] == 0,
              ports_free_after=all(obs['ports_free']))
     if stats:
-        c['metrics_answer'] = obs['metrics'] == [200, 200] and obs['stats_line']
+        # Two complete answers whose zl4_conns_accepted rose by exactly the
+        # tagged connections made between them: an absent series is no 0.
+        c['metrics_answer'] = obs['metrics'] == [200, 200] and obs['stats_line'] \
+            and obs.get('accepted_delta') == obs['exact'] == 24
     return c
 
 
@@ -805,9 +811,6 @@ def case_tuning_denied(root):
     return obs, checks
 
 
-validate = pw.validate_row  # the runner's judgement of one driver invocation
-
-
 CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_stats_absent, stats_denied=case_stats_denied,
              signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
              transparent=case_transparent, tuning_denied=case_tuning_denied,
@@ -823,9 +826,6 @@ def main():
         return selftest()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
-        return 0
-    if sys.argv[1:2] == ['--validate']:
-        print(json.dumps(validate(sys.stdin.read(), *sys.argv[2:5])))
         return 0
     if sys.argv[1:] == ['--summary']:
         for line in sys.stdin:

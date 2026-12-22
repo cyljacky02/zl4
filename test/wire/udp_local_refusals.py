@@ -130,7 +130,7 @@ def main():
     ap.add_argument('--refusals', type=int, default=24)
     args = ap.parse_args()
 
-    result = dict(checks={}, kernel=platform.release(), machine=platform.machine(),
+    result = dict(case='udp_local_refusals', checks={}, kernel=platform.release(), machine=platform.machine(),
                   boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                   python=platform.python_version())
     checks = result['checks']

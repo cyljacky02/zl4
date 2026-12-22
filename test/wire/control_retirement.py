@@ -583,24 +583,36 @@ def run_case(binary, case, round_no):
         row['precondition'] = 'no enter delayed during the stop'
     if 'precondition' in row:
         return row
-    clean = (row['exit'] == 0 and row['sockets_left_at_exit'] == 0 and row['replacement_bind_refused'] == 0
-             and not row['tcp_replacement_bind_refused'] and not row['log_fail_stop'])
+    # What `clean` and the fail-stop each require, one named part at a time.
+    clean_parts = dict(exit_0=row['exit'] == 0, no_socket_left=row['sockets_left_at_exit'] == 0,
+                       replacement_binds=row['replacement_bind_refused'] == 0,
+                       tcp_replacement_binds=not row['tcp_replacement_bind_refused'],
+                       no_fail_stop_named=not row['log_fail_stop'])
     if case in HELD:
         # Both peers saw the relay end, and a fresh listener owns the port.
         if client_closes:
             peers_ended = bool(row.get('backend_saw_close_before_term'))
         else:
             peers_ended = len(row['peer_end']) == 2 and all(h in ('eof', 'reset') for h in row['peer_end'])
-        clean = clean and row['tcp_replacement_accepts'] and peers_ended
-    # The documented fail-stop, said in the log, within the external bound.
-    failstop = isinstance(row['exit'], int) and row['exit'] != 0 and took < bound_s and bool(row['log_fail_stop'])
+        clean_parts.update(tcp_replacement_accepts=bool(row['tcp_replacement_accepts']), peers_ended=peers_ended)
     # #178: a run that served says so once; a fail-stop after that is
     # `failed after serving`, never a refusal before serving.
-    clean = clean and row['log_serving_receipts'] == 1 and not row['log_failed_after_serving']
-    failstop = (failstop and row['log_serving_receipts'] == 1 and row['log_failed_after_serving']
-                and not row['log_refused_before_serving'])
+    clean_parts.update(one_serving_receipt=row['log_serving_receipts'] == 1,
+                       not_failed_after_serving=not row['log_failed_after_serving'])
+    # The documented fail-stop, said in the log, within the external bound.
+    failstop_parts = dict(nonzero_exit=isinstance(row['exit'], int) and row['exit'] != 0, within_bound=took < bound_s,
+                          fail_stop_named=bool(row['log_fail_stop']), one_serving_receipt=row['log_serving_receipts'] == 1,
+                          failed_after_serving=bool(row['log_failed_after_serving']),
+                          not_refused_before_serving=not row['log_refused_before_serving'])
+    clean, failstop = all(clean_parts.values()), all(failstop_parts.values())
     row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
     row['ok'] = row['end'] in expect.split('_or_')
+    # The checks this row verified: each part of the one expected end, or,
+    # where either end is allowed, the end reached with both sets of parts.
+    if expect in ('clean', 'failstop'):
+        row['checks'] = {f'{expect}.{k}': v for k, v in (clean_parts if expect == 'clean' else failstop_parts).items()}
+    else:
+        row['checks'] = {f'end in {expect}': dict(ok=row['ok'], end=row['end'], clean=clean_parts, failstop=failstop_parts)}
     return row
 
 
@@ -618,6 +630,9 @@ def identity(binary):
 
 
 def main():
+    if sys.argv[1:] == ['--list']:
+        print(','.join(CASES))
+        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument('binary')
     ap.add_argument('--cases', default=','.join(CASES))

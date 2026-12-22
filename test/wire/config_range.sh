@@ -18,6 +18,11 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'binary_sha256 binary_version boot_id dir driver_sha256 kernel logs machine netns uid'
+  --details 'after before check err file got metrics out rc start tcp udp')
 driver="$here/config_range.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -26,33 +31,30 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   setpriv --version
-  sha256sum "$bin" "$driver" "$here/config_range.sh"
+  sha256sum "$bin" "$driver" "$here/config_range.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  mapfile -t cases < <(python3 -IB "$driver" --list)
+  wire_cases "$driver" 2 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
-fail=0
+fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
   rc=0
-  raw=$("${locked[@]}" sudo -n timeout --kill-after=5 240s unshare -n bash -ec '
+  "${locked[@]}" sudo -n timeout --kill-after=5 240s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         env ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
-    ' _ "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
-  printf '%s\n' "$raw" > "$out/raw-$c.out"
-  # Exactly one JSON row for this case, and a pass only with driver status 0.
-  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+    ' _ "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
-n=$(wc -l < "$out/rows.jsonl")
-[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail
