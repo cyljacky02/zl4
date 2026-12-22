@@ -1553,7 +1553,7 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        sys.info("worker {d}: draining {d} connections, closing {d} udp sessions", .{
+        sys.receipt("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
         // Entries queued so far may name a listening socket: a UDP reply is
@@ -1626,7 +1626,7 @@ pub const Worker = struct {
 
     fn forceClose(self: *Worker) void {
         if (self.conns.live == 0 and self.sessions.live == 0) return;
-        sys.warn("worker {d}: drain deadline reached, closing {d} connections", .{
+        sys.deviation("worker {d}: drain deadline reached, closing {d} connections", .{
             self.id, self.conns.live,
         });
         var i: u32 = 0;
