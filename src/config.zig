@@ -94,6 +94,13 @@ pub const Cell = struct {
     /// checks use. 0 funds nothing: checks then take what is free, as
     /// before. Needs `protect control`.
     min_checks: u32 = 0,
+    /// The cell's Recovery minimum (#173): UDP binding replacements it keeps
+    /// funded at once on each worker. Each is a session slot, a socket per
+    /// address family its servers use (a descriptor and a source port of its
+    /// own), submission room and, in an enforced cell, a flow credit, all
+    /// held from the start. 0 funds nothing: a replacement then takes what
+    /// is free. Needs `protect recovery`; the recovery policy stays `pinned`.
+    min_moves: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.
     max_buffers: ?u32 = null,
@@ -624,6 +631,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.min_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_checks")) {
             c.min_checks = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "min_moves")) {
+            c.min_moves = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
             c.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_buffers")) {

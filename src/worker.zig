@@ -20,6 +20,7 @@ const send_pipeline = @import("send_pipeline.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const port_search = @import("port_search.zig");
+const recovery = @import("recovery.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 const budget = @import("budget.zig");
@@ -164,6 +165,9 @@ pub const Shared = struct {
     /// The enforced cells' budgets and each worker's ledger (#182);
     /// inactive when no cell is enforced.
     budgets: budget.Budgets = .{},
+    /// Every worker's Recovery reservations for the cells that fund them
+    /// (#173); empty when none does.
+    recovery: recovery.Pools = .{},
     /// Started and serving workers, for the metrics (#167 G3, #178).
     worker_counts: metrics.WorkerCounts = .{},
 };
@@ -330,6 +334,8 @@ pub const Worker = struct {
     port_searches: [2]port_search.Searches = @splat(.{}),
     /// The same for TCP connects, whose search the ring makes.
     connect_searches: port_search.Connects = .{},
+    /// What this worker holds for UDP binding replacements (recovery.zig).
+    recovery: recovery.State = .{},
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,
@@ -491,6 +497,8 @@ pub const Worker = struct {
         if (self.has_udp) {
             try self.sessions.init(per_worker);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
+            // Planned; main acquires them before activation.
+            self.recovery.pools = self.shared.recovery.ofWorker(self.id);
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
             // A power of two of u32s ends on the alignment `ReplyMsg` needs.
             const bucket_bytes = std.mem.alignForward(usize, @as(usize, nbuckets) * @sizeOf(u32), @alignOf(udp.ReplyMsg));
@@ -708,6 +716,8 @@ pub const Worker = struct {
     /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
     /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
+        // The drain returned these already, unless the worker never served.
+        recovery.close(self);
         // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
@@ -745,10 +755,17 @@ pub const Worker = struct {
     /// worker is the sole issuer; until the next dispatch or reservation,
     /// nothing can consume this room. A synchronous transaction can then
     /// use the normal submission owners, within its checked entry budget.
+    /// Leaves the entries Recovery's reservations keep (recovery.zig), which
+    /// makes a difference only while the ring does not drain.
     pub fn ensureSqRoom(self: *Worker, n: u32) bool {
+        return self.ensureSqRoomKeeping(n, self.recovery.sq_keep);
+    }
+
+    /// `ensureSqRoom`, leaving `keep` entries free beyond the `n` asked for.
+    pub fn ensureSqRoomKeeping(self: *Worker, n: u32, keep: u32) bool {
         const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
-        while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
+        while (entries - self.ring.sq_ready() < n + keep) : (attempts += 1) {
             if (attempts < 64) {
                 if (self.ring.submit()) |_| continue else |_| {}
             }
@@ -1529,6 +1546,7 @@ pub const Worker = struct {
                 udp.onTimeout(self, idx);
                 idx = next;
             }
+            recovery.retry(self);
         }
         // A listener whose accept ran out of descriptors is armed again here.
         // So is one the ring refused, though the end of the lap would do it
@@ -1600,6 +1618,9 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
+        // First: no submission names what they hold, and their slots are no
+        // sessions, neither to the line below nor to the drain (#173).
+        recovery.close(self);
         sys.receipt("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });

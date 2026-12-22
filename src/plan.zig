@@ -42,6 +42,13 @@
 //! slot), and minima that with every unfunded checked listener's own slot
 //! exceed the checker's 256 checks in flight. Acquisition, not the plan,
 //! says what is held.
+//!
+//! Recovery minimum (#173). `min_moves N` with `protect recovery` funds a
+//! cell's UDP binding replacements: the start acquires N reservations on
+//! each worker (`recovery.zig`). The plan refuses a minimum without `protect
+//! recovery`, one in a cell with no UDP listener that has a second server to
+//! move to, and minima that would leave a worker no session slot, too few
+//! submission entries or, in an enforced cell, no flow credit for Data.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -53,6 +60,7 @@ const udp = @import("udp.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
 const budget = @import("budget.zig");
+const recovery = @import("recovery.zig");
 const stop_deadline = @import("stop_deadline.zig");
 
 const linux = sys.linux;
@@ -200,6 +208,13 @@ pub const Plan = struct {
         } else if (c.protect.control) {
             sys.info("cell {s} control: protect control without min_checks funds nothing: its checks take free descriptors and source ports like any other socket", .{c.name});
         }
+        if (c.min_moves > 0) {
+            sys.info("cell {s} recovery: min_moves={d} on each of {d} workers, {d} reservations in all, funded only by what the start acquires: each is a session slot off its worker's free list, a UDP socket on its own source port for each address family of the cell's servers, {d} submission entries ordinary work leaves free{s}. A replacement uses one or is deferred (zl4_udp_moves_refused reason recovery), never Data's capacity. recovery {s}: this build moves no flow, so nothing draws on them", .{
+                c.name, c.min_moves, cfg.workers, @as(u64, c.min_moves) * cfg.workers, recovery.SQ_ENTRIES, if (c.guarantee == .enforced) " and one of its max_flows credits" else "", @tagName(c.recovery),
+            });
+        } else if (c.protect.recovery) {
+            sys.info("cell {s} recovery: protect recovery without min_moves funds nothing: a replacement would take a free session slot, descriptor, source port and submission room like any new flow", .{c.name});
+        }
         if (c.deadline_ms != null or c.burst != null or c.link_rate != null) {
             var db: [24]u8 = undefined;
             var bb: [24]u8 = undefined;
@@ -290,9 +305,10 @@ pub const Plan = struct {
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks", .{
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d} recovery_reservations={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks and the recovery reservations held for their binding replacements", .{
             a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
             free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
+            a.recovery_reservations,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
             sys.warn("resources acquired: the descriptor limit allows at most {d} TCP relays at once, fewer than the {d} slots max_conns asked for: max_conns is a limit, not an entitlement. Each relay holds two descriptors; raise the hard RLIMIT_NOFILE (LimitNOFILE= under systemd) to hold more", .{ b.tcp_relays_at_most, a.tcp_slots });
@@ -363,6 +379,7 @@ pub const Plan = struct {
             .stop = stop,
             .stats = stats,
             .budgets = try self.budgets(gpa),
+            .recovery = try recovery.plan(gpa, cfg),
         };
     }
 
@@ -468,6 +485,13 @@ pub const Acquired = struct {
     /// Check slots the funded cells hold (#171): a descriptor and a TCP
     /// source port each, in the snapshot above.
     control_slots: u64 = 0,
+    /// Whole Recovery reservations the funded cells hold (#173), over the
+    /// workers; their descriptors and source ports are in the snapshot above.
+    recovery_reservations: u64 = 0,
+    /// Session slots and automatic source ports the reservations hold, whole
+    /// or not: no new flow can have them.
+    recovery_slots: u64 = 0,
+    recovery_ports: u64 = 0,
 
     pub const Bounds = struct {
         descriptors_free: ?u64,
@@ -475,7 +499,7 @@ pub const Acquired = struct {
         /// descriptor: a slot and two descriptors each.
         tcp_relays_at_most: u64,
         /// UDP sessions likewise: a slot, a descriptor and an automatic
-        /// source port each.
+        /// source port each, beside the slots and ports Recovery holds.
         udp_sessions_at_most: u64,
     };
 
@@ -484,8 +508,8 @@ pub const Acquired = struct {
         // Even without a table snapshot, NOFILE imposes a ceiling; it
         // does not tell us how many descriptors are free.
         const ceiling = free orelse a.nofile;
-        var dgram = @min(a.udp_slots, ceiling);
-        if (a.source_ports) |r| dgram = @min(dgram, r.count());
+        var dgram = @min(a.udp_slots -| a.recovery_slots, ceiling);
+        if (a.source_ports) |r| dgram = @min(dgram, r.count() -| a.recovery_ports);
         return .{
             .descriptors_free = free,
             .tcp_relays_at_most = @min(a.tcp_slots, ceiling / 2),
@@ -630,6 +654,7 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         minima += c.min_flows;
     }
     if (!controlFunded(cfg, declared, twice)) ok = false;
+    if (!recoveryFunded(cfg, declared, twice)) ok = false;
     if (minima > cfg.max_conns) {
         sys.err("the cells ask to keep room for {d} flows in all (min_flows), more than max_conns {d} lets the process hold at once: those minima cannot all be met", .{ minima, cfg.max_conns });
         ok = false;
@@ -677,6 +702,48 @@ fn controlFunded(cfg: *const config.Config, declared: []const config.Cell, twice
     }
     if (funded + unfunded > health.MAX_IN_FLIGHT) {
         sys.err("the cells fund {d} check slots in all (min_checks per address family), and {d} unfunded checked listeners keep one check each: more than the {d} checks the health checker keeps in flight", .{ funded, unfunded, health.MAX_IN_FLIGHT });
+        ok = false;
+    }
+    return ok;
+}
+
+/// Submission entries the most demanding ordinary step asks for at once: an
+/// enforced cell's first datagram (`udp.forward`).
+const ordinary_entries = 3;
+
+/// The cells' Recovery minima against their listeners and what each worker
+/// has; logs why not. Run before the implicit cell exists, like
+/// `controlFunded`; `cfg.workers` is resolved.
+fn recoveryFunded(cfg: *const config.Config, declared: []const config.Cell, twice: []const bool) bool {
+    var ok = true;
+    var reservations: u64 = 0;
+    for (declared, twice, 0..) |*c, dup, i| {
+        if (dup or c.min_moves == 0) continue;
+        if (!c.protect.recovery) {
+            sys.err("cell {s}: min_moves funds the cell's binding replacements, which it does not protect: add `protect recovery`, or remove min_moves", .{c.name});
+            ok = false;
+        }
+        for (cfg.listeners) |*l| {
+            if (l.cell_index == i and l.proto == .udp and l.servers.len > 1) break;
+        } else {
+            sys.err("cell {s}: min_moves {d} funds UDP binding replacements, but no UDP listener of the cell has a second server to move a flow to: the reservations would fund nothing", .{ c.name, c.min_moves });
+            ok = false;
+        }
+        const held = @as(u64, c.min_moves) * cfg.workers;
+        if (c.guarantee == .enforced and c.max_flows != null and held >= c.max_flows.?) {
+            sys.err("cell {s}: min_moves {d} on each of {d} workers holds {d} of its max_flows {d} credits, leaving none for a flow: lower min_moves or raise max_flows", .{ c.name, c.min_moves, cfg.workers, held, c.max_flows.? });
+            ok = false;
+        }
+        reservations += c.min_moves;
+    }
+    if (reservations == 0) return ok;
+    const slots = wrk.Worker.perWorkerCap(cfg);
+    if (reservations >= slots) {
+        sys.err("the cells fund {d} replacement reservations on each worker (min_moves), each a session slot, and a worker has {d}: none is left for a flow. Lower min_moves or raise max_conns", .{ reservations, slots });
+        ok = false;
+    }
+    if (reservations * recovery.SQ_ENTRIES + ordinary_entries > cfg.sq_entries) {
+        sys.err("the cells fund {d} replacement reservations on each worker (min_moves), {d} submission entries each, and ordinary work needs {d} at once: more than sq_entries {d}. Lower min_moves or raise sq_entries", .{ reservations, recovery.SQ_ENTRIES, ordinary_entries, cfg.sq_entries });
         ok = false;
     }
     return ok;
@@ -1297,6 +1364,13 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
     try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
+    // Slots and ports Recovery holds are no new flow's (#173).
+    var held = roomy;
+    held.recovery_slots = 3;
+    try testing.expectEqual(roomy.bounds().udp_sessions_at_most - 3, held.bounds().udp_sessions_at_most);
+    var narrow = a;
+    narrow.recovery_ports = 4;
+    try testing.expectEqual(a.bounds().udp_sessions_at_most - 4, narrow.bounds().udp_sessions_at_most);
 }
 
 // Enforced cells (#182): the envelope, through the same parse, compile and
@@ -1464,4 +1538,93 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
         defer sys.closeFd(again);
         try sys.bind(again, .{ .family = linux.AF.INET, .port = p });
     }
+}
+
+// Recovery minimum (#173), through the same parse, compile and acquisition
+// as a start.
+
+const two_servers = "listen udp :53 { cell c server 10.0.0.1:1 server 10.0.0.2:1 }";
+
+test "a Recovery minimum must fund replacements the cell protects and leave every worker room to serve" {
+    inline for (.{
+        // funds replacements the cell does not protect
+        "cell c { min_moves 1 }\n" ++ two_servers,
+        // no UDP listener of the cell has a second server to move to
+        "cell c { protect recovery min_moves 1 }\nlisten udp :53 { cell c server 10.0.0.1:1 }",
+        "cell c { protect recovery min_moves 1 }\nlisten tcp :80 { cell c server 10.0.0.1:1 server 10.0.0.2:1 }",
+        // all 16 session slots of a worker (max(16, 64/4))
+        "max_conns 64\ncell c { protect recovery min_moves 16 }\n" ++ two_servers,
+        // 26 x 5 submission entries and 3 for ordinary work are 133 > 128
+        "sq_entries 128\ncell c { protect recovery min_moves 26 }\n" ++ two_servers,
+        // all 4 of an enforced cell's credits, one on each worker
+        "cell c { protect recovery min_moves 1 guarantee enforced max_flows 4 }\n" ++ two_servers,
+    }) |text| expectRefused(text) catch |e| {
+        std.debug.print("not refused:\n{s}\n", .{text});
+        return e;
+    };
+    // At the edges: 15 slots of 16, 25 x 5 + 3 = 128 entries, 4 credits of 5.
+    inline for (.{
+        "max_conns 64\ncell c { protect recovery min_moves 15 }\n" ++ two_servers,
+        "sq_entries 128\ncell c { protect recovery min_moves 25 }\n" ++ two_servers,
+        "cell c { protect recovery min_moves 1 guarantee enforced max_flows 5 }\n" ++ two_servers,
+    }) |text| {
+        var edge = try compileText(text, four_cpus);
+        edge.deinit();
+    }
+    // `protect recovery` alone stays a request that funds nothing.
+    var bare = try compileText("cell c { protect recovery }\nlisten udp :53 { cell c server 10.0.0.1:1 }", four_cpus);
+    defer bare.deinit();
+    try testing.expectEqual(@as(u32, 0), bare.cells[0].min_moves);
+}
+
+test "Recovery reservations are planned per worker, acquired as slots, held sockets and flow credits Data cannot have, and returned at close" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = try compileText(
+        \\workers 2
+        \\max_conns 32
+        \\cell rec { protect recovery min_moves 2 guarantee enforced max_flows 10 }
+        \\listen udp 127.0.0.1:53 { cell rec server 127.0.0.1:1 server 127.0.0.1:2 }
+        \\listen udp 127.0.0.1:54 { server 127.0.0.1:3 server 127.0.0.1:4 }
+    , four_cpus);
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var shared = try (Plan{ .cfg = &cfg }).share(arena.allocator(), &stop);
+    // One pool per worker for the funded cell; the implicit cell has none.
+    try testing.expectEqual(@as(usize, 1), shared.recovery.per_worker);
+    try testing.expectEqual(@as(usize, 2), shared.recovery.all.len);
+    const p = &shared.recovery.ofWorker(0)[0];
+    try testing.expectEqualStrings("rec", p.cell_name);
+    try testing.expectEqual(@as(u32, 2), p.requested());
+    // Planned, not held.
+    try testing.expectEqual(@as(u64, 0), recovery.wholeHeld(shared.recovery.all));
+
+    var w = wrk.Worker{ .id = 0, .cpu = 0, .shared = &shared, .stats = &shared.stats[0] };
+    try w.sessions.init(wrk.Worker.perWorkerCap(&cfg));
+    defer w.sessions.deinit();
+    w.recovery.pools = shared.recovery.ofWorker(0);
+    recovery.acquire(&w);
+    try testing.expectEqual(recovery.Shortage.none, p.unavailableReason());
+    try testing.expectEqual(@as(u64, 2), recovery.wholeHeld(shared.recovery.all)); // worker 1's are its own
+    try testing.expectEqual(@as(u64, 2), recovery.slotsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u64, 2), recovery.portsHeld(shared.recovery.all)); // IPv4 only
+    try testing.expectEqual(@as(u32, 2), w.sessions.live);
+    try testing.expectEqual(@as(u32, 2), shared.budgets.flows[0].live.load(.monotonic));
+    try testing.expectEqual(@as(u32, 10), w.recovery.sq_keep);
+    // Each socket has a port of its own that no other socket can bind.
+    try testing.expect(p.items[0].ports[0] != p.items[1].ports[0]);
+    for (p.items) |*r| {
+        try testing.expectEqual(r.ports[0], (try sys.localAddr(r.fds[0])).port);
+        const other = try sys.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+        defer sys.closeFd(other);
+        try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = r.ports[0] }));
+    }
+
+    recovery.close(&w);
+    try testing.expectEqual(@as(u64, 0), recovery.slotsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u64, 0), recovery.portsHeld(shared.recovery.all));
+    try testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try testing.expectEqual(@as(u32, 0), shared.budgets.flows[0].live.load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), w.recovery.sq_keep);
 }
