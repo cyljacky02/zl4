@@ -3,6 +3,62 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-22: `stop_timeout` and `start_wait` defaults (#191)
+
+- **Decision.** `stop_timeout` defaults to `drain_timeout` + 5 s, and
+  `start_wait` to 1 s.
+- **Scope.** The two defaults and what #191 builds on them: main cuts an
+  unsettled stop 250 ms before `stop_timeout` with status 3, the kernel ends
+  the process at it, and a start waits only for sockets whose claim is free.
+  It settles the process deadline that the 2026-12-21 entry left open. The
+  workers' 2 s grace after the drain (#189) is not part of it.
+- **Reopen when** a deployment needs a stop longer or shorter than the setting
+  can give, or a predecessor's sockets are measured to outlive 1 s.
+
+## 2026-12-22: the UDP `SO_REUSEADDR` fix ships with #167
+
+- **Decision.** The change that stops zl4's UDP listeners from setting
+  `SO_REUSEADDR` ships with #167. There is no separate hotfix.
+- **Scope.** Where the fix ships. It does not say whether or how it is
+  announced for versions already released.
+- **Reopen when** #167 is delayed or split so that the fix would wait for it,
+  or zl4 goes into production use before it ships.
+
+## 2026-12-22: no backward compatibility before the first production use
+
+- **Decision.** zl4 is in development, not in production, and backward
+  compatibility is not a constraint. Do not add compatibility shims.
+- **Scope.** Configuration, metrics, log lines, exit statuses and command line,
+  until the first production use. It licenses no redesign and relaxes no
+  acceptance criterion.
+- **Reopen when** zl4 is first used in production.
+
+## 2026-12-22: two more local guests for #167 testing
+
+- **Decision.** The two idle local virtual machines of earlier zl4 work, one
+  on 6.12.115 and one on 6.18.68, may be used beside the two already in use.
+- **Scope.** Verification and experiments for #167, in scratch directories of
+  their own. Existing files and settings on them stay as they are, and they
+  are not stopped or restarted.
+- **Reopen when** #167's verification ends, or those machines are needed
+  elsewhere.
+
+## 2026-12-22: first-principles architecture investigation for #167
+
+- **Decision.** Investigate #191, #185, #187, #173 and their effect on #193
+  from first principles, against the source and operating history of Quilkin,
+  NGINX, Envoy, Pingora, HAProxy, Linux networking and systemd socket
+  activation. For this investigation every ADR is a hypothesis; only
+  constraints justified by product requirements, physical limits, security
+  guarantees or measurements are kept. Local experiments comparing candidate
+  architectures, the present product and those proxies are authorized.
+- **Limits.** Release-critical fixes keep moving independently. A speculative
+  rewrite is not a prerequisite for #193 without evidence. Acceptance criteria
+  are not relaxed, and failed experiments are reported. It selects no option
+  for #191, #185 or #187 and does not authorize a merge to `main`, a release,
+  a release workflow run or spending.
+- **Reopen when** the investigation reports, or the owner narrows it.
+
 ## 2026-12-21: service contracts and comparison scope for #167
 
 These are requirements for the candidate, not claims about what a build
