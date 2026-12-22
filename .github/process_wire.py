@@ -11,15 +11,14 @@ and passing it does not satisfy #193.
         with its reason, and does each driver still list the rows required of
         it? Then the names of the suites.
     process_wire.py run --binary B --sha256 S --revision R --kernel K
-                        --arch A --out DIR [--minutes N] [--only SUITE,...]
+                        --arch A --out DIR [--minutes N]
         In the guest, as the unprivileged user (process-wire-guest.sh sets it
         up): checks the binary and the tools, then runs each suite.
         DIR/<K>/ gets identity.json, status.jsonl (one record per suite),
         <suite>/ (the runner's output, raw driver output and judged
         rows.jsonl) and, last, complete.json. A suite's directory is copied
         there as soon as it ends, so a guest that dies leaves what it had.
-    process_wire.py verify --sha256 S --revision R --arch A --evidence DIR
-                           [--only SUITE,...] KERNEL...
+    process_wire.py verify --sha256 S --revision R --arch A --evidence DIR KERNEL...
         Reads that evidence again, trusting no exit status: one ::error::
         line per problem, exit 0 only without any.
 
@@ -27,8 +26,12 @@ A row is a pass only as test/wire/wire_verdict.py judges it: the driver
 exited 0 and printed exactly that row, whose checks are named and all ok. The
 runners judge their own; the few drivers without a judging runner are judged
 here (ADAPTERS) by the same functions. Rows a suite requires are named below;
-a runner's further rows run and must pass too. `--only` is for a lab guest
-and prints PARTIAL: test.yml must not use it, and `plan` checks that.
+a runner's further rows run and must pass too.
+
+For a lab guest, `run` and `verify` also take --only SUITE,... and
+--lab-suffix TEXT, what the lab's own build prints after its commit. Both
+print LAB, neither verdict passes for the other's, and test.yml may use
+neither: `plan` checks that.
 """
 import argparse
 import ctypes
@@ -373,8 +376,9 @@ def adapt_pktinfo(steps, out):
     for r in parsed(steps[0]['stdout']):
         check = r.get('check_only') is True
         r['id'] = f"{r.get('address')}/{r.get('denied')}/{'check' if check else 'start'}"
+        r['proxy_status'] = r.pop('status', None)  # zl4's: `status` is an outcome to the judge
         rows.append(judged(r, {}, steps[0]['rc'], {
-            'documented outcome': r.get('ok') is True, 'exit status': r.get('status') == (0 if check else 1),
+            'documented outcome': r.get('ok') is True, 'exit status': r['proxy_status'] == (0 if check else 1),
             'refusal named': check or 'setsockopt' in str(r.get('log')),
             'never served': 'workers running' not in str(r.get('log'))}))
     return rows
@@ -426,8 +430,8 @@ def tree_problems():
     if len(guest) != 2 or guest[0] != guest[1]:
         bad.append("test.yml's Process / Wire lane does not boot its guest with the same steps as the VM lanes")
     for f in ('workflows/test.yml', 'lane.sh'):
-        if '--only' in (ROOT / '.github' / f).read_text():
-            bad.append(f'.github/{f} runs part of the lane (--only)')
+        if re.search('--only|--lab-suffix', (ROOT / '.github' / f).read_text()):
+            bad.append(f"{f} uses one of the lane's lab options")
     return bad
 
 
@@ -460,8 +464,8 @@ def preflight(a):
     if not re.match(re.escape(a.kernel) + r'[-+]', kernel):
         bad.append(f'wrong kernel: booted {kernel}, not {a.kernel}')
     rc, version = output([a.binary, '-V']) if sha == a.sha256 and machine == arch else (1, 'not run')
-    if rc != 0 or version != identity_line(a.revision):
-        bad.append(f"identity: -V printed '{version[:200]}', not '{identity_line(a.revision)}'")
+    if rc != 0 or version != identity_line(a):
+        bad.append(f"identity: -V printed '{version[:200]}', not '{identity_line(a)}'")
     if os.getuid() == 0:
         bad.append('the lane runs as root')
     tools = {}
@@ -497,13 +501,17 @@ def preflight(a):
                      'net.ipv4.ip_local_port_range', 'net.core.rmem_default', 'net.core.wmem_default', 'net.core.wmem_max',
                      'net.core.default_qdisc', 'kernel.yama.ptrace_scope', 'kernel.io_uring_disabled', 'net.mptcp.enabled')},
                  memory=Path('/proc/meminfo').read_text().splitlines()[0],
-                 partial=a.only or None, problems=bad)
+                 lab=lab(a), problems=bad)
     return ident, bad
 
 
-def identity_line(revision):
+def lab(a):
+    return [a.only, a.lab_suffix] if a.only or a.lab_suffix else None
+
+
+def identity_line(a):
     version = re.search(r'^\s*\.version = "([^"]+)",\s*$', (ROOT / 'build.zig.zon').read_text(), re.M)[1]
-    return f'zl4 {version} ({revision})'
+    return f'zl4 {version} ({a.revision}){a.lab_suffix}'
 
 
 def survivors(binary):
@@ -671,7 +679,7 @@ def lane_problems(root, kernel, a):
         return [f'no identity of the guest: it did not boot, or died at once ({type(e).__name__})'], []
     bad += ident['problems']
     for key, want in (('sha256', a.sha256), ('revision', a.revision), ('arch', a.arch), ('binary_arch', a.arch),
-                      ('version', identity_line(a.revision)), ('partial', a.only or None)):
+                      ('version', identity_line(a)), ('lab', lab(a))):
         if ident.get(key) != want:
             bad.append(f"the lane's {key} is {ident.get(key)}, not {want}")
     if not re.match(re.escape(kernel) + r'[-+]', ident['kernel']):
@@ -700,11 +708,11 @@ def report(kernels, a):
         failed += len(bad)
         for b in dict.fromkeys(bad):
             print(f'::error::process-wire {k}: {b}')
-        lines += [f'### {k}: {"PARTIAL " if a.only else ""}{"pass" if not bad else f"{len(bad)} problems"}', '',
+        lines += [f'### {k}: {"LAB " if lab(a) else ""}{"pass" if not bad else f"{len(bad)} problems"}', '',
                   '| Suite | Rows | Seconds | |', '|---|---|---|---|']
         lines += [f"| {t['suite']} | {t['rows']} | {t['seconds']} | {'pass' if not t['problems'] else 'FAIL'} |" for t in table]
         rows = sum(t['rows'] for t in table)
-        print(f"{'PARTIAL ' if a.only else ''}process-wire {k}: {len(table)} suites, {rows} rows, {len(bad)} problems. {NOTE}")
+        print(f"{'LAB ' if lab(a) else ''}process-wire {k}: {len(table)} suites, {rows} rows, {len(bad)} problems. {NOTE}")
     if os.environ.get('GITHUB_STEP_SUMMARY') and a.cmd == 'verify':
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
             f.write('\n'.join([f'## Process / Wire, {a.arch}, {a.revision}', '', NOTE, '', *lines, '']) + '\n')
@@ -721,6 +729,7 @@ def main():
         p.add_argument('--revision', required=True)
         p.add_argument('--arch', required=True)
         p.add_argument('--only', default='')
+        p.add_argument('--lab-suffix', default='')
     r.add_argument('--binary', required=True)
     r.add_argument('--kernel', required=True)
     r.add_argument('--out', required=True)

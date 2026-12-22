@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Guest root's part of the opt-in Process / Wire lane, in a disposable guest:
 #
-#   process-wire-guest.sh <binary> <sha256> <revision> <kernel> <arch> <evidence-dir> <uid> <gid> [suite,...]
+#   process-wire-guest.sh <binary> <sha256> <revision> <kernel> <arch> <evidence-dir> <uid> <gid>
 #
 # lane.sh --process-wire boots the pinned kernel and runs this. It makes the
 # guest what the runners under test/wire expect of a lab guest, and then runs
@@ -21,9 +21,10 @@
 # lab guest run it in a private mount namespace, holding the timing lock.
 set -euo pipefail
 export LC_ALL=C PATH=/usr/sbin:/usr/bin:/sbin:/bin
-usage='usage: process-wire-guest.sh <binary> <sha256> <revision> <kernel> <arch> <evidence-dir> <uid> <gid> [suite,...]'
+usage='usage: process-wire-guest.sh <binary> <sha256> <revision> <kernel> <arch> <evidence-dir> <uid> <gid>'
 binary=$(readlink -f "${1:?$usage}") sha256=${2:?$usage} revision=${3:?$usage} kernel=${4:?$usage}
-arch=${5:?$usage} evidence=$(readlink -f "${6:?$usage}") uid=${7:?$usage} gid=${8:?$usage} only=${9-}
+arch=${5:?$usage} evidence=$(readlink -f "${6:?$usage}") uid=${7:?$usage} gid=${8:?$usage}
+shift 8 # any further ones go to process_wire.py run
 fail() { echo "::error::process-wire $kernel: $*"; exit 1; }
 [ "$(id -u)" = 0 ] || fail 'the guest setup must run as root'
 [[ $uid =~ ^[1-9][0-9]*$ && $gid =~ ^[1-9][0-9]*$ ]] || fail 'the suites need an unprivileged uid and gid'
@@ -72,7 +73,7 @@ ulimit -l 8192
 status=0
 setpriv --reuid="$uid" --regid="$gid" --clear-groups env -i "PATH=$lane/bin:$PATH" HOME=/tmp LANG=C.UTF-8 TERM=dumb \
   ZL4_TIMING_LOCK=none python3 -IuB .github/process_wire.py run --binary /tmp/zl4/zl4 --sha256 "$sha256" \
-  --revision "$revision" --kernel "$kernel" --arch "$arch" --out "$lane/evidence" ${only:+--only "$only"} \
+  --revision "$revision" --kernel "$kernel" --arch "$arch" --out "$lane/evidence" "$@" \
   < /dev/null || status=$?
 # What the kernel said meanwhile. Reported, not judged.
 dmesg > "$lane/dmesg.log" 2>&1 || true

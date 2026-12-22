@@ -12,6 +12,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+from argparse import Namespace
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -21,8 +22,8 @@ import process_wire as pw  # noqa: E402
 
 K, KERNEL = '6.12.115', '6.12.115-0612115-generic'
 REV, SHA, BOOT = '0123456789abcdef' * 2 + '01234567', 'ab' * 32, '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b'
-IDENT = dict(note=pw.NOTE, revision=REV, sha256=SHA, version=pw.identity_line(REV), arch='x86_64', binary_arch='x86_64',
-             kernel=KERNEL, boot_id=BOOT, partial=None, problems=[])
+IDENT = dict(note=pw.NOTE, revision=REV, sha256=SHA, arch='x86_64', binary_arch='x86_64', kernel=KERNEL, boot_id=BOOT, lab=None,
+             version=pw.identity_line(Namespace(revision=REV, lab_suffix='')), problems=[])
 
 
 def lane(root):
@@ -127,7 +128,9 @@ CASES = {
     'guest died': (lambda d: died(d, 30), ['the lane did not finish: the guest or its script died first']
                    + [f'{n}: 0 runs of this suite, want 1' for n in list(pw.SUITES)[30:]]),
     'guest never booted': (lambda d: shutil.rmtree(d), ['no identity of the guest: it did not boot, or died at once (FileNotFoundError)']),
-    'partial lane': (lambda d: ident(d, partial='credit'), ["the lane's partial is credit, not None"]),
+    'lab lane': (lambda d: ident(d, lab=['credit', '']), ["the lane's lab is ['credit', ''], not None"]),
+    'non-release build': (lambda d: ident(d, version=IDENT['version'] + ' -Dcpu=native'),
+                          [f"the lane's version is {IDENT['version']} -Dcpu=native, not {IDENT['version']}"]),
 }
 
 
