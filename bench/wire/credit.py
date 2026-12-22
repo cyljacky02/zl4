@@ -495,9 +495,11 @@ def run_strand():
             now = metrics(STRAND_KEYS)
             if now['timeouts'] != opened['timeouts']:
                 invalid('the head expired before the others had parked')
-            gone = until('the head did not expire', lambda m: m['timeouts'] == opened['timeouts'] + 1, 2.5 * tick_s)
+            until('the head did not expire', lambda m: m['timeouts'] == opened['timeouts'] + 1, 2.5 * tick_s)
         if cause == 'retire':
-            assert gone['udp_sessions_active'] == opened['udp_sessions_active'] - 1, gone
+            # The worker counts the timeout first, and a scrape can fall between.
+            until('the expired session is still counted',
+                  lambda m: m['udp_sessions_active'] == opened['udp_sessions_active'] - 1, .5)
         elif cause == 'reset':
             if not pressed:
                 assert (far.recv(64), head.recv(64)) == (b'u', b'd')
