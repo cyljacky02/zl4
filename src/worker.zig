@@ -5350,9 +5350,10 @@ test "a drain on a ring that takes nothing ends, with the listener out of servic
             fx.stop.store(true, .release);
             const began = sys.nowMs();
             try std.testing.expectEqual(Worker.RunEnd.ring_unusable, w.run());
+            // By itself, and not because drain_timeout has passed.
             const took = sys.nowMs() - began;
-            if (took >= 5_000) std.debug.print("the drain took {d} ms\n", .{took});
-            try std.testing.expect(took < 5_000);
+            if (took >= fx.cfg.drain_timeout_ms) std.debug.print("the drain took {d} ms\n", .{took});
+            try std.testing.expect(took < fx.cfg.drain_timeout_ms);
             w.retainAfterRingFailure();
             try std.testing.expect(!listening(other));
             try std.testing.expect(descriptorOpen(fd));
