@@ -9,7 +9,9 @@
 #
 # Rows go to <dir>/rows.jsonl, identity to <dir>/identity.txt, each case's
 # configs, logs and straces to <dir>/<case>/. Exit 1 if any row is not a
-# pass. Every case takes the guest's timing lock exclusively;
+# pass. FAULT=<name> hands the driver a controlled fault (see its contract):
+# a negative control that must not pass; the identity and the row's label say
+# so. Every case takes the guest's timing lock exclusively;
 # ZL4_TIMING_LOCK=none when the caller already holds it.
 set -euo pipefail
 bin=$(realpath "$1")
@@ -40,9 +42,14 @@ mkdir "$out"
   sha256sum "$bin" "$driver" "$here/staged_start.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
+fault=${FAULT:-}
+if [ -n "$fault" ]; then
+  echo "ROLE: controlled fault $fault (negative control); must not pass" | tee -a "$out/identity.txt" >&2
+  label="fault:${fault}:${label}"
+fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 12 || exit 2
+  wire_cases "$driver" 13 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0 raw=$out/raw.now
@@ -54,10 +61,10 @@ for c in "${cases[@]}"; do
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
-      keep=$1; shift
+      keep=$1 fault=$2; shift 2
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-        env KEEP_DIR="$keep" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
-    ' _ "$(realpath "$out")" "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
+        env KEEP_DIR="$keep" FAULT="$fault" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
+    ' _ "$(realpath "$out")" "$fault" "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
   # One judgement for every runner (wire_verdict.py): no row, extra output,
   # invalid JSON, another case, missing or failed checks, or a status that
   # contradicts the row is never a pass.
