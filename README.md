@@ -619,6 +619,15 @@ reads an error after what it already has, never an end of stream that would
 pass for the whole. A relay with nothing left to pass on ends with a normal
 close.
 
+A send that zl4 has prepared and the kernel has not taken yet is zl4's wait
+too. The kernel can stop short in a submission, for want of memory, and until
+it has the send no peer can have answered it. So the clock starts again each
+time an enter leaves a relay's or a session's send behind, and the peer has one
+whole `idle_timeout` from when the kernel took it. The kernel takes entries in
+order, and a ring that takes nothing ends the worker, so this keeps no relay
+for ever. No deadline passes meanwhile, so nothing is counted. For UDP a
+listener's receive left behind counts like one that waits for a buffer.
+
 A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
 clock again like one it relays: its peer was not silent.
 

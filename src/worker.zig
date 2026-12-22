@@ -191,6 +191,9 @@ pub const Listener = struct {
     /// The drain retired this arm while it was in flight, and the ring
     /// refused the cancel: the next lap asks again (`retryRefused`).
     cancel_owed: bool = false,
+    /// UDP only: the last enter left its receive in the ring, so nothing
+    /// reads the socket yet though `arm` is in flight (`noteUntaken`).
+    untaken: bool = false,
     sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
     /// failure until a tick finds the arm standing again. One warning per
@@ -297,6 +300,8 @@ pub const Worker = struct {
     /// short of descriptors wait for the tick, so a refused tick is asked for
     /// again before every wait (`armTickIfLost`).
     tick_armed: bool = false,
+    /// The last enter left entries in the ring (`noteUntaken`).
+    enter_short: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
     wake_armed: bool = false,
     /// The drain's cancel of the wake read was refused; the next lap asks again.
@@ -1070,9 +1075,35 @@ pub const Worker = struct {
     /// spin. An enter the kernel refuses returns at once instead, and `run`
     /// paces and counts those.
     fn waitForCompletions(self: *Worker) !u32 {
+        defer self.noteUntaken();
         if (self.draining) return self.submitAndWaitUntil(self.drainWakeAt());
         if (!self.mayWait()) return self.submitAndWaitUntil(sys.nowMs() + 1);
         return self.ring.submit_and_wait(1);
+    }
+
+    /// An enter may stop short, for want of kernel memory say, and leave
+    /// entries behind. What they ask for has not begun, so no peer can have
+    /// answered it: that wait is zl4's, not the peer's (#185). The idle clock
+    /// of the relay or session a send left behind names starts again, until
+    /// the kernel has the send. It takes entries in order, each once, and a
+    /// ring that takes nothing at all ends the worker (`run`), so this keeps
+    /// nothing for ever. After a whole enter it is one look at the ring.
+    fn noteUntaken(self: *Worker) void {
+        const left = self.ring.sq_ready();
+        if (left == 0 and !self.enter_short) return;
+        self.enter_short = left != 0;
+        for (self.listeners) |*l| l.untaken = false;
+        const sq = &self.ring.sq;
+        var at = sq.sqe_tail -% left;
+        while (at != sq.sqe_tail) : (at +%= 1) {
+            const ud = UD.unpack(sq.sqes[at & sq.mask].user_data);
+            switch (ud.op) {
+                .tcp_send => self.conns.at(ud.idx).last_ms = self.now,
+                .udp_send_up, .udp_send_cli => self.sessions.at(ud.idx).last_ms = self.now,
+                .udp_recv_listen => self.listeners[ud.idx].untaken = true,
+                else => {},
+            }
+        }
     }
 
     /// When a draining worker must act whether or not anything completes:
@@ -4276,6 +4307,128 @@ fn refusedSendIsNotIdle(fx: *Fixture) !void {
     w.now += 150;
     fx.tick();
     try std.testing.expectEqual(tcp.State.closing, c.state);
+}
+
+// #185. A send prepared in the ring is not yet the peer's to answer: the
+// kernel may take entries later than the enter that offered them. Until it
+// has this one the relay is kept, however often the deadline passes. From
+// then on the peer has one idle_timeout, and no more.
+test "idle_timeout does not end a relay whose send the kernel has not taken" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, untakenSendIsNotIdle);
+}
+
+fn untakenSendIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 9, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1], .last_ms = w.now };
+    w.conn_wheel.push(w.conns.items, ci, 100);
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+    tcp.kick(w, ci, 0);
+    try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
+    for (0..3) |_| {
+        w.now += 150;
+        _ = w.waitForCompletions() catch {};
+        fx.tick();
+        try std.testing.expectEqual(tcp.State.active, c.state);
+    }
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+
+    try fx.ringAccepts();
+    _ = try w.waitForCompletions();
+    try std.testing.expectEqual(@as(u32, 0), w.ring.sq_ready());
+    // `pair` is one socket pair: what the relay sends would be its own to read.
+    var sent: [256]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 128), linux.read(fx.pair[0], &sent, sent.len));
+    w.now += 60;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    w.now += 60;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+}
+
+// The same for a relay whose bytes the ring refused until just now: the peer
+// has not had them for idle_timeout, only zl4 has.
+test "a send the ring takes after a refusal gives the peer a whole idle_timeout" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSendStartsTheClock);
+}
+
+fn refusedSendStartsTheClock(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 9, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1], .last_ms = w.now };
+    w.conn_wheel.push(w.conns.items, ci, 100);
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+    fx.ringRefuses();
+    tcp.kick(w, ci, 0);
+    w.now += 150;
+    fx.tick();
+    w.now += 90;
+    try fx.ringAccepts();
+    w.finishLap();
+    try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
+    w.now += 60;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    w.now += 60;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+}
+
+// #185, for UDP: a request or a reply still in the ring, or a receive of the
+// listener still in it while a client's datagram waits on the socket.
+test "idle_timeout does not end a UDP session whose datagram the kernel has not taken" {
+    inline for (.{ Op.udp_send_up, Op.udp_send_cli, Op.udp_recv_listen }) |op|
+        try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+            fn scenario(fx: *Fixture) !void {
+                try untakenDatagramIsNotIdle(fx, op);
+            }
+        }.scenario);
+}
+
+fn untakenDatagramIsNotIdle(fx: *Fixture, op: Op) !void {
+    const w = &fx.w;
+    const l = &fx.listeners[0];
+    fx.lc.idle_timeout_ms = 100;
+    l.fd = fx.pair[1];
+    const si = w.sessions.alloc().?;
+    const s = w.sessions.at(si);
+    s.* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[1], .arm = .{ .state = .armed }, .last_ms = w.now };
+    w.sess_wheel.push(w.sessions.items, si, 100);
+    if (op == .udp_recv_listen) {
+        // The session's own socket is another, with nothing to read.
+        s.fd_up = fx.pair[0];
+        l.initReceive();
+        l.arm = .{};
+        w.armListener(0);
+        try std.testing.expect(l.arm.inFlight());
+        try std.testing.expectEqual(@as(usize, 4), linux.write(fx.pair[0], "ping", 4));
+    } else try submitStandIn(w, s, .{ .op = op, .idx = @intCast(si), .gen = 17 });
+    for (0..3) |_| {
+        w.now += 150;
+        _ = w.waitForCompletions() catch {};
+        fx.tick();
+        try std.testing.expectEqual(udp.State.open, s.state);
+    }
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+
+    // Taken: a listener's receive in flight keeps nobody (#185), and the
+    // peers have one idle_timeout from here.
+    try fx.ringAccepts();
+    _ = try w.waitForCompletions();
+    try std.testing.expectEqual(@as(u32, 0), w.ring.sq_ready());
+    for (0..2) |_| {
+        try std.testing.expectEqual(udp.State.open, s.state);
+        w.now += 60;
+        fx.tick();
+    }
+    try std.testing.expect(s.state != .open);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
 }
 
 // The failed send has no notification debt. Its handler re-kicks against a

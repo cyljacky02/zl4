@@ -853,6 +853,8 @@ pub fn retry(w: *Worker, ci: u32) void {
             // A pause whose cancel was refused still has its receive armed.
             if (d.flags.paused and d.arm.inFlight()) w.cancelFor(c, recvUd(ci, dir, c.gen));
             armRecv(w, ci, dir);
+            // Bytes that waited for the ring are the peer's only from here.
+            if (d.send.status() == .ready) c.last_ms = w.now;
             kick(w, ci, dir);
         },
     }
@@ -863,7 +865,9 @@ pub fn retry(w: *Worker, ci: u32) void {
 /// when it would have, and what it finds then decides. Kept, the relay is
 /// looked at again an `idle_timeout` later at most. Whatever ended the wait
 /// was activity and started the clock again, so after a wait a silent peer
-/// has one whole `idle_timeout`, as after any other byte.
+/// has one whole `idle_timeout`, as after any other byte. A send the kernel
+/// has not taken yet is such a wait too, and holds the clock at its start
+/// (`Worker.noteUntaken`).
 ///
 /// Ended with bytes a peer has not taken, or that zl4 has not read, a stream
 /// is cut short. Both sockets are then reset, so no peer can take what it has

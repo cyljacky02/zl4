@@ -1034,7 +1034,8 @@ pub fn retry(w: *Worker, si: u32) void {
 /// the session is lost, and a client's datagram would open another one, from
 /// another source port. What waits has been sent, so it starts the clock
 /// again, as it will once more when it is read. So does a datagram that zl4
-/// sheds: its peer was not silent.
+/// sheds: its peer was not silent. A send the kernel has not taken holds the
+/// clock at its start (`Worker.noteUntaken`).
 pub fn onTimeout(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
@@ -1056,11 +1057,12 @@ pub fn onTimeout(w: *Worker, si: u32) void {
 
 /// Whether something waits for zl4 that may be this session's: a reply on its
 /// own socket, or a datagram on its listener's, whose sender nobody knows
-/// before it is read. The listener's counts only while the receive that would
-/// read it is not in flight, so one that is merely busy keeps no idle session.
+/// before it is read. The listener's counts only while the kernel does not
+/// have the receive that would read it, so one that is merely busy keeps no
+/// idle session.
 fn waitsForUs(w: *Worker, s: *const Session) bool {
     const l = &w.listeners[s.lid];
-    return sys.readable(s.fd_up) or (!l.arm.inFlight() and sys.readable(l.fd));
+    return sys.readable(s.fd_up) or ((l.untaken or !l.arm.inFlight()) and sys.readable(l.fd));
 }
 
 // ---------------------------------------------------------------------------
