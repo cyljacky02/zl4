@@ -513,7 +513,12 @@ had inherited the number. `shutdown(2)` never blocks, so it is now a direct
 syscall. The same reasoning applies at drain time: an armed multishot accept
 holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
-entirely if the worker finishes draining before io_uring issues it.
+entirely if the worker finishes draining before io_uring issues it. The
+listener is shut down at once, and its descriptor is closed only once the
+kernel has taken every entry queued before that: a UDP reply among them names
+it. The ring can refuse the drain's submit or take only part of it, and what
+it takes later must not find the number on another thread's socket. If the
+ring never takes them, the descriptor lasts until the process exits.
 
 One submission owner stamps the `user_data` and takes a reference only when
 an operation naming a connection or session is successfully queued. Dispatch
@@ -1085,7 +1090,8 @@ On `SIGTERM`/`SIGINT`/`SIGQUIT` (read through a `signalfd` by the main thread,
 the only one that acts on it; the others let the signal in only to start the
 stop's deadline, below, and pass it on):
 
-1. Listening sockets are shut down and closed. New connections are refused
+1. Listening sockets are shut down at once, and closed as soon as the ring has
+   taken what was queued on them. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
@@ -1187,8 +1193,9 @@ zl4 must be able to read the required options, including `SO_PROTOCOL` and
 `defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker
-whose ring becomes unusable cannot cancel its accept: it closes its
-descriptor, says so, and its ring's reference lasts until the process exits.
+whose ring becomes unusable cannot cancel its accept: it lets go of
+its descriptor, unless an entry its ring never took may name it, says so, and
+its ring's reference lasts until the process exits.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
