@@ -65,14 +65,15 @@ RATE = 1024_000     # of the shaped link, bits a second
 
 GEOMETRY = {
     # How many buffers, and their size, None for the defaults; the stuck
-    # relays of load `tcp`, what each of their peers has to write and their
-    # listener's lines. Beside them the small arena has 512 buffers: one turn
-    # of the ring can bring each of a relay's directions 32 more than its
-    # bound of 8, so two relays may take 160, and the cell its 112.
-    'constrained': dict(count=128, size=4096, tcp_count=512, relays=2, stuck=4 << 20, stuck_lines=' recv_high 8k\n'),
-    'default': dict(count=8192, size=None, tcp_count=8192, relays=4, stuck=16 << 20, stuck_lines=''),
+    # relays of load `tcp` and their listener's lines. Beside them the small
+    # arena has 512 buffers: a turn of the ring brings each of a relay's
+    # directions up to 32, and it takes two to stop one past its bound of 8,
+    # so two relays may take 288, and the cell its 112.
+    'constrained': dict(count=128, size=4096, tcp_count=512, relays=2, stuck_lines=' recv_high 8k\n'),
+    'default': dict(count=8192, size=None, tcp_count=8192, relays=4, stuck_lines=''),
 }
 CAP = 112           # of the busy cell, `max_buffers`
+STUCK = 16 << 20    # bytes each peer of a stuck relay has to write: more than the sockets hold
 # Flows per busy listener: enough that the relay's own bound of 64 replies a
 # flow is not what limits them. Flows that retire come 16 a second instead.
 FLOWS, RETIRING_FLOWS = 128, 16
@@ -546,7 +547,7 @@ def run(lab, plan, p, row, broken, scratch):
         role('busy_backend', busy_backend, plan.backends, plan.rate)
         role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child)
     if plan.load == 'tcp':
-        size = plan.g['stuck']
+        size = STUCK
         role('stuck_servers', stuck_peer, lambda: [plan.stuck.accept()[0] for _ in range(plan.g['relays'])], b's', b'c', size)
         # One after the other, each accepted before the next: relay k is the
         # same relay to both ends.
@@ -593,7 +594,7 @@ def run(lab, plan, p, row, broken, scratch):
             cell_flows=val(m, 'zl4_cell_flows', cell='bulk'), sessions=val(m, 'zl4_udp_sessions_active'), udp_sendq=udp_t,
             tcp_sendq=sum(s['w'] for s in socks if s['proto'] == 't'), receiveq=sum(s['r'] for s in socks),
             unread=sum(s['unread'] for s in socks if not s['listen']),
-            threads=status('Threads'), quiet_drops=sum(s.get('d', 0) for s in socks if s['port'] in (plan.q[1], plan.t[1])),
+            threads=status('Threads'), quiet_drops=sum(s['d'] for s in socks if s['proto'] == 'u' and s['port'] == plan.q[1]),
             busy_tb=[s['tb'] for s in socks if s['proto'] == 'u' and s['port'] in [v[1] for v in plan.vips]]))
         return samples[-1]
 
@@ -739,10 +740,13 @@ def run(lab, plan, p, row, broken, scratch):
         rule('busy_whole_and_once', not read['wrong_n'] and not ledger['twice'], f'{read["wrong_n"]} wrong, {ledger["twice"]} twice')
         # What zl4 did not reject the kernel must have counted: at the full
         # receive queue of a flow's socket, which its workers do not read
-        # while the arena is exhausted, or for a flow that had ended.
+        # while the arena is exhausted, or for a flow that had ended. Only a
+        # reply that reaches a flow's socket in the lap that closes it is
+        # counted nowhere: one a flow at most.
+        ended = moved('zl4_timeouts') if cohorts else 0
         ledger['failed_down'] = moved('zl4_udp_failed', direction='down')
         ledger['unnamed'] = ledger['offered'] - ledger['received'] - ledger['shed_down'] - ledger['failed_down']
-        rule('busy_loss_all_named', ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'], ledger)
+        rule('busy_loss_all_named', ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'] + ended, ledger)
         rule('busy_service_back', again['offered'] and again['on_time'] == again['offered'], again)
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')
@@ -765,7 +769,7 @@ def run(lab, plan, p, row, broken, scratch):
         row['stuck'] = stuck
         beside = max(s['held'] - (s['cell_held'] or 0) for s in during)
         row['stuck']['buffers_held'] = beside
-        valid('relays_stuck', beside > 0 and all(b < plan.g['stuck'] for x in ('stuck_clients', 'stuck_servers')
+        valid('relays_stuck', beside > 0 and all(b < STUCK for x in ('stuck_clients', 'stuck_servers')
                                                  for b in stuck[x]['written_before_relief']), row['stuck'])
         rule('stuck_tcp_exact_both_ways', all(r['exact'] and r['eof'] and not r['error'] for x in ('stuck_clients', 'stuck_servers')
                                               for r in stuck[x]['relays']), row['stuck'])
@@ -775,7 +779,10 @@ def run(lab, plan, p, row, broken, scratch):
     final = {k: val(m1, 'zl4_' + k) for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free', 'bundle_desync',
                                               'local_waits', 'local_wait_closed', 'timeouts', 'buf_exhausted', 'conns_rejected')}
     row['final'] = final
-    rule('no_unexpected_counters', not any(final[k] for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free',
+    # A reply the kernel refused to send is a failed send, by its reason, and
+    # an I/O error; nothing else may be one.
+    rule('io_errors_are_failed_sends', final['io_errors'] == sum(failed.values()), f'{final["io_errors"]} errors, failed {failed}')
+    rule('no_unexpected_counters', not any(final[k] for k in ('sq_full', 'cq_overflow', 'stale_gen', 'stale_free',
                                                               'bundle_desync', 'local_wait_closed', 'conns_rejected')), final)
     # --- what it cost -------------------------------------------------------------
     sendq = max(s['udp_sendq'] for s in samples)

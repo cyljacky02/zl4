@@ -48,7 +48,7 @@ Each busy listener has 128 flows.
 | `one` | one busy UDP listener |
 | `two` | two |
 | `retired` | two, whose flows are silent after one second and end (`idle_timeout 250ms`) with replies still pending; 16 new ones a second and listener follow |
-| `tcp` | two, and the reverse pressure: a TCP listener with 4 relays (`constrained`: 2, `recv_high 8k`) whose clients and servers both write all they have, 16 MiB (4 MiB) each, and read nothing until the relief. zl4 does not isolate from TCP: the arena is sized for what those relays can hold, 40 buffers a direction in the small one |
+| `tcp` | two, and the reverse pressure: a TCP listener with 4 relays (`constrained`: 2, `recv_high 8k`) whose clients and servers both write all they have, 16 MiB each, and read nothing until the relief. zl4 does not isolate from TCP: the arena is sized for what those relays can hold, 72 buffers a direction in the small one |
 | `two-off` | the negative control: the offers of `two` without the profile, no cell and the default send buffer |
 
 - **Credit.** With the profile the arena must never be exhausted (positive
@@ -105,7 +105,8 @@ as missing. A row is **never** invalid for a quiet message that came late.
 - A row with the profile **passes** if every bound above holds, every busy
   datagram offered is received whole or lost under a name (a zl4 rejection or
   failed send by reason, or a kernel counter), and the counters that must stay
-  0 do.
+  0 do. One loss has no counter: a reply that reaches a flow's socket in the
+  very lap that ends the flow. `retired` allows one for each flow that ended.
 - A `two-off` row must be valid and **fail the quiet bound**, and only that.
   If it holds the quiet bound, the load proves nothing and the criterion is
   not met.

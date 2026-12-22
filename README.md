@@ -322,8 +322,8 @@ laboratory guests. It is not a deadline on your hardware.
   Give clients that need isolation a listener of their own, in another cell.
 - **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
   Each direction of a relay is bounded by `recv_high`, and by four times the
-  buffers that many bytes fill, but one turn of the ring can bring it 32
-  buffers more before it stops. Size the arena for that many for each
+  buffers that many bytes fill, but a turn of the ring can bring it 32
+  buffers and it takes two to stop it. Size the arena for 64 more for each
   direction of the relays you expect to stall.
 - **Isolation of CPU time.** Listeners of one worker share its thread. Offers
   that saturate a worker slow every listener on it.
