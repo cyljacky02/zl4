@@ -64,6 +64,11 @@ NOT_RUN = {
     'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
     'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
 }
+# #184's matched-cost lanes: rows of their own form, judged offline by the
+# contracts' verifiers (udp_matched_cost_verify*.py), whose self-tests plant
+# the faults.
+NOT_RUN |= {f'udp_matched_cost{n}.sh': "#184's matched-cost lane, judged by its own verifiers"
+            for n in ('', '_build_v4', '_lane', '_lane_v2', '_lane_v3')}
 
 BOOL = dict(relayed=True, clean_exit=True)
 LIST = [dict(check='relayed', ok=True, detail=3), dict(check='clean exit', ok=True, detail=0)]
