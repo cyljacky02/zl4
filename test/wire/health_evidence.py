@@ -191,6 +191,11 @@ class Peer:
                 pass
             return
         del self.conns[s]
+        # A reset, not a FIN: the probe's side, which closed first, then keeps
+        # no TIME_WAIT. Its source port is free at once for the harness to
+        # hold, instead of free again for zl4 at some later moment (on
+        # loopback, tcp_tw_reuse: 1 s on Linux 6.18, up to 2 s before).
+        linger0(s)
         s.close()
         if not got and port not in self.exclude:
             self.probes.append((accepted, port))
@@ -487,23 +492,18 @@ def settle():
 
 
 def hold_all_ports(names, also):
-    """Hold every automatic source port towards each named backend until the
-    kernel says EADDRNOTAVAIL for all of them for 2.5 s. On loopback
-    `tcp_tw_reuse` (2, the default) lets a connect reuse a TIME_WAIT tuple
-    once more than one whole second has passed since its last timestamp, so
-    up to 2 s after a probe closed it. {name: held sockets} and whether each
-    ended exhausted."""
-    held, last_new, saw = {k: [] for k in names}, time.monotonic(), dict.fromkeys(names, False)
-    while time.monotonic() - last_new < 2.5:
-        took = False
+    """Hold every automatic source port towards each named backend: until the
+    harness itself has all of them, so there is none that only looks taken
+    and comes back to zl4 later. {name: held sockets}, and the ports of each
+    that the harness does not have."""
+    held, end = {k: [] for k in names}, time.monotonic() + 10
+    missing = lambda k: sorted(set(range(LO, HI + 1)) - {
+        c.getsockname()[1] for c in held[k] + peers[k].fill})
+    while any(missing(k) for k in names) and time.monotonic() < end:
         for k in names:
-            c = grab(k, held[k])
-            took = took or c in (0, errno.EINPROGRESS)
-            saw[k] = saw[k] or c == errno.EADDRNOTAVAIL
-        if took:
-            last_new = time.monotonic()
-        run_for(.002 if took else .05, also)
-    return held, {k: saw[k] and grab(k, held[k]) == errno.EADDRNOTAVAIL for k in names}
+            grab(k, held[k])
+        run_for(.002, also)
+    return held, {k: missing(k) for k in names}
 
 
 def grab(k, held):
@@ -549,16 +549,16 @@ def scenario_evidence():
     settle()
     # --- no probe can reach C (responding) or B (silent, DOWN) from here ---
     sample = Sampler()
-    held, exhausted = hold_all_ports('BC', sample)
+    held, missing = hold_all_ports('BC', sample)
     probe_a = socket.socket()
     reach_a = probe_a.connect_ex((ADDR, PORT['A'])) in (0, errno.EINPROGRESS)
     linger0(probe_a)
     probe_a.close()
-    held_ports = {k: {c.getsockname()[1] for c in held[k]} for k in held}
-    check('precondition: every source port towards B and C held, A still reachable',
-          all(exhausted.values()) and reach_a,
-          {'exhausted': exhausted, 'held': {k: len(v) for k, v in held.items()}, 'width': HI - LO + 1,
-           'not_held': {k: tuples_to(PORT[k], held_ports[k]) for k in held}})
+    refused = {k: errno.errorcode.get(grab(k, held[k])) for k in held}
+    check('precondition: every source port towards B and C held by the harness, A still reachable',
+          not any(missing.values()) and set(refused.values()) == {'EADDRNOTAVAIL'} and reach_a,
+          {'missing': missing, 'next_connect': refused, 'width': HI - LO + 1,
+           'held': {k: len(v) + len(peers[k].fill) for k, v in held.items()}})
     if FAULT in ('b_unheld', 'b_answers'):
         release(held['B'])
         if FAULT == 'b_answers':
@@ -620,8 +620,9 @@ def scenario_evidence():
     episode_end = len(log())
     b_ups = [u for *_, u in sample.rows['B'][up_from:]]
     end_errno = grab('B', held['B'])
-    check('unissuable: every source port towards B still held at the end of the window',
-          end_errno == errno.EADDRNOTAVAIL, errno.errorcode.get(end_errno, end_errno))
+    check('unissuable: every source port towards B and C stayed held through the window',
+          end_errno == errno.EADDRNOTAVAIL and not regrabbed,
+          {'next_connect_to_B': errno.errorcode.get(end_errno, end_errno), 'came_free': regrabbed})
     b_problems = hj.held_down_problems(b_before, eb, b_ups)
     check('unissuable: DOWN, silent B stays DOWN in every scrape, its turns all unknown: no pass, no new fail',
           not b_problems and eb.get('stale') == 1, b_problems or {'samples': len(b_ups), 'before': b_before, 'after': eb})
@@ -686,7 +687,7 @@ def scenario_evidence():
     ea = evidence_of(scrape(), 'A')
     fell = dict(refused_connects=r1['AttemptFails'] - r0['AttemptFails'], fails=ea['checks'].get('fail', -99) - fails0)
     check(f'fall: A DOWN after exactly {FALL} refused checks (kernel count)', not hj.not_exactly(FALL, **fell),
-          dict(fell, resets_sent=r1['OutRsts'] - r0['OutRsts'], c_rounds=len(C.probes) - c0))
+          dict(fell, c_rounds=len(C.probes) - c0))
     check('fall: A down, last result fail, fresh', ea.get('up') == 0 and ea.get('result') == 'fail'
           and ea.get('stale') == 0, ea)
     check('fail-open: not yet', fail_open(scrape()) == 0 and not lines('failing open'))
