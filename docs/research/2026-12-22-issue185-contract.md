@@ -19,7 +19,7 @@ buffers. For each valid repetition, UDP and TCP judged apart:
 | After the overload ends | every message sent from **1 s** after it on answered within 50 ms |
 | Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket |
 | Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
-| TCP bytes | never lost, altered or cut short, on any relay |
+| TCP bytes | never lost, altered or cut short, on any relay. One exception: a relay that `idle_timeout` ends because its peer took none of the bytes zl4 held for it is cut short, and is therefore reset, so that neither peer reads an end of stream, and counted (`zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too) |
 
 **Refused, in words and not measured here:** isolation between clients of one
 UDP listener, which share one socket; isolation from a busy TCP listener,
