@@ -27,7 +27,7 @@ here=$(dirname "$(realpath "$0")")
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--fields 'config identity issue log_events phases'
-  --details 'after at before delta dropped exit flow gone got had held ms new port ports queued refused replies
+  --details 'after at before delta dropped exit flow gone got had held most ms new port ports queued refused replies
     said seen sent want why wrong:empty')
 status=0
 for case in "${cases[@]}"; do

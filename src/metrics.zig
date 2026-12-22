@@ -126,7 +126,8 @@ pub const UdpMoveRefusal = enum {
     retiring,
     /// The flow's cell funds Recovery (`min_moves`, #173) and this worker
     /// held no whole reservation: each was granted to a replacement whose
-    /// old binding has not retired, or could not be acquired.
+    /// old binding has not retired or whose port still rests (#187), or could
+    /// not be acquired.
     recovery,
 
     /// The same refusal for a new flow. A new flow is never refused for
@@ -1102,7 +1103,8 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
 ///   zl4_recovery_reservations     state="requested|held|outstanding": held
 ///                                 is whole and free; outstanding is granted
 ///                                 to a replacement whose old binding has
-///                                 not retired
+///                                 not retired, or left a port that
+///                                 still rests
 ///   zl4_recovery_unavailable      reason="none" when every worker holds
 ///                                 every reservation it did not grant, else
 ///                                 why one does not

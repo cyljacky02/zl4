@@ -1189,10 +1189,11 @@ A replacement in the cell connects a reservation's socket to the new backend
 and commits into its slot. It never takes what new flows use: with no whole
 reservation on its worker it is deferred
 (`zl4_udp_moves_refused{reason="recovery"}`) and the flow keeps its binding.
-A reservation stays outstanding until the old binding retires (its last
-completion). Then the old binding's slot and credit
-refill it and a new socket is bound, on a port that has rested
-(`udp_reuse_after`): the old binding's own only just begins to. A held socket drops every datagram that
+A reservation stays outstanding until the old binding has retired (its last
+completion), which gives its slot and credit back, and that binding's source
+port has rested (`udp_reuse_after`). Only then is a new socket bound: taken
+earlier, each move would cost the others one more port. So `min_moves` is the
+number of moves a worker can make in that time. A held socket drops every datagram that
 reaches it until a replacement is committed on it, and one whose replacement
 was refused after touching it is closed and never used again. How
 reservations meet the port-search rest, datagrams before the first request,

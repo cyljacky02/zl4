@@ -944,12 +944,15 @@ fn teardown(w: *Worker, si: u32) void {
 
 /// The session's upstream socket, which no operation names any more, rests
 /// with its source port, or is closed if that has rested already (reuse.zig).
-/// A resting port is still charged to its cell, but it is no session.
-fn restPort(w: *Worker, s: *Session) void {
-    if (w.ports.keep(s.fd_up, s.lid, s.last_ms, w.now) and w.shared.budgets.active)
-        w.shared.budgets.portRests(&w.shared.budgets.ledgers[w.id], s.lid);
+/// A resting port is still charged to its cell, but it is no session. The
+/// descriptor it rests on, or null.
+fn restPort(w: *Worker, s: *Session) ?sys.fd_t {
+    const fd = s.fd_up;
     s.fd_up = -1;
+    const rests = w.ports.keep(fd, s.lid, s.last_ms, w.now);
+    if (rests and w.shared.budgets.active) w.shared.budgets.portRests(&w.shared.budgets.ledgers[w.id], s.lid);
     noteHeld(w);
+    return if (rests) fd else null;
 }
 
 /// Free up to `most` ports that have rested, the one silent longest first.
@@ -958,8 +961,11 @@ pub fn freePorts(w: *Worker, most: u32) void {
         switch (w.ports.turn(w.now)) {
             .idle => return,
             .again => w.stats.udp_ports_rested_again.inc(),
-            .freed => |lid| if (lid != reuse.Ports.none and w.shared.budgets.active)
-                w.shared.budgets.portFreed(&w.shared.budgets.ledgers[w.id], lid),
+            .freed => |p| {
+                if (p.lid != reuse.Ports.none and w.shared.budgets.active)
+                    w.shared.budgets.portFreed(&w.shared.budgets.ledgers[w.id], p.lid);
+                recovery.portRested(w, p.fd);
+            },
         }
         noteHeld(w);
     }
@@ -968,7 +974,7 @@ pub fn freePorts(w: *Worker, most: u32) void {
 fn maybeFree(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .closing or s.refs != 0) return;
-    if (s.fd_up >= 0) restPort(w, s);
+    const rests = if (s.fd_up >= 0) restPort(w, s) else null;
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
         s.acquired = false;
@@ -984,7 +990,7 @@ fn maybeFree(w: *Worker, si: u32) void {
     w.stats.udp_sessions_retiring.add(-1);
     // What a funded replacement retired goes back to its reservation, never
     // to Data (#173).
-    if (recovery.refill(w, si, credit)) return;
+    if (recovery.refill(w, si, credit, rests)) return;
     if (credit) w.shared.budgets.releaseFlow(s.lid);
     w.sessions.free(si);
     noteHeld(w);

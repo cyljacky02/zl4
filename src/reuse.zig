@@ -225,10 +225,12 @@ pub const Ports = struct {
         idle,
         /// One was due, but a datagram had reached it: it rests again.
         again,
-        /// One had rested and is closed: the port a flow of this listener
-        /// used, or `none`, is anyone's.
-        freed: u16,
+        /// One had rested and is closed: its port is anyone's.
+        freed: Freed,
     };
+    /// The listener whose flow used the port, or `none`, and the number its
+    /// descriptor had until now.
+    pub const Freed = struct { lid: u16, fd: sys.fd_t };
 
     /// Close the socket silent the longest, if its port has rested.
     pub fn turn(self: *Ports, now_ms: u64) Turn {
@@ -241,7 +243,7 @@ pub const Ports = struct {
             return .again;
         }
         self.free(r.fd);
-        return .{ .freed = r.lid };
+        return .{ .freed = .{ .lid = r.lid, .fd = r.fd } };
     }
 
     /// `fd`'s port has rested. The table says so before anyone can have it.
@@ -565,7 +567,7 @@ test "an ended flow's port is nobody's until it has been silent for the distance
             try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 60_000));
             try testing.expect(!try Lab.free(port));
         }
-        try testing.expectEqual(Ports.Turn{ .freed = 3 }, ports.turn(now + 90_000));
+        try testing.expectEqual(@as(u16, 3), ports.turn(now + 90_000).freed.lid);
         try testing.expect(try Lab.free(port));
         try testing.expectEqual(@as(u32, 0), ports.count());
     }
@@ -603,11 +605,11 @@ test "the port silent the longest is freed first, and a full worker opens no flo
         try testing.expect(ports.keep(try lab.flow(), lid, now - silent, now));
     }
     try testing.expect(!ports.open(now));
-    try testing.expectEqual(Ports.Turn{ .freed = 1 }, ports.turn(now + 1_100));
+    try testing.expectEqual(@as(u16, 1), ports.turn(now + 1_100).freed.lid);
     try testing.expect(ports.open(now));
     try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 1_100));
-    try testing.expectEqual(Ports.Turn{ .freed = 2 }, ports.turn(now + 20_000));
-    try testing.expectEqual(Ports.Turn{ .freed = 0 }, ports.turn(now + 20_000));
+    try testing.expectEqual(@as(u16, 2), ports.turn(now + 20_000).freed.lid);
+    try testing.expectEqual(@as(u16, 0), ports.turn(now + 20_000).freed.lid);
 }
 
 /// A table as a start finds it: `adopt` on a file with no name.
@@ -668,8 +670,8 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     }
     // Rested, both are free, and the table lets them go at once.
     try testing.expectEqual(Ports.Turn.idle, next.turn(sys.nowMs() + 58_000));
-    try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
-    try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
+    try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
+    try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
     try testing.expectEqual(@as(u64, 0), t.restLeft(young, 60_000));
     try testing.expectEqual(@as(u64, 0), t.restLeft(lost, 60_000));
     // Nobody saw this one rest: its stamp says how long it has.

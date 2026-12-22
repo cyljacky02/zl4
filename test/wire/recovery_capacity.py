@@ -340,6 +340,7 @@ buffer_size 2048
 sq_entries 256
 stats {STATS[0]}:{STATS[1]}
 tick {'1s' if self.kind == 'short' else '100ms'}
+udp_reuse_after 1s
 drain_timeout {DRAIN_MS}ms
 cell rec {{
  protect recovery
@@ -452,10 +453,25 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.check('moved.on_the_held_socket', len(mine) == 1 and mine[0] in now and now[mine[0]].connected and
                    now[mine[0]].peer == PORTS[to], port=f['port'], held=sorted(s.port for s in held.values()))
         self.check('moved.next_uses_it', self.exchange(f, b'after:%d' % len(self.sent)) == (to, f['port']))
-        now = self.look()[0]
-        gone, new = set(socks) - set(now), set(now) - set(socks)
-        self.check('retired.old_socket_gone_one_held_anew', [socks[i].port for i in gone] == [old] and len(new) == 1 and
-                   not any(now[i].connected for i in new), gone=[socks[i].port for i in gone], new=[now[i].port for i in new])
+        self.rested(socks, [old], granted)
+
+    def rested(self, socks, olds, granted):
+        """The old bindings' ports rest (`udp_reuse_after`), each still a
+        zl4 socket. Only as one is let go does a reservation take a port, so
+        the moves cost the others none; then every reservation is whole."""
+        most, end = 0, time.monotonic() + 3
+        while True:
+            now = self.look()[0]
+            gone, new = set(socks) - set(now), set(now) - set(socks)
+            most = max(most, len(new) - len(gone))
+            if len(gone) == len(olds) and len(self.held()) == self.moves:
+                break
+            require(time.monotonic() < end, f'the old ports {olds} rest and are let go: {gone} {new}')
+            self.pump(.05)
+        self.check('retired.old_socket_gone_one_held_anew', sorted(socks[i].port for i in gone) == sorted(olds) and
+                   len(new) == len(olds) and not any(now[i].connected for i in new),
+                   gone=[socks[i].port for i in gone], new=[now[i].port for i in new])
+        self.check('retired.takes_no_port_before', most <= 0, most=most)
         self.holds('retired.reservation_whole_again', self.moves, granted)
 
     def unrelated(self, moved):
@@ -581,12 +597,13 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.check('burst.rest_refused_as_recovery', delta == {
             'udp_moves_attempted': 4, 'udp_sessions_moved': 2, 'udp_sessions_opened': 2, 'udp_moves_deferred': 2,
             'refused.recovery': 2, 'udp_dropped': 2}, seen=delta)
+        olds = [f['port'] for f in moved]
         for f in moved:
             f['at'], f['port'] = at[f['n']][0]
         now = self.look()[0]
         self.check('burst.rest_keep_their_bindings', all(any(s.port == f['port'] and s.peer == PORTS['B'] for s in now.values())
                                                          for f in waiting) and len(now) == len(socks), before=len(socks), after=len(now))
-        self.holds('retired.reservation_whole_again', 2, 2)
+        self.rested(socks, olds, 2)
         for n, f in enumerate(waiting):
             self.move(f, 'A', 3 + n)
         self.unrelated(movers)
@@ -644,7 +661,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
             self.check(f'moved.to_ipv{family}_on_its_held_port', got == (up, mine.port), got=got, held=mine.port)
             if got:
                 f['at'], f['port'] = got
-            self.pump(.2)
+            self.wait_for('the old port to rest', 3, lambda: len(self.held()) == 2)
             now = self.held()
             self.check('retired.one_socket_per_family_again', sorted(s.family for s in now.values()) == [4, 6] and
                        mine.inode not in now, held=[(s.family, s.port) for s in now.values()])

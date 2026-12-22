@@ -29,10 +29,12 @@
 //! touched the socket closes it, and the reservation gets a fresh one: a
 //! disconnect resets neither what a socket has queued nor its error or
 //! options. On commit the reservation is outstanding until the old binding
-//! retires (its last completion): then that slot and that flow credit refill
-//! it, and a new socket is bound to a port that has rested (reuse.zig), so the
-//! cost of a move is charged from its commit to the old generation's retirement and is
-//! never handed to Data in between. What cannot be acquired, at the start or
+//! has retired (its last completion), when that slot and that flow credit
+//! refill it, and that binding's source port has rested (`udp_reuse_after`,
+//! reuse.zig), when a new socket is bound. So the cost of a move is charged
+//! until its last claim ends, is never handed to Data in between, and takes
+//! no port from Data either: `min_moves` is what a worker can move in the
+//! time a port rests. What cannot be acquired, at the start or
 //! at a refill, is said by reason, in the log and on /metrics, and asked for
 //! again from the worker's tick.
 //!
@@ -144,6 +146,14 @@ pub const Reservation = struct {
     /// Granted to a replacement: the old binding whose retirement refills
     /// this reservation. NIL when not granted.
     old: u32 = NIL,
+    /// The old binding has retired, and its slot and credit are back, but its
+    /// source port still rests, on this descriptor: the reservation takes no
+    /// port until then. -1 when it does not wait.
+    rests: sys.fd_t = -1,
+
+    fn outstanding(self: *const Reservation) bool {
+        return self.old != NIL or self.rests >= 0;
+    }
 };
 
 /// What one worker keeps for Recovery: `Worker.recovery`.
@@ -151,7 +161,7 @@ pub const State = struct {
     /// One pool per funded cell.
     pools: []Pool = &.{},
     /// Reservations granted to replacements whose old binding has not
-    /// retired yet.
+    /// retired yet, or left a port that still rests.
     owed: u32 = 0,
     /// Submission entries ordinary work leaves free: those of every whole
     /// reservation.
@@ -203,7 +213,7 @@ pub const Pool = struct {
     }
 
     fn whole(self: *const Pool, r: *const Reservation) bool {
-        if (r.old != NIL or r.si == NIL) return false;
+        if (r.outstanding() or r.si == NIL) return false;
         if (self.needs_credit and !r.credit) return false;
         for (std.enums.values(Family)) |f| {
             if (self.uses(f) and r.fds[@backingInt(f)] < 0) return false;
@@ -227,7 +237,7 @@ pub const Pool = struct {
         var why: Shortage = .none;
         var asked = true;
         outer: for (self.items) |*r| {
-            if (r.old != NIL) continue;
+            if (r.outstanding()) continue;
             for (std.enums.values(Family)) |f| {
                 const k = @backingInt(f);
                 if (!self.uses(f) or r.fds[k] >= 0) continue;
@@ -266,6 +276,15 @@ pub const Pool = struct {
         self.say();
     }
 
+    /// A granted reservation is outstanding no more: its replacement's old
+    /// binding has retired and that one's port has rested, or the run stops.
+    fn settled(self: *Pool, w: *wrk.Worker, r: *Reservation) void {
+        r.rests = -1;
+        w.recovery.owed -= 1;
+        _ = self.outstanding.fetchSub(1, .monotonic);
+        _ = self.returned.fetchAdd(1, .monotonic);
+    }
+
     /// Logs what is held when it, or the reason the rest is not, changed.
     fn say(self: *Pool) void {
         const held = self.held.load(.monotonic);
@@ -301,6 +320,7 @@ pub const Pool = struct {
         var closed: u32 = 0;
         for (self.items) |*r| {
             if (self.whole(r)) closed += 1;
+            if (r.rests >= 0) self.settled(w, r);
             for (&r.fds, &r.ports) |*fd, *p| {
                 if (fd.* >= 0) returnPort(fd.*);
                 fd.* = -1;
@@ -473,32 +493,56 @@ pub fn draw(w: *wrk.Worker, lid: u16) error{NoneFree}!?Draw {
     return null;
 }
 
-/// Session `si` has retired: its last operation completed and its socket
-/// rests or is closed. If a funded replacement retired it, its slot and its flow credit
-/// (`credit`) refill the reservation that replacement drew on, and true is
-/// returned: the caller neither frees the slot nor releases the credit.
-pub fn refill(w: *wrk.Worker, si: u32, credit: bool) bool {
+/// Session `si` has retired: its last operation completed. If a funded
+/// replacement retired it, its slot and its flow credit (`credit`) refill the
+/// reservation that replacement drew on, and true is returned: the caller
+/// neither frees the slot nor releases the credit. Its source port may rest
+/// on, on descriptor `rests` (reuse.zig). The move's claim on ports lasts as
+/// long: until `portRested` the reservation takes none, or each move would
+/// take one more of the ports new flows and checks share.
+pub fn refill(w: *wrk.Worker, si: u32, credit: bool, rests: ?sys.fd_t) bool {
     if (w.recovery.owed == 0) return false;
     for (w.recovery.pools) |*p| {
         for (p.items) |*r| {
             if (r.old != si) continue;
             r.old = NIL;
-            w.recovery.owed -= 1;
-            _ = p.outstanding.fetchSub(1, .monotonic);
-            _ = p.returned.fetchAdd(1, .monotonic);
-            if (p.closed) return false;
+            if (p.closed) {
+                p.settled(w, r);
+                return false;
+            }
             // Freed and taken again at once: the free list is LIFO, so this
             // is the same slot with its generation advanced.
             w.sessions.free(si);
             r.si = w.sessions.alloc().?;
             std.debug.assert(r.si == si);
             r.credit = credit;
+            if (rests) |fd| {
+                r.rests = fd;
+                udp.noteHeld(w);
+                return true;
+            }
+            p.settled(w, r);
             p.acquireMissing(w);
             keep(w);
             return true;
         }
     }
     return false;
+}
+
+/// The port that rested on descriptor `fd` is anyone's. If a reservation
+/// waited for it, it takes a port again now.
+pub fn portRested(w: *wrk.Worker, fd: sys.fd_t) void {
+    if (w.recovery.owed == 0) return;
+    for (w.recovery.pools) |*p| {
+        for (p.items) |*r| {
+            if (r.rests != fd) continue;
+            p.settled(w, r);
+            p.acquireMissing(w);
+            keep(w);
+            return;
+        }
+    }
 }
 
 /// Returns and closes every reservation of this worker, once: when it
