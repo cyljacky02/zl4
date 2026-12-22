@@ -748,6 +748,16 @@ pub fn setOptSoft(fd: fd_t, levelv: i32, opt: u32, value: i32) void {
     setOpt(fd, levelv, opt, value) catch {};
 }
 
+/// `struct linger` (include/linux/socket.h).
+pub const Linger = extern struct { onoff: i32 = 0, seconds: i32 = 0 };
+
+/// Closed from now on, TCP socket `fd` is reset: its peer reads an error
+/// after what it already has, not an end of stream.
+pub fn resetOnClose(fd: fd_t) void {
+    const now = Linger{ .onoff = 1, .seconds = 0 };
+    check("setsockopt SO_LINGER", linux.setsockopt(fd, SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), @sizeOf(Linger))) catch {};
+}
+
 pub fn bind(fd: fd_t, addr: Addr) Error!void {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
@@ -1146,7 +1156,11 @@ pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 /// an end of stream, or a reset. Does not wait.
 pub fn readable(fd: fd_t) bool {
     var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-    return linux.errno(linux.poll(&pfd, pfd.len, 0)) == .SUCCESS and pfd[0].revents & linux.POLL.IN != 0;
+    while (true) switch (linux.errno(linux.poll(&pfd, pfd.len, 0))) {
+        .SUCCESS => return pfd[0].revents & linux.POLL.IN != 0,
+        .INTR => {}, // a worker takes stop signals (stop_deadline.zig)
+        else => return false,
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1251,6 +1265,39 @@ test "a TCP upstream socket has its source port searched among all of them, a UD
         try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.getsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&range), &len)));
         try std.testing.expectEqual(@as(u32, if (stream) 0xffff0001 else 0), range);
     };
+}
+
+// poll(2) can end with EINTR although it was not to wait, and SA_RESTART does
+// not change that.
+test "whether a socket is readable is answered right while signals keep arriving" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const Storm = struct {
+        var taken: std.atomic.Value(u32) = .init(0);
+        fn handler(_: linux.SIG) callconv(.c) void {
+            _ = taken.fetchAdd(1, .monotonic);
+        }
+        fn run(tid: linux.pid_t, done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) _ = linux.tgkill(linux.getpid(), tid, .USR1);
+        }
+    };
+    var before: linux.Sigaction = undefined;
+    const during = linux.Sigaction{ .handler = .{ .handler = Storm.handler }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.USR1, &during, &before)));
+    defer _ = linux.sigaction(.USR1, &before, null);
+    var pair: [2]fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer for (pair) |fd| closeFd(fd);
+    try std.testing.expectEqual(@as(usize, 1), linux.write(pair[0], "x", 1));
+    var done: std.atomic.Value(bool) = .init(false);
+    const storm = try std.Thread.spawn(.{}, Storm.run, .{ linux.gettid(), &done });
+    defer storm.join();
+    defer done.store(true, .release);
+    const end = nowMs() + 5_000;
+    while (Storm.taken.load(.monotonic) < 1_000 and nowMs() < end) {
+        try std.testing.expect(!readable(pair[0]));
+        try std.testing.expect(readable(pair[1]));
+    }
+    try std.testing.expect(Storm.taken.load(.monotonic) >= 1_000);
 }
 
 test "no socket can bind a UDP listener's port by asking for SO_REUSEADDR" {
