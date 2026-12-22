@@ -7,8 +7,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
-mkdir .github zig-out zig-out/bin evidence
-cp "$here"/{release-gate.py,release-evidence.tsv,archive-release.sh} .github/
+mkdir .github .github/workflows zig-out zig-out/bin evidence
+cp "$here"/{release-gate.py,release-evidence.tsv,wire_case.py,archive-release.sh} .github/
+cp "$here/workflows/test.yml" .github/workflows/
 export VERSION=0.0.0-fixture NAME=fixture NOTES=notes
 touch LICENSE README.md zl4.conf.example notes
 git init -q
@@ -25,10 +26,12 @@ reject() {
     exit 1
   fi
 }
-raw="$here/../docs/research/data/2026-12-20-release-gate/live/evidence/6.12.115"
-for lane in 6.12.115 6.18.60; do
+raw="$here/../docs/research/data/2026-12-20-release-gate/live"
+file_lane() { # lane, evidence directory under $raw
+  local lane=$1 file
+  rm -rf "evidence/$lane"
   mkdir "evidence/$lane"
-  for file in "$raw"/*.1.log; do
+  for file in "$raw/$2/6.12.115"/*.1.log; do
     sed -e "s/^revision .*/revision $GITHUB_SHA/" \
         -e "s/^binary-sha256 .*/binary-sha256 $CANDIDATE_SHA256/" \
         -e "s/^version .*/version zl4 $VERSION (${GITHUB_SHA:0:12})/" \
@@ -36,8 +39,23 @@ for lane in 6.12.115 6.18.60; do
         "$file" > "evidence/$lane/${file##*/}"
   done
   (cd "evidence/$lane" && sha256sum -- *.log > SHA256SUMS)
-  if [ "$lane" = 6.12.115 ]; then reject '6.18.60: no evidence'; fi
-done
+}
+file_lane 6.12.115 evidence
+reject '6.18.60: no evidence'
+# What a proxy built with a one-byte relay defect did to its peers stops the
+# packaging of the binary it is filed under; and so does a manifest that
+# leaves out the controls, though nothing in the evidence is then missing.
+file_lane 6.18.60 neg-mutant
+reject '6.18.60 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS'
+file_lane 6.18.60 evidence
+cp .github/release-evidence.tsv whole
+sed -i '/^case	control	/d' .github/release-evidence.tsv
+rm evidence/*/control.*
+sed -i '/  control\./d' evidence/*/SHA256SUMS
+reject 'the manifest does not name the required case control/planted-wrong-recipient'
+mv whole .github/release-evidence.tsv
+file_lane 6.12.115 evidence
+file_lane 6.18.60 evidence
 record=evidence/6.18.60/udp.exact-recipient.1.log
 cp "$record" good
 sed -i 's/^observe proxy-exit 0/observe proxy-exit 1/' "$record"
