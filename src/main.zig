@@ -14,12 +14,14 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
+const recovery = @import("recovery.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 const policy = @import("policy.zig");
 const stop_deadline = @import("stop_deadline.zig");
+const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -263,9 +265,13 @@ fn summarise(run_plan: plan.Plan) void {
 
 /// What a start got, beside what the workers report: the descriptor limit
 /// and table, and the namespace's automatic port range, before auxiliaries.
-fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64) plan.Acquired {
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64, reserved: []const recovery.Pool) plan.Acquired {
     return .{
         .control_slots = control_slots,
+        // Read before any worker is activated: main still owns the pools.
+        .recovery_reservations = recovery.wholeHeld(reserved),
+        .recovery_slots = recovery.slotsHeld(reserved),
+        .recovery_ports = recovery.portsHeld(reserved),
         .workers_running = got.running,
         .tcp_slots = got.tcp_slots,
         .udp_slots = got.udp_slots,
@@ -325,7 +331,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // run before the first thread is spawned: after that, every doubling of
     // the table is an RCU grace period on the data path (issue #52).
     if (cfg.presize_fds) {
-        const reach = sys.presizeFdTable(2 * @as(u64, cfg.max_conns) + 128);
+        const reach = sys.presizeFdTable(2 * @as(u64, cfg.max_conns) + 128 + reuse.restingAtMost(cfg, nofile));
         if (reach > 0) sys.info("fd table presized to {d} descriptors", .{reach});
     }
 
@@ -337,6 +343,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     shared.evidence_dir = evidence_dir;
     shared.run_id = run_id;
     shared.inherited = inherited.row();
+    shared.ports = reuse.begin(cfg, nofile);
     if (inherited.any()) {
         const borrowed = try gpa.alloc(bool, cfg.listeners.len);
         for (borrowed, inherited.row()) |*b, fd| b.* = fd >= 0;
@@ -391,6 +398,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .budgets = &shared.budgets,
         .cell_names = cell_names,
         .control = held_control.pools,
+        .recovery = shared.recovery,
         .worker_counts = &shared.worker_counts,
     };
     if (wrk.evidence_enabled)
@@ -428,7 +436,8 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // taken what is free. What cannot be held now is said, and the checker
     // asks for it again.
     held_control.acquire();
-    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held()));
+    owned_workers.acquireRecovery();
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held(), shared.recovery.all));
     // Each worker took its own reference to every borrowed socket while it
     // was prepared, before staging; a staged worker holds that reference
     // until it is activated or abandoned. The run's own descriptors would otherwise keep a
@@ -991,6 +1000,8 @@ comptime {
     _ = @import("udp.zig");
     _ = @import("pktinfo.zig");
     _ = @import("port_search.zig");
+    _ = @import("recovery.zig");
+    _ = @import("reuse.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");

@@ -32,9 +32,21 @@ _Avoid_: guaranteed cell, hard isolation (separate processes are that)
 The cell named `default` that holds every listener without a `cell` directive, with zl4's behaviour from before cells existed.
 _Avoid_: default pool, global cell
 
+**Reuse distance**:
+How long a UDP source port must have been silent, in both directions, before it carries another flow; `udp_reuse_after`.
+_Avoid_: quarantine, TIME_WAIT, port timeout
+
+**Resting port**:
+The source port of an ended UDP flow, its socket still held, until it has been silent for the reuse distance.
+_Avoid_: retiring binding (which still owes a completion), closed port, idle session
+
 **Resource receipt**:
 What a start actually acquired, as distinct from what the configuration requested and what the plan estimated.
 _Avoid_: capacity, entitlement
+
+**Recovery reservation**:
+What one worker holds so that one UDP binding replacement can be made whatever else is short: a session slot, a guarded socket with its own source port per address family, submission entries and any flow credit. Only a build that moves flows has any.
+_Avoid_: spare, standby session, failover slot
 
 **Endpoint claim**:
 A run's right, held before its first public bind, to a transport and port across every address in its network namespace; it coordinates zl4 runs only and fences nothing else.

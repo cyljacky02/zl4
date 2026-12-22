@@ -209,8 +209,8 @@ SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_stat
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
-    udp_admission_pressure udp_early_datagram udp_port_stranger
-    udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+    udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
+    udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -323,6 +323,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed untrusted cell stop'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
@@ -330,6 +331,13 @@ SUITES = {
     # move cases need the movement adapter, which is not in this tree.
     'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
                                 rows='full-first nonfull-first', own='order'),
+    # #187's: a binding also retires without a move. Its rows repeat:* and
+    # simul:* (udp_retiring.py --list-adapter) are not here: they need the
+    # movement adapter too.
+    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
+                             lists='udp_retiring.py'),
+    # The product refuses `min_moves` for the same reason (#173).
+    'recovery_refused': appended('recovery_capacity.sh', [('product', ['@BIN@', ROWS])], lists='recovery_capacity.py'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
         (None, ['bash', 'test/wire/udp_reply_identity.sh', '@BIN@', '@OUT@/ledger.jsonl', '--expect-sha256', '@SHA@',
                 '--label', '@LABEL@'], {'GATE_TMP': '@OUT@/tmp'})], adapter='ledger', shape=LEDGER_ROW, minutes=17),
@@ -360,6 +368,9 @@ EXCLUDED = {
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
                             'negative_driver_outputs still covers its verdicts',
+    'recovery_capacity.sh --list-adapter': 'adapter-only rows (move, short, simul, ingress, rollback, families): #173 runs them '
+                                           "on #172's labelled movement-adapter binary; the product refuses `min_moves`, "
+                                           'which is suite recovery_refused',
 }
 
 

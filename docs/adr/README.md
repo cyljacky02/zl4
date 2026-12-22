@@ -31,7 +31,8 @@ current lines, with the earlier wording marked as history. ADR-0001's
 code. On 2026-12-22, with #171, #177, #183 and #191 merged (#167), every live
 line reference in every ADR was checked against the merged source. Two had
 drifted before those changes, ADR-0005's and one of ADR-0026's, and were
-corrected in place with a dated note; the rest moved with the code. ADRs 0002 and
+corrected in place with a dated note; the rest moved with the code, as they
+did again with #173 and #187. ADRs 0002 and
 0016 carry a further section dated
 2026-08-30, recording the first measurements taken over a real NIC rather than
 loopback.

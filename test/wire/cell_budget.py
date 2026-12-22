@@ -325,6 +325,9 @@ def listener_budget(n):
     return ''
 
 
+# A flow that idled out has rested by then, so its socket goes with it (#187):
+# the cases that end flows look for exactly that.
+config += 'udp_reuse_after 1s\n'
 # Backends and clients.
 backend, client, peer = {}, {}, {}
 if sc == 'up':

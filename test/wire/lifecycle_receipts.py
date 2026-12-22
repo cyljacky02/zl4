@@ -975,6 +975,10 @@ def case_upstream_tuning(exe, root):
     finally:
         px.close()
     calls = setsockopts(log)
+    # An ended UDP flow's socket, whose port rests, is given the least receive
+    # buffer (#187): no tuning, and the only call that asks for 1.
+    quieted = [c for c in calls if c['opt'] == 'SO_RCVBUF' and c['val'] == 1]
+    calls = [c for c in calls if c not in quieted]
     socks, role = by_socket(calls)
     tuned = [c for c in calls if c['opt'] in KNOBS]
     asked = {o: [c['val'] for c in tuned if c['opt'] == o] for o in KNOBS}
@@ -1004,6 +1008,8 @@ def case_upstream_tuning(exe, root):
                   and all(sockets[o]['listener'] == w['listener'] and sockets[o]['tcp_flow'] == len(roles['tcp_flow']) * (w['tcp_flow'] > 0)
                           and sockets[o]['udp_flow'] == len(roles['udp_flow']) * (w['udp_flow'] > 0) for o, w in want.items()),
                   no_socket_asked_twice=not obs['asked_twice'],
+                  only_ended_udp_flows_quieted=sorted(c['sock'] for c in quieted) == sorted(roles['udp_flow'])
+                  and all(c['rc'] == 0 for c in quieted),
                   none_refused=not obs['refused'],
                   only_int_max_asked=all(v == [2147483647] for v in obs['asked'].values()),
                   upstream_named_once=sorted(l.split('`')[1].split()[0] for l in upstream) == ['notsent_lowat', 'rcvbuf', 'sndbuf']

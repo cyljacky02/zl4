@@ -1109,9 +1109,16 @@ pub fn makeDatagramUpstream(family: u16, opts: UpstreamOpts) FlowSocketError!fd_
         .NOBUFS, .NOMEM => return error.MemoryUnavailable,
         else => return fail("socket", rc),
     };
+    setDatagramBuffers(fd, opts);
+    return fd;
+}
+
+/// A listener's `sndbuf` and `rcvbuf` on a UDP upstream socket. Apart from
+/// `makeDatagramUpstream` for a socket made before it was known which
+/// listener's flow would use it (recovery.zig).
+pub fn setDatagramBuffers(fd: fd_t, opts: UpstreamOpts) void {
     if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");
     if (opts.rcvbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, .rcvbuf, "SO_RCVBUF");
-    return fd;
 }
 
 pub fn eventFd() Error!fd_t {
