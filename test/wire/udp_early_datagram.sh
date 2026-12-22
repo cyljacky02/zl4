@@ -7,7 +7,7 @@
 # Run in a trusted, disposable Linux guest as a non-root user with
 # passwordless sudo; needs strace and tc. Each case gets a fresh network
 # namespace under a watchdog. What is written there is the namespace's own:
-# one automatic port (`stranger`) or a slow path to one client (`dry`). Every
+# twenty automatic ports (`stranger`) or a slow path to one client (`dry`). Every
 # case takes the guest's timing lock exclusively; ZL4_TIMING_LOCK=none when
 # the caller holds it. Rows go to <dir>/rows.jsonl, each judged by wire_verdict.py. Exit 1
 # unless every row passes.
@@ -41,7 +41,7 @@ for c in "${cases[@]}"; do
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       case $4 in
-        stranger) sysctl -q -w net.ipv4.ip_local_port_range="40000 40000" ;;
+        stranger) sysctl -q -w net.ipv4.ip_local_port_range="40000 40019" ;;
         dry)
           tc qdisc add dev lo root handle 1: prio
           tc qdisc add dev lo parent 1:3 handle 30: tbf rate 8kbit burst 1600 limit 4000000

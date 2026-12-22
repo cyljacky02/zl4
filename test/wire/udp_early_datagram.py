@@ -13,9 +13,11 @@ answers a port it was not asked from: the strays are sent unasked.
 Run it through udp_early_datagram.sh: a fresh network namespace with only
 `lo`, no root, and the traffic shaper or port range a case needs.
 
-  stranger     one automatic port, and a third program that sends to it all
-               the time. It can only get in between the port and the connect,
-               about a microsecond of each new flow, so many flows are opened.
+  stranger     twenty automatic ports, and a third program that sends to
+               all of them all the time. It can only get in between the port
+               and the connect, about a microsecond of each new flow, so many
+               flows are opened. Each port carries one a second, the least
+               `udp_reuse_after` (#187); it was one port that carried them all.
                A datagram the kernel had begun to deliver before the connect
                can reach the socket after the request was sent, and nothing
                in userspace can tell: with plain sockets, this flood and the
@@ -31,8 +33,9 @@ Run it through udp_early_datagram.sh: a fresh network namespace with only
   many         as submitted, a hundred of them: more than one receive takes
   dry          as submitted, with every relay buffer held, so that the flow's
                receive finds none and sees no datagram before the request
-  at_once      no stray: new flows as fast as a backend that answers at once
-               serves them. Not one reply may be taken for a stray.
+  at_once      no stray: new flows from a backend that answers at once, as
+               many as the ports can carry with `udp_reuse_after` 1s, less a
+               quarter. Not one reply may be taken for a stray.
 
 Prints one JSON row. Exit 0 pass, 1 a product check failed, 2 the row says
 nothing about zl4 (a precondition or the harness failed).
@@ -60,6 +63,7 @@ STRAYS = dict(connected=[b'stray0', b'', b'stray2'], submitted=[b'stray0', b'', 
               empty_first=[b'', b'stray1', b'stray2'], many=[b'stray%d' % i for i in range(100)],
               dry=[b'stray0', b'stray1', b'stray2'])
 HELD_MS = 250  # how long strace holds each traced call
+STRANGER_PORTS = 20
 now = time.monotonic
 
 
@@ -138,26 +142,28 @@ def new_sockets(known=()):
     return [p for p in (int(f[1].split(':')[1], 16) for f in rows if int(f[2].split(':')[1], 16) == BACK[1]) if p not in known]
 
 
-def flood(conn, port):
-    """The third program: `stray` to `port`, on and on, from a port of its own."""
+def flood(conn, lo, hi):
+    """The third program: `stray` to each port in turn, on and on, from a port
+    of its own."""
     s = udp(2950)
     s.setblocking(False)
     conn.send('up')
     while True:
-        for _ in range(64):
+        for port in range(lo, hi + 1):
             try:
                 s.sendto(b'stray', (H, port))
             except OSError:
                 pass
 
 
-def churn(conn, k, secs):
-    """One request and one reply per flow, 24 flows at a time, each from an
-    address and port never used before."""
+def churn(conn, k, secs, rate):
+    """One request and one reply per flow, 24 flows at a time and `rate` a
+    second at most, each from an address and port never used before."""
     ep, live, n, bad, lost = select.epoll(), {}, 0, 0, 0
-    end = now() + secs
+    began = now()
+    end = began + secs
     while now() < end or live:
-        while len(live) < 24 and now() < end:
+        while len(live) < 24 and n < (now() - began) * rate and now() < end:
             n += 1
             s = udp(3500 + (n >> 16), f'127.{64 + k}.{(n >> 8) & 255}.{n & 255}')
             s.setblocking(False)
@@ -165,7 +171,7 @@ def churn(conn, k, secs):
             s.sendto(tag, VIP)
             live[s.fileno()] = (s, tag, now())
             ep.register(s, select.EPOLLIN)
-        ready = ep.poll(0.2)
+        ready = ep.poll(0.2 if len(live) == 24 or now() >= end else 0.001)
         for fd, _ in ready:
             s, tag, _ = live.pop(fd)
             bad += s.recvfrom(2048) != (b're:' + tag, VIP)
@@ -254,9 +260,9 @@ def held_case(a, row, check, pid_text):
 
 def stranger_case(a, row, check):
     lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
-    require(lo == hi, 'one automatic port')
+    require(hi - lo + 1 == STRANGER_PORTS, f'{STRANGER_PORTS} automatic ports')
     back, c = udp(BACK[1]), udp(2900)
-    f = child(flood, lo)
+    f = child(flood, lo, hi)
     f.recv()
     time.sleep(0.2)
     back.settimeout(2)
@@ -273,7 +279,8 @@ def stranger_case(a, row, check):
         opened += d == b'q%d' % asked
         back.sendto(b'r' + d, up)
         due.add(f'r{d.decode()}')
-        time.sleep(0.03)  # the flow idles out before the next request
+        # A port is out for a second, the flow's own 20 ms included.
+        time.sleep(1.2 / STRANGER_PORTS)
         for g in drain(c, 0):
             strays += g == 'stray'
             replies += g in due
@@ -303,7 +310,9 @@ def stranger_case(a, row, check):
 def at_once_case(a, row, check):
     r = child(responder)
     r.recv()
-    ks = [child(churn, k, a.secs) for k in range(2)]
+    lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
+    rate = (hi - lo + 1) * 0.75
+    ks = [child(churn, k, a.secs, rate / 2) for k in range(2)]
     res = [k.recv() for k in ks]
     m = settled()
     acc = account(m)
@@ -321,6 +330,7 @@ def run(a, row, check):
     with tempfile.TemporaryDirectory(prefix='zl4-early-') as td:
         cfg, log = Path(td) / 'c', Path(td) / 'log'
         idle = {'stranger': '20ms', 'at_once': '100ms'}.get(a.case, '0')
+        reuse = 'udp_reuse_after 1s\n' if a.case in ('stranger', 'at_once') else ''
         cfg.write_text(f'''workers {2 if a.case == 'at_once' else 1}
 affinity off
 stats {STATS[0]}:{STATS[1]}
@@ -329,7 +339,7 @@ buffer_size 2048
 max_conns 40000
 tick 10ms
 drain_timeout 500ms
-listen udp {'0.0.0.0' if a.case == 'dry' else H}:{VIP[1]} {{ idle_timeout {idle}
+{reuse}listen udp {'0.0.0.0' if a.case == 'dry' else H}:{VIP[1]} {{ idle_timeout {idle}
  {'sndbuf 1' if a.case == 'dry' else ''}
  server {BACK[0]}:{BACK[1]} }}
 ''')

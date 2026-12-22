@@ -24,10 +24,11 @@ Run it through udp_admission_pressure.sh: a fresh network namespace with only
   workers2_actual            as held_actual with two workers
   churn_small, churn_actual  16 or 300 ports left here and there, and flows
                              that end after 500 ms offered faster than ports
-                             return
+                             return: each a second after its last datagram,
+                             the least `udp_reuse_after` (#187)
   churn_block_actual         the 300 are neighbours, and flows end after
                              100 ms: the kernel searches in port order, so
-                             finding one takes far longer, and more often
+                             finding one takes far longer
   tcp_half_actual            14,500 connections to one backend, just over half
                              the range: the kernel tries every port of one
                              parity before the other, and connections that
@@ -334,7 +335,8 @@ def hog(conn, cpu):
 
 # --- zl4's own account ------------------------------------------------------------
 
-NAMES = ('udp_flows_refused{reason="source"}', 'udp_source_unavailable', 'udp_sessions_opened', 'udp_sessions_active',
+SOURCE, RESTS = 'udp_flows_refused{reason="source"}', 'udp_flows_refused{reason="reuse_distance"}'
+NAMES = (SOURCE, RESTS, 'udp_source_unavailable', 'udp_sessions_opened', 'udp_sessions_active',
          'udp_dropped', 'connect_failed', 'io_errors', 'udp_rejected{direction="up",reason="admission"}',
          'conns_accepted', 'conns_active', 'sq_full', 'stale_gen', 'stale_free')
 
@@ -358,7 +360,7 @@ def scrape():
     require(len(got) == len(dict(got)), 'no series twice')
     d = {k: int(v) for k, v in got}
     return {k: d[k] for k in NAMES} | {'refused_other': sum(
-        v for k, v in d.items() if k.startswith('udp_flows_refused{') and 'source' not in k)}
+        v for k, v in d.items() if k.startswith('udp_flows_refused{') and k not in (SOURCE, RESTS))}
 
 
 def settled(limit=20):
@@ -431,6 +433,7 @@ buffers 4096
 buffer_size 2048
 max_conns {2 * width + 8192}
 tick 20ms
+udp_reuse_after 1s
 drain_timeout {DRAIN_MS}ms
 listen udp {H}:{EST_UDP[1]} {{ idle_timeout 0
  server {H}:{B_EST_UDP[1]} }}
@@ -552,7 +555,7 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
             floor = 0.0 if case == 'contended' else FLOOR
             # A churn step that refused nothing had a port for every flow. What
             # it cost is the price of serving them: recorded, not judged.
-            judged = [s for s in offers if not churn or s['zl4']['udp_flows_refused{reason="source"}']]
+            judged = [s for s in offers if not churn or s['zl4'][SOURCE] + s['zl4'][RESTS]]
             check('the established UDP flow keeps its share', judged and all(s['udp_share'] >= floor for s in judged),
                   shares=[s['udp_share'] for s in offers], floor=floor, judged=[s['rate'] for s in judged])
             check('the established TCP relay keeps its share', judged and all(s['tcp_share'] >= floor for s in judged),
@@ -563,14 +566,17 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                       slowest=[s['slowest_flow'] for s in offers], unloaded=least)
             check('every echo is exact and none is lost', all(s['wrong'] == 0 and s['repeated'] == 0 for s in steps))
             z4 = lambda s, k: s['zl4'][k]
-            src = 'udp_flows_refused{reason="source"}'
+            refusals = lambda s: z4(s, SOURCE) + z4(s, RESTS)
             if not tcp:
-                check('each offered datagram is one opened flow or one refusal, reason source',
-                      all(s['offered'] + s['offered_six'] == z4(s, 'udp_sessions_opened') + z4(s, src) + s['kernel_dropped'] and
-                          z4(s, 'refused_other') == 0 for s in steps),
-                      seen=[[s['offered'] + s['offered_six'], z4(s, 'udp_sessions_opened'), z4(s, src), s['kernel_dropped']] for s in steps])
+                # Where flows end, the ports they used rest: a refusal then is
+                # for that. Where none has, it is for want of a port.
+                check('each offered datagram is one opened flow or one refusal, for want of a port that has rested',
+                      all(s['offered'] + s['offered_six'] == z4(s, 'udp_sessions_opened') + refusals(s) + s['kernel_dropped'] and
+                          z4(s, 'refused_other') == 0 and (churn or six or z4(s, RESTS) == 0) for s in steps),
+                      seen=[[s['offered'] + s['offered_six'], z4(s, 'udp_sessions_opened'), z4(s, SOURCE), z4(s, RESTS),
+                             s['kernel_dropped']] for s in steps])
                 check('each refusal is counted once everywhere it is counted',
-                      all(z4(s, src) == z4(s, 'udp_source_unavailable') == z4(s, 'udp_dropped') ==
+                      all(z4(s, SOURCE) == z4(s, 'udp_source_unavailable') and refusals(s) == z4(s, 'udp_dropped') ==
                           z4(s, 'udp_rejected{direction="up",reason="admission"}') for s in steps))
                 check('the backend received exactly the opened flows',
                       all(sum(s['reached'].values()) == z4(s, 'udp_sessions_opened') for s in steps))
@@ -578,16 +584,17 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                   (tcp or all(z4(s, 'connect_failed') == 0 for s in steps)) and 'is DOWN' not in log.read_text(errors='replace'))
             check('no stale completion, no full ring', all(still[k] == before[k] for k in ('sq_full', 'stale_gen', 'stale_free')))
             if free_case:
-                check('with ports free nothing is refused', all(z4(s, src) == 0 for s in steps),
-                      refused=[z4(s, src) for s in steps])
+                check('with ports free nothing is refused', all(refusals(s) == 0 for s in steps),
+                      refused=[refusals(s) for s in steps])
             elif churn:
-                # What the ports can serve: each is out for idle_timeout and up
-                # to two ticks, whatever is offered.
-                can = leave * (STEP_S - 0.1) / (idle_ms / 1e3 + 0.05)
+                # What the ports can serve: each is out for the second it rests,
+                # its flow's idle time included, and up to two ticks, whatever
+                # is offered.
+                can = leave * (STEP_S - 0.1) / (max(idle_ms / 1e3, 1.0) + 0.05)
                 least = 0.1 if 'block' in case else 0.5
                 check('admission goes on while ports return', all(z4(s, 'udp_sessions_opened') >= least * min(s['offered'], can) for s in offers),
                       opened=[z4(s, 'udp_sessions_opened') for s in offers], could=round(can), floor=least)
-                check('the pressure is real: flows were refused', sum(z4(s, src) for s in offers) > 0)
+                check('the pressure is real: flows were refused', sum(refusals(s) for s in offers) > 0)
             elif not tcp:
                 opened = [z4(s, 'udp_sessions_opened') for s in offers]
                 check('nothing opens without a port', opened == [s['offered_six'] for s in offers], opened=opened)
@@ -607,7 +614,7 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 gone = held[-k:]
                 del held[-k:]
                 s0 = settled()
-                rate, wait, secs = 400, 0.8, 2.5
+                rate, wait, secs = 400, 0.8, 2.5 if tcp else 3.5
                 peers['offer'].send(('tcp' if tcp else 'udp', 'back00', rate, secs, NEW_TCP if tcp else NEW_UDP))
                 time.sleep(wait)
                 for s in gone:
@@ -631,8 +638,8 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                     row['recovery'] = dict(freed=k, offered=o['offered'], first_ms=first, zl4=d)
                     check('the first new flow opens within the bound once ports return', first is not None and first <= FIRST_OPEN_MS,
                           first_ms=first, bound_ms=FIRST_OPEN_MS)
-                    # Each is out for half a second at a time, so in the
-                    # rest of the offer it can carry three flows.
+                    # Each is out for a second at a time, so in the rest of
+                    # the offer it can carry two flows and more.
                     check('the returned ports are used, and used again', n.get('back00', 0) >= 2 * k and
                           d['udp_sessions_opened'] == n['back00'], opened=d['udp_sessions_opened'], freed=k)
             for h in hogs:
