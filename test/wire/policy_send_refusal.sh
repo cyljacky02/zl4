@@ -37,7 +37,7 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   ip -V
-  sha256sum "$bin" "$driver" "$here/policy_send_refusal.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
+  sha256sum "$bin" "$driver" "$here/policy_send_refusal.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 fail=0

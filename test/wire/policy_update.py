@@ -110,7 +110,6 @@ withdraws the peer (`outage`).
 import argparse
 import errno
 import json
-import math
 import os
 import re
 import platform
@@ -125,7 +124,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import plan_wire as pw  # noqa: E402  the runners' shared row validation
+import wire_verdict as wv  # noqa: E402  strict /metrics
 
 H = '127.0.0.1'
 T, U, X = 7101, 7201, 7301
@@ -134,8 +133,8 @@ CHK1, CHK2 = 9111, 9112
 CASES = ('restart_counterexample', 'identical', 'a_to_b', 'rejected', 'health_delay', 'socket_exists',
          'cli_exclusive', 'unrelated_rr_state', 'hash_weights', 'memory_churn', 'client_bounded', 'socket_dir_untrusted',
          'rollback_cohorts', 'held_retirement', 'rollback_late', 'identical_traffic', 'rejected_traffic', 'held_borrow')
-# Cases `--list` leaves out: they need a wrapper of their own.
-WRAPPED_CASES = {'send_refusal': 'policy_send_refusal.sh (root route control in the case namespace)'}
+# Cases `--list` leaves out (`--list-wrapped` names them): they need a wrapper of their own.
+WRAPPED_CASES = {'send_refusal': 'run policy_send_refusal.sh (root route control in the case namespace)'}
 STATS = 7901
 RR, HASH = 7401, 7501
 U1, U2, H1, H2 = 9401, 9402, 9501, 9502
@@ -970,11 +969,11 @@ def steady_updates(r, kind):
     gap = max((b - a for a, b in zip(ends, ends[1:])), default=None)
     r.check(f'{tag}.no_gap', gap is not None and gap < 0.5, max_gap_ms=None if gap is None else round(1000 * gap, 1))
     pm = policy_metrics()
-    want = dict(unchanged=str(len(todo)) if kind == 'identical' else '0', rejected=str(len(todo)) if kind == 'rejected' else '0')
-    r.check(f'{tag}.metrics', pm.get('zl4_policy_generation') == '1' and pm.get('zl4_policy_updates{outcome="applied"}') == '0'
+    want = dict(unchanged=len(todo) if kind == 'identical' else 0, rejected=len(todo) if kind == 'rejected' else 0)
+    r.check(f'{tag}.metrics', pm.get('zl4_policy_generation') == 1 and pm.get('zl4_policy_updates{outcome="applied"}') == 0
             and pm.get('zl4_policy_updates{outcome="unchanged"}') == want['unchanged']
             and pm.get('zl4_policy_updates{outcome="rejected"}') == want['rejected']
-            and pm.get('zl4_policy_updates{outcome="busy"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+            and pm.get('zl4_policy_updates{outcome="busy"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     word = 'unchanged' if kind == 'identical' else 'rejected'
     r.check(f'{tag}.logged', px.text().count(f'policy update: {word} generation=1') == len(todo)
             and 'policy update: applied' not in px.text())
@@ -1250,50 +1249,24 @@ def case_socket_dir_untrusted(r):
 
 # --- #180: rollback cohorts ------------------------------------------------
 
-class MetricsEvidence(Exception):
-    """A scrape or a snapshot that cannot be taken as the proxy's account:
-    the row is an error, never a pass."""
+class MetricsEvidence(wv.MetricsError):
+    """A snapshot that cannot be taken as the proxy's account: like an
+    unreadable scrape (`wire_verdict.MetricsError`), the row is an error,
+    never a pass."""
 
 
-def parse_metrics(raw):
-    """One whole /metrics answer, as {series with labels: value}. Only a
-    complete `HTTP/1.1 200 OK` with exactly one Content-Length that the
-    body matches exactly; each series once, each value a number. Anything
-    else raises MetricsEvidence."""
-    head, sep, body = raw.partition(b'\r\n\r\n')
-    if not sep:
-        raise MetricsEvidence(f'no end of head in {len(raw)} bytes')
-    lines = head.decode('ascii').split('\r\n')
-    if lines[0] != 'HTTP/1.1 200 OK':
-        raise MetricsEvidence(f'status {lines[0]!r}')
-    lengths = [v.strip() for k, _, v in (h.partition(':') for h in lines[1:]) if k.strip().lower() == 'content-length']
-    if len(lengths) != 1 or not lengths[0].isdigit():
-        raise MetricsEvidence(f'Content-Length {lengths!r}')
-    if int(lengths[0]) != len(body):
-        raise MetricsEvidence(f'Content-Length {lengths[0]}, body {len(body)} bytes')
-    out = {}
-    for line in body.decode('utf-8').split('\n'):
-        if not line or line.startswith('#'):
-            continue
-        k, sp_, v = line.rpartition(' ')
-        if not sp_ or not k:
-            raise MetricsEvidence(f'line {line[:80]!r}')
-        if k in out:
-            raise MetricsEvidence(f'series {k} twice')
-        try:
-            finite = math.isfinite(float(v))
-        except ValueError:
-            finite = False
-        if not finite:
-            raise MetricsEvidence(f'series {k} value {v!r}')
-        out[k] = v
-    return out
+def read_metrics(raw):
+    """One /metrics answer as {'name{label="value",...}': number}, read by
+    the wire drivers' one strict reader (`wire_verdict.document`,
+    `samples`); labels in name order."""
+    return {name + ('{%s}' % ','.join(f'{k}="{v}"' for k, v in labels) if labels else ''): int(v) if v.is_integer() else v
+            for (name, labels), v in wv.samples(wv.document(raw)).items()}
 
 
 def metrics():
     """/metrics as {series with labels: value}; the proxy's own account,
     compared with the peers' receipts, never a substitute for them. The
-    whole answer, to the proxy's close, verified by `parse_metrics`."""
+    whole answer, to the proxy's close, read by `read_metrics`."""
     c = socket.create_connection((H, STATS), 2)
     c.settimeout(3)
     c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
@@ -1304,7 +1277,7 @@ def metrics():
             break
         buf += d
     c.close()
-    return parse_metrics(buf)
+    return read_metrics(buf)
 
 
 def policy_metrics():
@@ -1317,15 +1290,13 @@ ERROR_SERIES = re.compile(r'error|fail|refus|reset|drop|reject')
 
 def error_counters():
     """Every /metrics series that counts an error, a failure, a refusal, a
-    reset, a drop or a rejection, as integers. Not the kernel drop samples:
+    reset, a drop or a rejection (`counter_deltas` checks the values). Not the kernel drop samples:
     they count readings taken (each flow's close takes one), not drops; the
     drops they observed and the sampling errors are kept."""
     out = {}
     for k, v in metrics().items():
         if ERROR_SERIES.search(k.split('{', 1)[0]) and not k.startswith('zl4_udp_kernel_drop_samples'):
-            if not v.isdigit():
-                raise MetricsEvidence(f'counter {k} value {v!r}')
-            out[k] = int(v)
+            out[k] = v
     return out
 
 
@@ -1339,13 +1310,11 @@ def _each(name, label, values, directions=('down', 'up')):
     return tuple(f'{name}{{{label}="{v}"}}' for v in values)
 
 
-# The complete named set of error series an outage account compares: every
-# series this build publishes that `error_counters` selects, as named by the
-# README's UDP accounting section and the series table (failed, receive
-# errors, rejected, flows and moves refused), and read from a real scrape
-# of the 1f48e6f release binary. `zl4_udp_rejected`'s `budget` reason is
-# published though the README's list omits it. Absent from either snapshot,
-# there is no account, not a zero (`counter_deltas`).
+# The complete named set of error series an outage account compares: what
+# the README names (`readme_outage_series`; the selftest holds the two equal,
+# naming any difference) and what the proxy publishes (`counter_deltas`
+# refuses a snapshot with one missing, which is no account, not a zero, or
+# with one more that this set does not name).
 FLOW_REASONS = ('cell_flows', 'connect', 'descriptors', 'draining', 'memory', 'no_backend', 'sessions', 'socket', 'source')
 OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped', 'zl4_udp_moves_failed')
                  + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'short', 'socket'))
@@ -1356,15 +1325,72 @@ OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', '
                  + tuple(f'zl4_udp_kernel_drop_sample_errors{{direction="{d}"}}' for d in ('down', 'up')))
 
 
+# Error series the README names that these cases' proxies never publish.
+NOT_PUBLISHED_HERE = {'zl4_cell_flows_refused': 'only with an enforced cell', 'zl4_control_acquire_refused': 'only with control slots',
+                      'zl4_listener_fail_open': 'only with health checks'}
+
+
+def readme_outage_series(text):
+    """The error series the README `text` names, as OUTAGE_SERIES spells
+    them. Families: every `zl4_...` name `error_counters` would select, and
+    the accounting section's kernel_drop ones. Reasons: that section's
+    lists and the series table's, and every reason named in full elsewhere
+    (`zl4_udp_rejected{direction,reason="budget"}`). MetricsEvidence if a
+    list is not found where it is expected, once."""
+    flat = ' '.join(text.split())
+
+    def listed(what, pattern):
+        found = re.findall(pattern, flat)
+        if len(found) != 1:
+            raise MetricsEvidence(f'README: {len(found)} lists of the reasons of {what}, want 1: reworded? see readme_outage_series')
+        return set(re.findall(r'`([a-z_]+)`', re.sub(r'\([^()]*\)', '', found[0])))
+
+    flows = listed('zl4_udp_flows_refused', r'one series per bounded reason: (.*?)\. The reasons are disjoint')
+    reasons = {
+        'zl4_udp_rejected': listed('zl4_udp_rejected', r'`rejected\{direction,reason\}` partitions pre-queue losses into (.*?)\.'),
+        'zl4_udp_failed': listed('zl4_udp_failed', r'`failed\{direction,reason\}` partitions terminal send failures into (.*?)\.'),
+        'zl4_udp_receive_errors': listed('zl4_udp_receive_errors', r'`receive_errors\{direction,reason\}` \((.*?)\)'),
+        'zl4_udp_flows_refused': flows,
+        'zl4_udp_moves_refused': listed('zl4_udp_moves_refused', r'the new-flow reasons of `zl4_udp_flows_refused`, [^,]*, plus (.*?)\. Only'),
+    }
+    for name, reason in re.findall(r'`(zl4_[a-z_]+)\{[^}`]*reason="([a-z_]+)"[^}`]*\}`', flat):
+        reasons.setdefault(name, set()).add(reason)
+    reasons['zl4_udp_moves_refused'] |= flows
+    families = {n for n in re.findall(r'`(zl4_[a-z_]+)[`{]', flat) if ERROR_SERIES.search(n)}
+    families |= {'zl4_udp_' + n for n in re.findall(r'`(kernel_drop[a-z_]*)`', flat)}
+    out = set()
+    for n in families - set(NOT_PUBLISHED_HERE) - {'zl4_udp_kernel_drop_samples', LATE_SERIES.rstrip('{')}:
+        if n == 'zl4_udp_kernel_drop_sample_errors':
+            out |= {f'{n}{{direction="{d}"}}' for d in ('down', 'up')}
+        elif n in reasons:
+            out |= set(_each(n, 'reason', sorted(reasons[n]), None if n.endswith('s_refused') else ('down', 'up')))
+        else:
+            out.add(n)
+    return out
+
+
+def readme_agrees(text=None):
+    """OUTAGE_SERIES is exactly what the README names; else MetricsEvidence
+    with the difference."""
+    path = Path(__file__).resolve().parents[2] / 'README.md'
+    if text is None and not path.is_file():
+        raise MetricsEvidence(f'{path} not found: the error series are held to the README, so copy it along with test/wire')
+    named = readme_outage_series(path.read_text() if text is None else text)
+    if named != set(OUTAGE_SERIES):
+        raise MetricsEvidence(f'the README and OUTAGE_SERIES differ: only the README {sorted(named - set(OUTAGE_SERIES))}, '
+                              f'only OUTAGE_SERIES {sorted(set(OUTAGE_SERIES) - named)}')
+    return len(named)
+
+
 # The one series zl4 publishes only once a direction's kernel drops have
 # been sampled (metrics.zig emitUdpWork): absent means not yet observed.
 LATE_SERIES = 'zl4_udp_kernel_drops_observed{'
 
 
 def counter_deltas(before, after):
-    """Each counter's change between two snapshots of the same series, every
-    OUTAGE_SERIES among them. A series in one snapshot only, a mandatory
-    one missing, a value that is not a non-negative integer, or a counter
+    """Each counter's change between two snapshots of the same series: every
+    OUTAGE_SERIES and, once sampled, LATE_SERIES. A series in one snapshot
+    only, a mandatory one missing, one that OUTAGE_SERIES does not name, a value that is not a non-negative integer, or a counter
     that went backwards (reset) raises MetricsEvidence. The exception is a
     LATE_SERIES that first appears after, and then only reading 0: its
     first sample saw no drop. Appearing with drops, it raises too."""
@@ -1375,6 +1401,9 @@ def counter_deltas(before, after):
     missing = [k for k in OUTAGE_SERIES if k not in before]
     if missing:
         raise MetricsEvidence(f'mandatory series missing {missing}')
+    unnamed = sorted(k for k in set(before) - set(OUTAGE_SERIES) if not k.startswith(LATE_SERIES))
+    if unnamed:
+        raise MetricsEvidence(f'published error series that OUTAGE_SERIES does not name {unnamed}')
     bad = {k: (before[k], after[k]) for k in before
            if not all(type(v) is int and v >= 0 for v in (before[k], after[k])) or after[k] < before[k]}
     if bad:
@@ -1581,9 +1610,9 @@ def rollback_setup(r, workers=2):
 def udp_sessions():
     m = metrics()
     want = {k: f'zl4_udp_sessions_{k}' for k in ('opened', 'active', 'moved')}
-    if not all(m.get(s, '').isdigit() for s in want.values()):
+    if not all(type(m.get(s)) is int and m[s] >= 0 for s in want.values()):
         raise MetricsEvidence(f'session series {[[s, m.get(s)] for s in want.values()]}')
-    return {k: int(m[s]) for k, s in want.items()}
+    return {k: m[s] for k, s in want.items()}
 
 
 def rollback(r, tag, workers=2):
@@ -1616,8 +1645,8 @@ def case_rollback_cohorts(r):
     unrelated(r, 'after_rollback')
     r.new_keys('after_rollback', 's1', 'b1')
     pm = policy_metrics()
-    r.check('metrics.after_rollback', pm.get('zl4_policy_generation') == '3' and pm.get('zl4_policy_updates{outcome="applied"}') == '2'
-            and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    r.check('metrics.after_rollback', pm.get('zl4_policy_generation') == 3 and pm.get('zl4_policy_updates{outcome="applied"}') == 2
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     # B's receipts: each new_b member's admission and later payloads reached
     # b2 from the tuple it was admitted with; none of them reached b1.
     b1p = [d for _, d in r.peers['b1'].receipts]
@@ -1694,7 +1723,7 @@ def case_rollback_cohorts(r):
     unrelated(r, 'during_b_outage')
     r.new_keys('during_b_outage', 's1', 'b1')
     pm = policy_metrics()
-    r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
+    r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == 0 and pm.get('zl4_policy_generation') == 3, metrics=pm)
     outage_directions(r, e0, error_counters(), flows=len(newb.udp),
                       lost_sends=sum(t.count('timeout') for t in tries.values()))
     for c in (old, post):
@@ -1734,9 +1763,9 @@ def case_held_retirement(r):
     rollback(r, 'rollback', workers=1)
     post = Cohort(r, 'post_a', (5021, 5022), 's1', 'b1')
     pm = policy_metrics()
-    want_retiring = '3' if adapter else '0'
+    want_retiring = 3 if adapter else 0
     r.check('held.metrics_retiring_borrowers', pm.get('zl4_policy_borrowers{generation="retiring"}') == want_retiring
-            and pm.get('zl4_policy_generation') == '3', metrics=pm, adapter=adapter)
+            and pm.get('zl4_policy_generation') == 3, metrics=pm, adapter=adapter)
     t0 = time.monotonic()
     u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, stats=True), r.sock, 'b-held')
     took = time.monotonic() - t0
@@ -1748,14 +1777,14 @@ def case_held_retirement(r):
             c.still('while_held')
         unrelated(r, 'while_held')
         pm = policy_metrics()
-        r.check('held.metrics_busy_counted', pm.get('zl4_policy_updates{outcome="busy"}') == '1' and pm.get('zl4_policy_generation') == '3'
-                and pm.get('zl4_policy_updates{outcome="rejected"}') == '0', metrics=pm)
+        r.check('held.metrics_busy_counted', pm.get('zl4_policy_updates{outcome="busy"}') == 1 and pm.get('zl4_policy_generation') == 3
+                and pm.get('zl4_policy_updates{outcome="rejected"}') == 0, metrics=pm)
         # The borrow is settled: each holding selector releases on its next turn.
         hold.unlink()
         r.new_keys('released', 's1', 'b1', n=2)
         udp_ask(udp_client(0), X, b'x-new-release', want='c1')
         pm = policy_metrics()
-        r.check('released.metrics_reclaimed', pm.get('zl4_policy_borrowers{generation="retiring"}') == '0', metrics=pm)
+        r.check('released.metrics_reclaimed', pm.get('zl4_policy_borrowers{generation="retiring"}') == 0, metrics=pm)
         u = update(r.binary, r.d, conf(r.sock, a=False, workers=1, stats=True), r.sock, 'b-again')
     else:
         # Negative control: an unmodified binary has no hold; nothing withholds B.
@@ -1770,8 +1799,8 @@ def case_held_retirement(r):
         c.still('after_reapply')
     unrelated(r, 'after_reapply')
     pm = policy_metrics()
-    r.check('final.metrics', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
-            and pm.get('zl4_policy_updates{outcome="busy"}') == ('1' if adapter else '0') and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    r.check('final.metrics', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
+            and pm.get('zl4_policy_updates{outcome="busy"}') == (1 if adapter else 0) and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     for c in (old, newb, post):
         c.reconcile('end')
     r.final()
@@ -1863,13 +1892,20 @@ def case_send_refusal(r):
         c.still('end')
     unrelated(r, 'end')
     pm = policy_metrics()
-    r.check('metrics.end', pm.get('zl4_policy_generation') == '3' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    r.check('metrics.end', pm.get('zl4_policy_generation') == 3 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     for c in (old, newb, post):
         c.reconcile('end')
     r.final()
     for c in (old, newb, post):
         c.eofs()
     r.check('send_refusal.clean_stop', px.stop() == 0)
+
+
+def arm64_ldadd32(insn, reg):
+    """(is `insn` a 32-bit LSE ldadd, what its operand register holds,
+    signed, and the address in its base register)."""
+    rs = reg[(insn >> 16) & 31] & 0xffffffff if (insn >> 16) & 31 != 31 else 0
+    return (insn & 0x3F20FC00) == 0x38200000 and insn >> 30 == 2, rs - (1 << 32) if rs >> 31 else rs, reg[(insn >> 5) & 31]
 
 
 class BorrowHold:
@@ -1902,7 +1938,7 @@ class BorrowHold:
     PTRACE_O_EXITKILL, NT_PRSTATUS, NT_ARM_HW_WATCH, WALL = 0x100000, 1, 0x403, 0x40000000
     # enabled, EL0, store, 4 bytes (BAS 0x0f; the kernel shifts it to the offset)
     WATCH_CTRL = (0x0f << 5) | (2 << 3) | (2 << 1) | 1
-    IO_URING_ENTER = '426'  # arm64; a worker idles in it
+    IO_URING_ENTER = '426'  # arm64 and x86_64; a worker idles in it
 
     def __init__(self, pid):
         import ctypes
@@ -1998,6 +2034,9 @@ class BorrowHold:
                 return None
             time.sleep(0.001)
 
+    def slots_available(self):
+        return self.regset(self.NT_ARM_HW_WATCH, bytes(8 + 16 * 16))[0]
+
     def watch(self, addrs):
         raw = bytes(8) + b''.join(a.to_bytes(8, 'little') + (self.WATCH_CTRL if a else 0).to_bytes(4, 'little') + bytes(4) for a in addrs)
         self.regset(self.NT_ARM_HW_WATCH, raw, write=True)
@@ -2010,25 +2049,28 @@ class BorrowHold:
         st = self.wait(2)
         if st is None or not os.WIFSTOPPED(st):
             raise RuntimeError(f'worker {tid} did not stop for the watchpoint: {st}')
-        info = self.regset(self.NT_ARM_HW_WATCH, bytes(8 + 16 * 16))
-        self.ev['watchpoints_available'] = info[0]
+        self.ev['watchpoints_available'] = self.slots_available()
         self.watch([c + 4 for c in self.cands])
         self.pt(self.PTRACE_CONT)
 
-    def trap(self):
-        """What stopped the worker: signal, si_code, address; the PC, the
-        instruction there and, for an LSE ldadd, its operand and address."""
+    def siginfo(self):
+        """What stopped the worker: signal, si_code, address."""
         b = self.ct.create_string_buffer(128)
         self.pt(self.PTRACE_GETSIGINFO, 0, self.ct.addressof(b))
         signo, _, code = (int.from_bytes(b.raw[i:i + 4], 'little', signed=True) for i in (0, 4, 8))
+        return signo, code, int.from_bytes(b.raw[16:24], 'little')
+
+    def trap(self):
+        """What stopped the worker (`siginfo`); the PC, the instruction there
+        and, for an LSE ldadd, its operand and address."""
+        signo, code, addr = self.siginfo()
         regs = self.regset(self.NT_PRSTATUS, bytes(34 * 8))
         reg = [int.from_bytes(regs[8 * i:8 * i + 8], 'little') for i in range(34)]
         pc = reg[32]
         insn = int.from_bytes(self.mem(pc, 4), 'little')
-        ldadd32 = (insn & 0x3F20FC00) == 0x38200000 and insn >> 30 == 2
-        rs = reg[(insn >> 16) & 31] & 0xffffffff if (insn >> 16) & 31 != 31 else 0
-        return dict(signo=signo, si_code=code, addr=int.from_bytes(b.raw[16:24], 'little'), pc=hex(pc), insn=hex(insn),
-                    ldadd32=ldadd32, operand=rs - (1 << 32) if rs >> 31 else rs, base=reg[(insn >> 5) & 31])
+        ldadd32, operand, base = arm64_ldadd32(insn, reg)
+        return dict(signo=signo, si_code=code, addr=addr, pc=hex(pc), insn=hex(insn),
+                    ldadd32=ldadd32, operand=operand, base=base)
 
     def poll_hit(self):
         """True once the armed worker trapped on the watchpoint. Any other
@@ -2087,6 +2129,19 @@ class BorrowHold:
             self.traced = self.stopped = False
 
 
+# The hold for each architecture it is written for. What differs is how a
+# watchpoint is set (`slots_available`, `watch`), what a stop there says
+# (`trap`: registers, instruction decoding) and, as arm64 traps before the
+# store and x86_64 after it, how `take` gets from the +1 to the -1. On any
+# other machine the case is an error row, never a skip.
+BORROW_HOLD = {'aarch64': BorrowHold}
+
+
+def borrow_hold(machine):
+    require(machine in BORROW_HOLD, f'a watchpoint this driver can set: {sorted(BORROW_HOLD)}, not {machine}')
+    return BORROW_HOLD[machine]
+
+
 def case_held_borrow(r):
     """#180 'withhold retirement' on the unmodified binary: one of two
     workers held inside a real borrow of generation 2 (B) from outside
@@ -2100,13 +2155,13 @@ def case_held_borrow(r):
     once, as the generation it was assigned under. Once released the slot
     is reclaimed (retiring 0) and B then A apply and serve; every receipt
     reconciles over every peer."""
-    require(platform.machine() == 'aarch64', 'arm64 (the watchpoint regset is NT_ARM_HW_WATCH)')
+    hold_class = borrow_hold(platform.machine())
     px = Proxy(r.binary, r.d, conf(r.sock, a=True, workers=2, stats=True), 'a')
     require(px.wait_serving(), 'proxy with policy A and /metrics serves: ' + px.text()[-600:])
     r.wx = udp_client(5101)
     r.x_first = udp_ask(r.wx, X, b'x-admit', want='c1')
     old = Cohort(r, 'old_a', (5001, 5002, 5003, 5004), 's1', 'b1')
-    hold = BorrowHold(px.p.pid)
+    hold = hold_class(px.p.pid)
     time.sleep(0.2)
     th = hold.threads()
     workers = [t for t, s in th.items() if s == hold.IO_URING_ENTER and t != px.p.pid]
@@ -2148,21 +2203,21 @@ def case_held_borrow(r):
         took = hold.take()
         r.check('held.borrow_witnessed', took, ptrace=hold.ev)
         pm = policy_metrics()
-        r.check('held.metrics_active_borrower', pm.get('zl4_policy_borrowers{generation="active"}') == '1'
-                and pm.get('zl4_policy_generation') == '2', metrics=pm)
+        r.check('held.metrics_active_borrower', pm.get('zl4_policy_borrowers{generation="active"}') == 1
+                and pm.get('zl4_policy_generation') == 2, metrics=pm)
         rollback(r, 'rollback')
         pm = policy_metrics()
-        r.check('held.metrics_retiring_borrower', pm.get('zl4_policy_borrowers{generation="retiring"}') == '1'
-                and pm.get('zl4_policy_borrowers{generation="active"}') == '0' and pm.get('zl4_policy_generation') == '3', metrics=pm)
+        r.check('held.metrics_retiring_borrower', pm.get('zl4_policy_borrowers{generation="retiring"}') == 1
+                and pm.get('zl4_policy_borrowers{generation="active"}') == 0 and pm.get('zl4_policy_generation') == 3, metrics=pm)
         t0 = time.monotonic()
         u = update(r.binary, r.d, conf(r.sock, a=False, workers=2, stats=True), r.sock, 'b-held')
         took_s = time.monotonic() - t0
         r.check('held.refused_busy_within_bound', u['rc'] == 1 and u['out'].startswith(
             'rejected generation=3 reason=generation 2 still has 1 borrower (') and took_s < 5.0, took_s=round(took_s, 3), **u)
         pm = policy_metrics()
-        r.check('held.nothing_published', pm.get('zl4_policy_generation') == '3' and pm.get('zl4_policy_updates{outcome="busy"}') == '1'
-                and pm.get('zl4_policy_updates{outcome="rejected"}') == '0' and pm.get('zl4_policy_updates{outcome="applied"}') == '2'
-                and pm.get('zl4_policy_borrowers{generation="retiring"}') == '1', metrics=pm)
+        r.check('held.nothing_published', pm.get('zl4_policy_generation') == 3 and pm.get('zl4_policy_updates{outcome="busy"}') == 1
+                and pm.get('zl4_policy_updates{outcome="rejected"}') == 0 and pm.get('zl4_policy_updates{outcome="applied"}') == 2
+                and pm.get('zl4_policy_borrowers{generation="retiring"}') == 1, metrics=pm)
         # Serving while held: every request either answered at once, exactly
         # as A, or owed by the held worker.
         now = []
@@ -2215,11 +2270,11 @@ def case_held_borrow(r):
     end = time.monotonic() + 3
     while True:
         pm = policy_metrics()
-        if pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' or time.monotonic() > end:
+        if pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 or time.monotonic() > end:
             break
         time.sleep(0.05)
     count = hold.u32(hold.addr) if hold.addr else None
-    r.check('released.metrics_reclaimed', pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and count == 0,
+    r.check('released.metrics_reclaimed', pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 and count == 0,
             metrics=pm, count=count)
     # What the held worker owed: answered now, once, as assigned.
     late = []
@@ -2244,9 +2299,9 @@ def case_held_borrow(r):
     old.still('after_release')
     unrelated(r, 'after_release')
     pm = policy_metrics()
-    r.check('final.metrics', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
-            and pm.get('zl4_policy_updates{outcome="busy"}') == '1' and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0'
-            and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    r.check('final.metrics', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
+            and pm.get('zl4_policy_updates{outcome="busy"}') == 1 and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0
+            and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     old.reconcile('end')
     r.final()
     old.eofs()
@@ -2362,8 +2417,8 @@ def case_rollback_late(r):
     r.check('repeat_a.answer', u['rc'] == 0 and u['out'] == 'applied generation=5', **u)
     r.new_keys('repeat_a', 's1', 'b1', n=4)
     pm = policy_metrics()
-    r.check('metrics.final', pm.get('zl4_policy_generation') == '5' and pm.get('zl4_policy_updates{outcome="applied"}') == '4'
-            and pm.get('zl4_policy_borrowers{generation="retiring"}') == '0' and pm.get('zl4_udp_sessions_moved') == '0', metrics=pm)
+    r.check('metrics.final', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
     old.still('end')
     post.still('end')
     # B's client after everything: its flow is still b2's, on its tuple.
@@ -2418,8 +2473,10 @@ RUNNER_FAULTS = {
 
 def selftest():
     """Offline checks of the evidence rules (no proxy, no network): every
-    malformed /metrics answer is refused, and outage snapshots that cannot
-    be compared raise instead of reading as zero. Prints 'ok <name>' or
+    malformed /metrics answer is refused, outage snapshots that cannot be
+    compared raise instead of reading as zero, the error series are the
+    README's, and a borrow is held only on an architecture with a hold.
+    Prints 'ok <name>' or
     'FAIL <name>'; status 1 on any FAIL."""
     results = []
 
@@ -2427,7 +2484,7 @@ def selftest():
         try:
             got = f()
             ok, seen = not refused, got
-        except MetricsEvidence as e:
+        except wv.MetricsError as e:
             ok, seen = refused, str(e)
         results.append(ok)
         print('ok' if ok else 'FAIL', name, '' if ok else repr(seen)[:200])
@@ -2438,24 +2495,23 @@ def selftest():
         n = len(b) if length is None else length
         return head + b'Content-Length: %d\r\n\r\n' % n + b
 
-    expect('scrape.valid', False, lambda: parse_metrics(http(body)))
-    expect('scrape.truncated_body', True, lambda: parse_metrics(http(body)[:-3]))
-    expect('scrape.longer_body', True, lambda: parse_metrics(http(body) + b'zl4_x 1\n'))
-    expect('scrape.status_500', True, lambda: parse_metrics(http(body, head=b'HTTP/1.1 500 Internal Server Error\r\n')))
-    expect('scrape.http_1_0', True, lambda: parse_metrics(http(body, head=b'HTTP/1.0 200 OK\r\n')))
-    expect('scrape.no_content_length', True, lambda: parse_metrics(b'HTTP/1.1 200 OK\r\n\r\n' + body))
+    expect('scrape.valid', False, lambda: read_metrics(http(body)))
+    expect('scrape.truncated_body', True, lambda: read_metrics(http(body)[:-3]))
+    expect('scrape.longer_body', True, lambda: read_metrics(http(body) + b'zl4_x 1\n'))
+    expect('scrape.status_500', True, lambda: read_metrics(http(body, head=b'HTTP/1.1 500 Internal Server Error\r\n')))
+    expect('scrape.no_content_length', True, lambda: read_metrics(b'HTTP/1.1 200 OK\r\n\r\n' + body))
     expect('scrape.two_content_lengths', True,
-           lambda: parse_metrics(http(body, head=b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n' % len(body))))
+           lambda: read_metrics(http(body, head=b'HTTP/1.1 200 OK\r\nContent-Length: %d\r\n' % len(body))))
     expect('scrape.content_length_not_digits', True,
-           lambda: parse_metrics(b'HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n' + body))
-    expect('scrape.no_head_end', True, lambda: parse_metrics(body))
-    expect('scrape.duplicate_series', True, lambda: parse_metrics(http(body + b'zl4_peer_resets 2\n')))
-    expect('scrape.line_without_value', True, lambda: parse_metrics(http(body + b'zl4_alone\n')))
-    expect('scrape.not_a_number', True, lambda: parse_metrics(http(body + b'zl4_y x\n')))
+           lambda: read_metrics(b'HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n' + body))
+    expect('scrape.no_head_end', True, lambda: read_metrics(body))
+    expect('scrape.duplicate_series', True, lambda: read_metrics(http(body + b'zl4_peer_resets 2\n')))
+    expect('scrape.line_without_value', True, lambda: read_metrics(http(body + b'zl4_alone\n')))
+    expect('scrape.not_a_number', True, lambda: read_metrics(http(body + b'zl4_y x\n')))
     for v in (b'NaN', b'nan', b'+Inf', b'inf', b'-Inf', b'1e999'):
-        expect(f'scrape.non_finite_{v.decode()}', True, lambda v=v: parse_metrics(http(body + b'zl4_y ' + v + b'\n')))
+        expect(f'scrape.non_finite_{v.decode()}', True, lambda v=v: read_metrics(http(body + b'zl4_y ' + v + b'\n')))
     expect('scrape.inf_label_is_not_a_value', False,
-           lambda: parse_metrics(http(body + b'zl4_b_bucket{le="+Inf"} 2\n')))
+           lambda: read_metrics(http(body + b'zl4_b_bucket{le="+Inf"} 2\n')))
 
     full = dict.fromkeys(OUTAGE_SERIES, 0)
     after = dict(full, **{RECV_REFUSED % 'down': 3})
@@ -2464,6 +2520,8 @@ def selftest():
     for k in OUTAGE_SERIES:
         expect(f'counters.missing_both.{k}', True,
                lambda k=k: counter_deltas({x: v for x, v in full.items() if x != k}, {x: v for x, v in after.items() if x != k}))
+    expect('counters.unnamed_series_published', True,
+           lambda: counter_deltas(dict(full, zl4_new_failed=0), dict(after, zl4_new_failed=0)))
     expect('counters.vanished_after', True, lambda: counter_deltas(full, {k: v for k, v in after.items() if k != 'zl4_peer_resets'}))
     expect('counters.appeared_after', True, lambda: counter_deltas(full, dict(after, **{'zl4_udp_flows_refused{reason="other"}': 0})))
     expect('counters.reset', True, lambda: counter_deltas(dict(full, zl4_peer_resets=5), dict(after, zl4_peer_resets=4)))
@@ -2473,6 +2531,42 @@ def selftest():
     expect('counters.late_drops_series_zero', False, lambda: counter_deltas(full, dict(after, **{late: 0})))
     expect('counters.late_drops_series_nonzero', True, lambda: counter_deltas(full, dict(after, **{late: 2})))
     expect('counters.late_drops_series_before_only', True, lambda: counter_deltas(dict(full, **{late: 0}), after))
+
+    expect('readme.names_exactly_these_series', False, readme_agrees)
+    try:
+        readme = ' '.join((Path(__file__).resolve().parents[2] / 'README.md').read_text().split())
+    except OSError:
+        readme = ''  # the check above has failed and says why
+    into = 'partitions pre-queue losses into '
+    for name, refused, text in (
+            ('budget_in_the_rejected_list_too', False, readme.replace(into, into + '`budget`, ')),
+            ('new_reason', True, readme.replace(into, into + '`novel`, ')),
+            ('reason_dropped', True, readme.replace('`backlog`,', '')),
+            ('new_error_series', True, readme + ' `zl4_novel_failed`'),
+            ('list_reworded', True, readme.replace(into, 'splits losses into ')),
+            ('series_dropped', True, readme.replace('`zl4_peer_resets`', 'resets'))):
+        if text == readme:
+            raise RuntimeError(f'readme.{name}: nothing was planted; the README changed, update this control')
+        expect(f'readme.{name}', refused, lambda text=text: readme_agrees(text))
+
+    # The arm64 instructions a held borrow trapped on (1f48e6f), and near misses.
+    regs = [0] * 34
+    regs[8], regs[9], regs[10], regs[11] = 0x7044, 0xffffffff, 1, 0x7044
+    for name, insn, want in (('ldaddal_plus_one', 0xb8ea016d, (True, 1, 0x7044)), ('ldaddal_minus_one', 0xb8e90108, (True, -1, 0x7044)),
+                             ('ldaddal_64_bit', 0xf8ea016d, (False, 1, 0x7044)), ('swpal', 0xb8ea816d, (False, 1, 0x7044)),
+                             ('str', 0xb900016a, (False, 0, 0x7044))):
+        results.append(arm64_ldadd32(insn, regs) == want)
+        print('ok' if results[-1] else 'FAIL', f'arm64.{name}', '' if results[-1] else arm64_ldadd32(insn, regs))
+
+    def held_on(machine):
+        try:
+            return borrow_hold(machine).__name__
+        except Precondition as e:
+            raise MetricsEvidence(str(e)) from None
+
+    for machine in BORROW_HOLD:
+        expect(f'held_borrow.{machine}', False, lambda machine=machine: held_on(machine))
+    expect('held_borrow.unported_machine', True, lambda: held_on('riscv64'))
 
     class Stub:
         fault = None
@@ -2660,23 +2754,17 @@ def main():
     ap.add_argument('--case')
     ap.add_argument('--label', default='')
     ap.add_argument('--list', action='store_true')
-    ap.add_argument('--summary', action='store_true')
+    ap.add_argument('--list-wrapped', action='store_true', help='the cases --list leaves out, and their runner')
     ap.add_argument('--selftest', action='store_true', help='offline checks of the /metrics evidence rules')
     ap.add_argument('--fault', choices=sorted(OBSERVER_FAULTS) + sorted(RUNNER_FAULTS))
-    ap.add_argument('--validate', nargs=3, metavar=('CASE', 'LABEL', 'STATUS'),
-                    help="the runner's judgement of one driver invocation's stdout (on stdin) and exit status")
     a = ap.parse_args()
-    if a.validate:
-        print(json.dumps(pw.validate_row(sys.stdin.read(), *a.validate), sort_keys=True))
-        return 0
     if a.selftest:
         return selftest()
     if a.list:
         print('\n'.join(CASES))
         return 0
-    if a.summary:
-        row = json.loads(sys.stdin.read())
-        print(row['case'], row['verdict'], row.get('error', ''), ' '.join(row.get('failed', [])))
+    if a.list_wrapped:
+        print('\n'.join(f'{c}: {how}' for c, how in WRAPPED_CASES.items()))
         return 0
     row = run_case(a.bin, a.case, a.fault)
     row['label'] = a.label

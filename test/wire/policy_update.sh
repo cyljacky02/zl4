@@ -12,6 +12,11 @@
 # the case with explicit checks all ok, a pass only with driver status 0;
 # anything else (watchdog, crash, extra output, a status that contradicts the
 # row) is an error row.
+# The driver's own offline controls (--selftest, in <dir>/selftest.out) run
+# first and fail the run too; they read the repository's README.md, so a copy
+# of test/wire needs it at the same place.
+# send_refusal is not among these cases: policy_send_refusal.sh runs it, and
+# a run of every case here says so in identity.txt and on stderr.
 # Every case takes the guest's timing lock exclusively (health_delay is
 # timed); ZL4_TIMING_LOCK=none when the caller already holds it for the whole
 # phase.
@@ -33,7 +38,7 @@ mkdir "$out"
   uname -a
   cat /proc/sys/kernel/random/boot_id
   python3 --version
-  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
+  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 # A labelled test adapter (#180) says so in its identity and on every row.
@@ -49,9 +54,11 @@ fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
   mapfile -t cases < <(python3 -IB "$driver" --list)
+  python3 -IB "$driver" --list-wrapped | sed 's/^/NOT RUN HERE: /' | tee -a "$out/identity.txt" >&2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0
+python3 -IB "$driver" --selftest > "$out/selftest.out" 2>&1 || { echo "policy_update.py --selftest failed: $out/selftest.out" >&2; fail=1; }
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()

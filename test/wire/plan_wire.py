@@ -30,9 +30,6 @@ import threading
 import time
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import wire_verdict as wv  # noqa: E402  the runners' shared row judgement
-
 P = 21000  # the VIP port; every case has its own namespace
 A, B, S = 22001, 22002, 22003
 L4 = '127.0.0.1'
@@ -386,11 +383,6 @@ def runner_audit():
     if summary['leftovers']:
         problem.append(f"left behind: {summary['leftovers']}")
     return summary, ('runner: ' + '; '.join(problem)) if problem else None
-
-
-# The runners' one row judgement now lives in wire_verdict.py; this name
-# stays for drivers that still import it (policy_update.py's --validate).
-validate_row = wv.judge
 
 
 def conf(listeners, head='workers 2\naffinity off\n'):
