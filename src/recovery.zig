@@ -60,9 +60,12 @@
 //! (a replacement is still deferred `buffers` with every buffer held; an
 //! enforced cell's `min_buffers` reserves those), the backend's own answer,
 //! kernel memory for the connected socket, and a submission queue the kernel
-//! refuses to drain beyond the entries kept. The cell's recovery policy stays
-//! `pinned`: this build moves no flow, so only a caller of `replaceSession`
-//! would draw on the reservations.
+//! refuses to drain beyond the entries kept.
+//!
+//! The product moves no flow: it has no caller of `replaceSession`, and the
+//! recovery policy is `pinned`. Reservations would cost a run what they hold
+//! and serve nothing, so its plan refuses `min_moves` (`moves_flows`). What
+//! is here is judged on the labelled movement test adapter (#172).
 //!
 //! Pools live in `Shared` for the run, one per worker and funded cell. A
 //! worker's pools are written by main before the worker is activated (the
@@ -90,6 +93,11 @@ pub const RETRY_MS = 50;
 /// receive, the old binding's cancel and close, and the triggering datagram's
 /// send with the look before it (`udp.ask`).
 pub const SQ_ENTRIES = 5;
+
+/// Whether this build has something that moves a flow, and so a use for
+/// reservations. The plan refuses `min_moves` without it. The movement test
+/// adapter (#172) sets it with the caller it adds; the product has neither.
+pub const moves_flows = false;
 
 /// Why a reservation is not whole.
 pub const Shortage = enum(u8) {
@@ -228,12 +236,12 @@ pub const Pool = struct {
                     asked = false;
                     break :outer;
                 }
-                const h = holdOne(f, searches) catch |e| {
+                const p = takePort(f, searches) catch |e| {
                     why = shortage(e);
                     break :outer;
                 };
-                r.fds[k] = h.fd;
-                r.ports[k] = h.port;
+                r.fds[k] = p.fd;
+                r.ports[k] = p.port;
             }
             if (r.si == NIL) {
                 r.si = w.sessions.alloc() orelse {
@@ -291,8 +299,7 @@ pub const Pool = struct {
         for (self.items) |*r| {
             if (self.whole(r)) closed += 1;
             for (&r.fds, &r.ports) |*fd, *p| {
-                // No submission has named it: free at once.
-                if (fd.* >= 0) sys.closeFd(fd.*);
+                if (fd.* >= 0) returnPort(fd.*);
                 fd.* = -1;
                 p.* = 0;
             }
@@ -418,7 +425,7 @@ pub const Draw = struct {
     /// be had again now is a shortage like any other.
     pub fn rollback(self: Draw, w: *wrk.Worker, family: Family) void {
         const r = self.item();
-        sys.closeFd(r.fds[@backingInt(family)]);
+        returnPort(r.fds[@backingInt(family)]);
         r.fds[@backingInt(family)] = -1;
         r.ports[@backingInt(family)] = 0;
         self.pool.acquireMissing(w);
@@ -531,10 +538,12 @@ fn shortage(e: Fail) Shortage {
     };
 }
 
-/// A new socket, guarded and then bound to an automatic port, as a new
-/// flow's socket would be had but for the two steps. No gap between finding
-/// the port and holding it.
-fn holdOne(family: Family, searches: *port_search.Searches) Fail!struct { fd: sys.fd_t, port: u16 } {
+/// A reservation's source port, and the socket that holds it.
+const Port = struct { fd: sys.fd_t, port: u16 };
+
+/// The one way Recovery takes a source port: a new socket, guarded and then
+/// bound to an automatic port. No gap between finding the port and holding it.
+fn takePort(family: Family, searches: *port_search.Searches) Fail!Port {
     const af: u16 = if (family == .ipv4) linux.AF.INET else linux.AF.INET6;
     const fd = sys.makeDatagramUpstream(af, .{}) catch |e| return switch (e) {
         error.DescriptorsUnavailable => error.descriptor,
@@ -562,6 +571,14 @@ fn holdOne(family: Family, searches: *port_search.Searches) Fail!struct { fd: sy
     return .{ .fd = fd, .port = local.port };
 }
 
+/// The one way Recovery gives a source port back: one a replacement was
+/// refused on, or one still held at the stop. No submission has named the
+/// socket, so it is closed at once. A port a replacement committed on is that
+/// binding's from then on, and leaves with it.
+fn returnPort(fd: sys.fd_t) void {
+    sys.closeFd(fd);
+}
+
 /// An unconnected UDP socket accepts any sender, and connect(2) filters only
 /// what comes after it: what was queued before stays. So everything is
 /// dropped from before the bind on.
@@ -580,8 +597,8 @@ pub fn enableReplies(fd: sys.fd_t) bool {
 test "a held socket keeps its port through connect, drops what came before the guard is lifted, and no other socket can bind the port" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var searches: port_search.Searches = .{};
-    const h = holdOne(.ipv4, &searches) catch return error.SkipZigTest;
-    defer sys.closeFd(h.fd);
+    const h = try takePort(.ipv4, &searches);
+    defer returnPort(h.fd);
     try std.testing.expect(h.port != 0);
     // The backend, and a stranger on another port.
     var peers: [2]sys.fd_t = undefined;
@@ -614,4 +631,29 @@ test "a held socket keeps its port through connect, drops what came before the g
     const other = try sys.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
     defer sys.closeFd(other);
     try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = h.port }));
+}
+
+// One socket per address family, each on a port of its own: a held IPv4
+// socket cannot be connected to an IPv6 backend, nor give it its port.
+test "a held IPv6 socket has its own port and reaches an IPv6 backend from it" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var searches: [2]port_search.Searches = @splat(.{});
+    const backend = try sys.socket(linux.AF.INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(backend);
+    sys.bind(backend, sys.Addr.parse("[::1]:0") catch unreachable) catch return error.SkipZigTest; // no IPv6 here
+    const v4 = try takePort(.ipv4, &searches[0]);
+    defer returnPort(v4.fd);
+    const v6 = try takePort(.ipv6, &searches[1]);
+    defer returnPort(v6.fd);
+    try std.testing.expect(v6.port != 0 and v6.port != v4.port);
+    try sys.connectDatagram(v6.fd, try sys.localAddr(backend));
+    try std.testing.expect(enableReplies(v6.fd));
+    try std.testing.expectEqual(@as(usize, 3), linux.write(v6.fd, "six", 3));
+    var pfd = [_]linux.pollfd{.{ .fd = backend, .events = linux.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), linux.poll(&pfd, 1, 1000));
+    var from: posix.sockaddr.storage = undefined;
+    var from_len: linux.socklen_t = @sizeOf(posix.sockaddr.storage);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), linux.recvfrom(backend, &buf, buf.len, 0, @ptrCast(&from), &from_len));
+    try std.testing.expectEqual(v6.port, sys.Addr.fromSockaddr(&from).port);
 }

@@ -159,7 +159,7 @@ or what contradicts itself, with exit status 2 before any bind. It refuses:
 - `min_flows` above the cell's own `max_flows`
 - minima that add up to more than `max_conns`
 - `overload queue`, `overload shed` without a send limit or shared reserve,
-  and `recovery move`
+  `recovery move`, and `min_moves` (this build moves no flow; below)
 - budgets outside the enforced envelope (below)
 - a `burst` without a `deadline`
 - a `burst` that the declared `link_rate` cannot carry within the deadline.
@@ -1070,59 +1070,42 @@ when a scrape is answered.
 
 #### Recovery capacity for replacements (#173)
 
+**This build refuses `min_moves`.** It moves no flow: `recovery pinned` is the
+only recovery policy, so capacity held for moves would cost what it holds and
+serve nothing. A configuration that names it is refused with exit status 2,
+like `recovery move`. What follows is in the source for the build that has
+something to move flows; it is judged on #172's labelled movement test
+adapter, which is no product.
+
 Moving a UDP flow to another backend takes a replacement binding (#172): a
 session slot on the flow's worker, a descriptor, an automatic source port,
 submission room and, in an enforced cell, a flow credit. New flows, checks in
 flight and other programs take the same things: with one free port, a UDP
-check in flight is enough to refuse the replacement. A cell can fund its
-replacements instead:
+check in flight is enough to refuse the replacement. A cell funds its
+replacements with `protect recovery` and `min_moves N`. Then, after the
+listeners, the stats endpoint and any Control slots are held and before any
+worker serves, zl4 acquires N **reservations** on each worker. A reservation
+is a session slot off that worker's free list, a UDP socket bound to its own
+automatic source port for each address family of the cell's servers, five
+submission entries that ordinary work leaves free and, in an enforced cell,
+one of its `max_flows` credits.
 
-```
-cell dns {
-  protect recovery
-  min_moves 2      # replacements at once, on each worker
-}
-listen udp 0.0.0.0:53 { cell dns  server 10.0.0.1:53  server 10.0.0.2:53 }
-```
-
-**This build moves no flow**: the recovery policy is `pinned` and has no
-other value, so nothing in the product draws on what `min_moves` holds. It
-is the capacity a movement policy would need before it could promise
-anything, and it costs what it holds.
-
-`min_moves N` is the cell's Recovery minimum. After the listeners, the stats
-endpoint and any Control slots are held, and before any worker serves, zl4
-acquires N **reservations** on each worker. A reservation is a session slot
-off that worker's free list, a UDP socket bound to its own automatic source
-port for each address family of the cell's servers, five submission entries
-that ordinary work leaves free and, in an enforced cell, one of its
-`max_flows` credits. A replacement in the cell connects a reservation's
-socket to the new backend and commits into its slot. It never takes what new
-flows use: with no whole reservation on its worker it is deferred
+A replacement in the cell connects a reservation's socket to the new backend
+and commits into its slot. It never takes what new flows use: with no whole
+reservation on its worker it is deferred
 (`zl4_udp_moves_refused{reason="recovery"}`) and the flow keeps its binding.
 A reservation stays outstanding until the old binding retires (its last
 completion and its socket's close). Then the old binding's slot and credit
-refill it and a new socket is bound.
-
-A held socket drops every datagram that reaches it until a replacement is
-committed on it, and one whose replacement was refused after touching it is
-closed and never used again. How reservations meet the port-search rest,
-datagrams before the first request, refused submissions and a stop is written
-at the top of `src/recovery.zig`.
-
-The plan refuses `min_moves` without `protect recovery`, in a cell with no
-UDP listener that has a second server, and where the reservations would take
-every session slot of a worker, leave fewer than three submission entries, or
-take every `max_flows` credit of an enforced cell. `protect recovery` alone
-funds nothing. There is no default and no spare.
+refill it and a new socket is bound. A held socket drops every datagram that
+reaches it until a replacement is committed on it, and one whose replacement
+was refused after touching it is closed and never used again. How
+reservations meet the port-search rest, datagrams before the first request,
+refused submissions and a stop is written at the top of `src/recovery.zig`.
 
 What is held is what was acquired. The log says at the start, and whenever it
 changes, how many reservations each worker holds and why the rest are not
-whole (`no source port`, `no descriptor`, `no free session slot`, ...). zl4
-asks again on the worker's tick, at most every 50 ms, so a longer `tick` asks
-less often. The start's `resources acquired:` line counts the whole ones
-(`recovery_reservations`), and its `udp_sessions_at_most` leaves out the slots
-and ports they hold.
+whole; zl4 asks again on the worker's tick, at most every 50 ms. The series
+exist only where a cell funds replacements:
 
 | Series | Meaning |
 |---|---|

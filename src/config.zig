@@ -95,11 +95,9 @@ pub const Cell = struct {
     /// before. Needs `protect control`.
     min_checks: u32 = 0,
     /// The cell's Recovery minimum (#173): UDP binding replacements it keeps
-    /// funded at once on each worker. Each is a session slot, a socket per
-    /// address family its servers use (a descriptor and a source port of its
-    /// own), submission room and, in an enforced cell, a flow credit, all
-    /// held from the start. 0 funds nothing: a replacement then takes what
-    /// is free. Needs `protect recovery`; the recovery policy stays `pinned`.
+    /// funded at once on each worker (recovery.zig). Needs `protect recovery`
+    /// and a build that moves flows, which the product is not: its plan
+    /// refuses any but 0.
     min_moves: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.

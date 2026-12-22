@@ -43,12 +43,14 @@
 //! exceed the checker's 256 checks in flight. Acquisition, not the plan,
 //! says what is held.
 //!
-//! Recovery minimum (#173). `min_moves N` with `protect recovery` funds a
-//! cell's UDP binding replacements: the start acquires N reservations on
-//! each worker (`recovery.zig`). The plan refuses a minimum without `protect
-//! recovery`, one in a cell with no UDP listener that has a second server to
-//! move to, and minima that would leave a worker no session slot, too few
-//! submission entries or, in an enforced cell, no flow credit for Data.
+//! Recovery minimum (#173). `min_moves N` with `protect recovery` would fund
+//! a cell's UDP binding replacements: the start acquires N reservations on
+//! each worker (`recovery.zig`). The product moves no flow, so its plan
+//! refuses `min_moves`, as it refuses `recovery move`. A build that does
+//! (`Host.moves_flows`) refuses a minimum without `protect recovery`, one in
+//! a cell with no UDP listener that has a second server to move to, and
+//! minima that would leave a worker no session slot, too few submission
+//! entries or, in an enforced cell, no flow credit for Data.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -82,6 +84,8 @@ pub const max_start_wait_ms = 10_000;
 /// What the plan needs to know about the host it will run on.
 pub const Host = struct {
     cpus: u32,
+    /// Whether the build that runs there moves flows (`cellsHold`).
+    moves_flows: bool = recovery.moves_flows,
 
     pub fn this() Host {
         return .{ .cpus = sys.cpuCount() };
@@ -209,11 +213,11 @@ pub const Plan = struct {
             sys.info("cell {s} control: protect control without min_checks funds nothing: its checks take free descriptors and source ports like any other socket", .{c.name});
         }
         if (c.min_moves > 0) {
-            sys.info("cell {s} recovery: min_moves={d} on each of {d} workers, {d} reservations in all, funded only by what the start acquires: each is a session slot off its worker's free list, a UDP socket on its own source port for each address family of the cell's servers, {d} submission entries ordinary work leaves free{s}. A replacement uses one or is deferred (zl4_udp_moves_refused reason recovery), never Data's capacity. recovery {s}: this build moves no flow, so nothing draws on them", .{
-                c.name, c.min_moves, cfg.workers, @as(u64, c.min_moves) * cfg.workers, recovery.SQ_ENTRIES, if (c.guarantee == .enforced) " and one of its max_flows credits" else "", @tagName(c.recovery),
+            sys.info("cell {s} recovery: min_moves={d} on each of {d} workers, {d} reservations in all, funded only by what the start acquires: each is a session slot off its worker's free list, a UDP socket on its own source port for each address family of the cell's servers, {d} submission entries ordinary work leaves free{s}. A replacement uses one or is deferred (zl4_udp_moves_refused reason recovery), never Data's capacity", .{
+                c.name, c.min_moves, cfg.workers, @as(u64, c.min_moves) * cfg.workers, recovery.SQ_ENTRIES, if (c.guarantee == .enforced) " and one of its max_flows credits" else "",
             });
         } else if (c.protect.recovery) {
-            sys.info("cell {s} recovery: protect recovery without min_moves funds nothing: a replacement would take a free session slot, descriptor, source port and submission room like any new flow", .{c.name});
+            sys.info("cell {s} recovery: protect recovery alone funds nothing: a replacement would take a free session slot, descriptor, source port and submission room like any new flow", .{c.name});
         }
         if (c.deadline_ms != null or c.burst != null or c.link_rate != null) {
             var db: [24]u8 = undefined;
@@ -560,7 +564,7 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     }
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
     if (!boundsHold(cfg)) refused = true;
-    if (!(cellsHold(cfg) catch {
+    if (!(cellsHold(cfg, host.moves_flows) catch {
         sys.err("out of memory resolving the cells", .{});
         return error.PlanRefused;
     })) refused = true;
@@ -589,9 +593,10 @@ fn boundsHold(cfg: *const config.Config) bool {
 /// undeclared one, a cell with no listener, a minimum above its own maximum,
 /// minima that together exceed `max_conns`, an objective the declared link
 /// cannot carry, and what this build cannot keep: unsupported overload,
-/// any recovery but `pinned`, and budgets outside the enforced
-/// envelope (`budgetsHold`).
-fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
+/// any recovery but `pinned`, capacity for moves in a build that makes none
+/// (`recoveryFunded`), and budgets outside the enforced envelope
+/// (`budgetsHold`).
+fn cellsHold(cfg: *config.Config, moves_flows: bool) std.mem.Allocator.Error!bool {
     const alloc = cfg.arena.allocator();
     const declared = cfg.cells;
     var ok = true;
@@ -654,7 +659,7 @@ fn cellsHold(cfg: *config.Config) std.mem.Allocator.Error!bool {
         minima += c.min_flows;
     }
     if (!controlFunded(cfg, declared, twice)) ok = false;
-    if (!recoveryFunded(cfg, declared, twice)) ok = false;
+    if (!recoveryFunded(cfg, declared, twice, moves_flows)) ok = false;
     if (minima > cfg.max_conns) {
         sys.err("the cells ask to keep room for {d} flows in all (min_flows), more than max_conns {d} lets the process hold at once: those minima cannot all be met", .{ minima, cfg.max_conns });
         ok = false;
@@ -713,12 +718,18 @@ const ordinary_entries = 3;
 
 /// The cells' Recovery minima against their listeners and what each worker
 /// has; logs why not. Run before the implicit cell exists, like
-/// `controlFunded`; `cfg.workers` is resolved.
-fn recoveryFunded(cfg: *const config.Config, declared: []const config.Cell, twice: []const bool) bool {
+/// `controlFunded`; `cfg.workers` is resolved. A build that moves no flow
+/// refuses every one, and says only that.
+fn recoveryFunded(cfg: *const config.Config, declared: []const config.Cell, twice: []const bool, moves_flows: bool) bool {
     var ok = true;
     var reservations: u64 = 0;
     for (declared, twice, 0..) |*c, dup, i| {
         if (dup or c.min_moves == 0) continue;
+        if (!moves_flows) {
+            sys.err("cell {s}: min_moves {d} is not supported: this build moves no flow (recovery {s}), so the session slots, sockets and source ports held for replacements would serve nothing. Remove min_moves", .{ c.name, c.min_moves, @tagName(c.recovery) });
+            ok = false;
+            continue;
+        }
         if (!c.protect.recovery) {
             sys.err("cell {s}: min_moves funds the cell's binding replacements, which it does not protect: add `protect recovery`, or remove min_moves", .{c.name});
             ok = false;
@@ -1543,7 +1554,18 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
 // Recovery minimum (#173), through the same parse, compile and acquisition
 // as a start.
 
+/// A build that moves flows, as the movement test adapter is (#172).
+const four_cpus_moving = Host{ .cpus = 4, .moves_flows = true };
+
 const two_servers = "listen udp :53 { cell c server 10.0.0.1:1 server 10.0.0.2:1 }";
+
+test "a build that moves no flow refuses a Recovery minimum, and takes the same configuration without it" {
+    var cfg = try config.parse(testing.allocator, "cell c { protect recovery min_moves 1 }\n" ++ two_servers);
+    defer cfg.deinit();
+    try testing.expectError(error.PlanRefused, compile(&cfg, .{ .cpus = 4, .moves_flows = false }));
+    var without = try compileText("cell c { protect recovery }\n" ++ two_servers, .{ .cpus = 4, .moves_flows = false });
+    without.deinit();
+}
 
 test "a Recovery minimum must fund replacements the cell protects and leave every worker room to serve" {
     inline for (.{
@@ -1558,23 +1580,23 @@ test "a Recovery minimum must fund replacements the cell protects and leave ever
         "sq_entries 128\ncell c { protect recovery min_moves 26 }\n" ++ two_servers,
         // all 4 of an enforced cell's credits, one on each worker
         "cell c { protect recovery min_moves 1 guarantee enforced max_flows 4 }\n" ++ two_servers,
-    }) |text| expectRefused(text) catch |e| {
-        std.debug.print("not refused:\n{s}\n", .{text});
-        return e;
-    };
+    }) |text| {
+        var cfg = try config.parse(testing.allocator, text);
+        defer cfg.deinit();
+        testing.expectError(error.PlanRefused, compile(&cfg, four_cpus_moving)) catch |e| {
+            std.debug.print("not refused:\n{s}\n", .{text});
+            return e;
+        };
+    }
     // At the edges: 15 slots of 16, 25 x 5 + 3 = 128 entries, 4 credits of 5.
     inline for (.{
         "max_conns 64\ncell c { protect recovery min_moves 15 }\n" ++ two_servers,
         "sq_entries 128\ncell c { protect recovery min_moves 25 }\n" ++ two_servers,
         "cell c { protect recovery min_moves 1 guarantee enforced max_flows 5 }\n" ++ two_servers,
     }) |text| {
-        var edge = try compileText(text, four_cpus);
+        var edge = try compileText(text, four_cpus_moving);
         edge.deinit();
     }
-    // `protect recovery` alone stays a request that funds nothing.
-    var bare = try compileText("cell c { protect recovery }\nlisten udp :53 { cell c server 10.0.0.1:1 }", four_cpus);
-    defer bare.deinit();
-    try testing.expectEqual(@as(u32, 0), bare.cells[0].min_moves);
 }
 
 test "Recovery reservations are planned per worker, acquired as slots, held sockets and flow credits Data cannot have, and returned at close" {
@@ -1585,7 +1607,7 @@ test "Recovery reservations are planned per worker, acquired as slots, held sock
         \\cell rec { protect recovery min_moves 2 guarantee enforced max_flows 10 }
         \\listen udp 127.0.0.1:53 { cell rec server 127.0.0.1:1 server 127.0.0.1:2 }
         \\listen udp 127.0.0.1:54 { server 127.0.0.1:3 server 127.0.0.1:4 }
-    , four_cpus);
+    , four_cpus_moving);
     defer cfg.deinit();
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
