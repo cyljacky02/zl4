@@ -5,6 +5,12 @@ name: test
 # checks in the fast VM lanes. No benchmark workloads. Dispatch standalone:
 #   gh workflow run test.yml --ref <branch>
 # release.yml also calls it, so a release ships only a commit it passed on.
+# Only a standalone dispatch can ask for the x86_64 Process / Wire lane, off
+# by default, which runs every product suite of test/wire on both pinned
+# kernels beside the lanes above (.github/process_wire.py):
+#   gh workflow run test.yml --ref <branch> -f process_wire=true
+# That is correctness evidence, not release qualification: it neither makes
+# nor reads the release's candidate or evidence.
 #
 # Supported means tested (ADR-0027): every lane runs the same steps, on the
 # runner's own kernel and, in KVM guests, on the kernel floor and the
@@ -13,6 +19,11 @@ name: test
 
 on:
   workflow_dispatch:
+    inputs:
+      process_wire:
+        type: boolean
+        default: false
+        description: Also run every Process / Wire suite on x86_64 (correctness evidence, not release qualification)
   workflow_call:
     inputs:
       candidate_sha256:
@@ -318,4 +329,157 @@ jobs:
         with:
           name: correctness-${{ matrix.kernel }}-${{ matrix.optimize }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/correctness/
+          if-no-files-found: error
+
+  # The opt-in Process / Wire lane (#193, for #167). One x86_64 binary, with
+  # release.yml's flags and the full commit id in place of its short one, so
+  # that it can never pass for a release candidate; its artifacts have names
+  # release.yml does not read. Every suite runs in one boot of each pinned
+  # kernel. A suite, row or tool that is missing, a skip, a crash, another
+  # kernel or another binary fails the lane by name, and planted faults must.
+  process-wire-build:
+    name: Process / Wire binary (not a release candidate)
+    if: inputs.process_wire
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      sha256: ${{ steps.binary.outputs.sha256 }}
+      kernels: ${{ steps.plan.outputs.kernels }}
+    steps:
+      - uses: actions/checkout@v4
+      # Before any build: what the lane must reject, and whether it still
+      # covers the tree.
+      - name: The lane's self-test and plan
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 .github/process_wire_test.py
+          python3 .github/process_wire.py plan
+          # The kernels are the release manifest's, which its gate holds to
+          # the matrix above.
+          kernels=$(awk -F'\t' '$1 == "lane" { printf "%s\"%s\"", sep, $2; sep = "," }' .github/release-evidence.tsv)
+          [ -n "$kernels" ]
+          echo "kernels=[$kernels]" | tee -a "$GITHUB_OUTPUT"
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: "0.17.0"
+          use-cache: false
+      - name: Build once, for both kernels
+        id: binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          zig build --release -Dtarget=x86_64-linux -Dcpu=baseline -Dcommit="$GITHUB_SHA"
+          file zig-out/bin/zl4
+          version=$(sed -nE 's/^[[:space:]]*\.version = "([^"]+)",[[:space:]]*$/\1/p' build.zig.zon)
+          got=$(zig-out/bin/zl4 -V)
+          if [ "$got" != "zl4 $version ($GITHUB_SHA)" ]; then
+            echo "::error::zl4 -V printed '$got', expected 'zl4 $version ($GITHUB_SHA)'"
+            exit 1
+          fi
+          if ! file zig-out/bin/zl4 | grep -q 'ELF 64-bit LSB executable, x86-64.*statically linked'; then
+            echo '::error::zig-out/bin/zl4 is not a static x86_64 executable'
+            exit 1
+          fi
+          digest=$(sha256sum zig-out/bin/zl4)
+          echo "sha256=${digest%% *}" | tee -a "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: process-wire-binary-${{ github.run_attempt }}
+          path: zig-out/bin/zl4
+          if-no-files-found: error
+
+  process-wire:
+    name: Process / Wire (${{ matrix.kernel }}, x86_64; not release qualification)
+    needs: process-wire-build
+    if: inputs.process_wire
+    runs-on: ubuntu-24.04
+    # The suites took 17 minutes on each arm64 lab guest. The lane stops
+    # itself after 50, so that this limit does not cost the evidence.
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        kernel: ${{ fromJSON(needs.process-wire-build.outputs.kernels) }}
+    env:
+      LANE_KERNEL: ${{ matrix.kernel }}
+      LANE_MEMORY: 8G
+      SHA256: ${{ needs.process-wire-build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+      # These three steps are the VM lanes' above, their condition aside;
+      # `process_wire.py plan` fails if one is edited without the other.
+      - name: KVM, QEMU and virtme-ng
+        shell: bash
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            ls -l /dev/kvm || true
+            echo '::error::/dev/kvm is not usable on this runner'
+            exit 1
+          fi
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            qemu-system-x86 busybox-static virtiofsd python3-argcomplete python3-requests python3-venv
+          python3 -m venv --system-site-packages "$RUNNER_TEMP/virtme-ng"
+          echo 'virtme-ng==1.42 --hash=sha256:99589f1f5d74249038fe3c52aad9d3c33cb82a2d9617997511d4489fc709a707' \
+            > "$RUNNER_TEMP/virtme-ng.txt"
+          "$RUNNER_TEMP/virtme-ng/bin/pip" install -q --no-deps --require-hashes -r "$RUNNER_TEMP/virtme-ng.txt"
+          echo "$RUNNER_TEMP/virtme-ng/bin" >> "$GITHUB_PATH"
+      # Ubuntu's mainline build of the pinned version: kernel.org's tree
+      # with Ubuntu's generic config, about 190 MB from kernel.ubuntu.com.
+      - name: Kernel cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/virtme-ng/v${{ matrix.kernel }}
+          key: virtme-ng-mainline-v${{ matrix.kernel }}-amd64
+
+      - name: Kernel
+        shell: bash
+        run: |
+          # A dry run fetches and unpacks the kernel without booting it.
+          vng --run "v$LANE_KERNEL" --dry-run > /dev/null
+          rm -f ~/.cache/virtme-ng/v"$LANE_KERNEL"/amd64/*.deb
+          ls -l ~/.cache/virtme-ng/v"$LANE_KERNEL"/amd64/boot
+      # The guest runs this runner's own files, so the tools the suites need
+      # are installed here. The lane checks each of them in the guest.
+      - name: The suites' tools
+        shell: bash
+        run: sudo apt-get install -y -q --no-install-recommends iproute2 kmod libseccomp2 procps strace util-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: process-wire-binary-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/process-wire-binary
+      - name: Every Process / Wire suite in the pinned guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          binary="$RUNNER_TEMP/process-wire-binary/zl4"
+          printf '%s  %s\n' "$SHA256" "$binary" | sha256sum -c -
+          chmod 0755 "$binary"
+          timeout -k 60 60m .github/lane.sh --process-wire "$binary" "$SHA256" "$GITHUB_SHA" 2>&1 \
+            | tee "$RUNNER_TEMP/process-wire-console.log"
+      # From the evidence alone, on this side of the guest: a guest that
+      # died, or a status that lied, fails here with what is missing.
+      - name: Read the evidence again
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 .github/process_wire.py verify --sha256 "$SHA256" --revision "$GITHUB_SHA" --arch x86_64 \
+            --evidence "$RUNNER_TEMP/process-wire" "$LANE_KERNEL"
+      - name: Keep all raw rows and logs, even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-wire-${{ matrix.kernel }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/process-wire/
+            ${{ runner.temp }}/process-wire-console.log
           if-no-files-found: error
