@@ -21,6 +21,20 @@ on:
         description: Digest of the release build in this workflow run
 
 jobs:
+  # What the lane accounting and the release's gate, producer and packaging
+  # must accept and reject (.github/self-tests.sh). Its own job, in no matrix
+  # and on no condition, so that no edit to the matrix below can stop it.
+  # release-gate.py requires it exactly as it is here, comments aside.
+  self-tests:
+    name: self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lane accounting and release self-tests
+        shell: bash
+        run: bash .github/self-tests.sh
+
   test:
     name: test (${{ matrix.kernel }}, ${{ matrix.optimize }})
     runs-on: ubuntu-24.04
@@ -48,39 +62,6 @@ jobs:
       LANE_KERNEL: ${{ matrix.kernel }}
     steps:
       - uses: actions/checkout@v4
-
-      # The complete accounting protocol's check, on synthetic fixtures and on
-      # one lane captured from real Zig 0.17 output: what it must accept and
-      # reject (.github/account-lane-test.sh); and the release gate's. A
-      # second run of each adds a case it must fail, and must fail on that
-      # case alone: a self-test that cannot fail would otherwise pass
-      # unnoticed (#113).
-      - name: Lane accounting self-test
-        if: matrix.kernel == 'runner'
-        shell: bash
-        run: |
-          bash .github/release-gate-test.sh
-          bash .github/wire-lane-test.sh
-          bash .github/archive-release-test.sh
-          bash .github/account-lane-test.sh
-          canary() { # self-test, the variable that adds its canary, its last line then
-            local log="$RUNNER_TEMP/$1.canary.txt"
-            if env "$2=1" bash ".github/$1" > "$log" 2>&1; then
-              sed 's/::error::/error: /' "$log"
-              echo "::error::$1 passed with a case it must fail"
-              exit 1
-            fi
-            if ! grep -Fxq "$3" "$log"; then
-              sed 's/::error::/error: /' "$log"
-              echo "::error::the canary run of $1 failed, but not on the canary alone"
-              exit 1
-            fi
-            echo "canary: a wrong expectation fails $1, as it must"
-          }
-          canary account-lane-test.sh ACCOUNT_LANE_TEST_CANARY \
-            '::error::account-lane.sh self-test: 1 case(s) failed: canary'
-          canary release-gate-test.sh RELEASE_GATE_TEST_CANARY \
-            '::error::release-gate-test.sh: 1 case(s) failed: canary'
 
       - uses: mlugg/setup-zig@v2
         with:

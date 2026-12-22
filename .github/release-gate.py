@@ -13,9 +13,11 @@ The manifest states the release's lanes and cases; it does not decide what a
 release requires. Its lanes must be exactly the kernels test.yml boots, its
 cases exactly those wire_case.py runs, and these must include the suites and
 planted controls named below. So no edit to one of the files can drop a
-kernel, a suite or a control: the gate fails until the others agree. A lab
-manifest, for other kernels, therefore never passes; its evidence is still
-accounted, and its problems reported.
+kernel, a suite or a control: the gate fails until the others agree. What
+fails when two of them drop the same thing together is the self-tests, whose
+fixtures spell it out; so the gate also requires the job that runs those, in
+no matrix and on no condition. A lab manifest, for other kernels, therefore
+never passes; its evidence is still accounted, and its problems reported.
 
 The gate passes only when every lane the manifest names holds an attempt of
 every case it names, and nothing else; when every attempt is complete and
@@ -45,6 +47,21 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REQUIRED_SUITES = ("udp", "tcp")
 REQUIRED_CONTROLS = ("planted-wrong-recipient", "planted-altered-payload",
                      "planted-missing-pressure", "planted-absent-workload")
+# test.yml's job that runs the self-tests, exactly, comments and blank lines
+# aside; and the self-tests it must run, with the variable of each canary.
+SELF_TESTS_JOB = """\
+  self-tests:
+    name: self-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Lane accounting and release self-tests
+        shell: bash
+        run: bash .github/self-tests.sh
+"""
+SELF_TESTS = {"account-lane-test.sh": "ACCOUNT_LANE_TEST_CANARY", "archive-release-test.sh": "",
+              "release-gate-test.sh": "RELEASE_GATE_TEST_CANARY", "wire-lane-test.sh": ""}
 ARCH_OF_ELF_MACHINE = {0x3E: "x86_64", 0xB7: "aarch64"}
 # Header fields, in order, each exactly once.
 HEADER = ["suite", "case", "attempt", "revision", "binary-sha256", "version", "arch",
@@ -58,7 +75,8 @@ errors = []
 
 
 def error(msg):
-    errors.append(msg)
+    if msg not in errors:
+        errors.append(msg)
 
 
 def read_bytes(path, what):
@@ -150,6 +168,32 @@ def producer_cases():
         error(f"wire_case.py's cases could not be read: {path}")
         return None
     return cases
+
+
+def check_self_tests():
+    """The self-tests run in the workflow a release calls, whatever its matrix holds."""
+    text = read_text(os.path.join(HERE, "workflows", "test.yml"), "test.yml")
+    if text is not None:
+        lines = [x for x in text.partition("\njobs:\n")[2].splitlines() if x.strip() and not x.lstrip().startswith("#")]
+        starts = [i for i, x in enumerate(lines) if x == "  self-tests:"]
+        if len(starts) != 1:
+            error(f"test.yml has {'no job' if not starts else 'more than one job'} self-tests")
+        else:
+            rest = lines[starts[0] + 1:]
+            end = next((i for i, x in enumerate(rest) if not x.startswith("   ")), len(rest))
+            got, want = ["  self-tests:"] + rest[:end], SELF_TESTS_JOB.splitlines()
+            if got != want:
+                at = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
+                where = got[at].strip() if at < len(got) else "its end"
+                error(f"test.yml's job self-tests is not the one the gate requires, from: {where}")
+    text = read_text(os.path.join(HERE, "self-tests.sh"), "self-tests.sh")
+    if text is not None:
+        runs = dict(re.findall(r"^self_test (\S+)(?: (\S+) '.*')?$", text, re.MULTILINE))
+        for name, canary in SELF_TESTS.items():
+            if name not in runs:
+                error(f"self-tests.sh does not run {name}")
+            elif runs[name] != canary:
+                error(f"self-tests.sh does not run {name} with its canary {canary}")
 
 
 def check_coverage(lanes, cases):
@@ -424,6 +468,7 @@ def main(argv):
     usable = manifest and cand and not errors
     if usable:
         check_coverage(manifest[2], manifest[3])
+        check_self_tests()
         # Incomplete coverage has failed the gate already. Account for the
         # evidence there is all the same, to report its own problems.
         try:
