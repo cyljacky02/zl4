@@ -125,7 +125,10 @@ class V4Checks(unittest.TestCase):
     def test_an_export_repeats_the_verdict_without_local_names(self):
         path, out = self.commit(self.text), self.root / 'out.tar.gz'
         raw = V4.verify(self.run, path)
-        V4.export(self.run, out)
+        for argv in ([self.run, '--export', out], [out]):   # as the lane calls it, then as a clean checkout does
+            p = sp.run([sys.executable, '-IB', HERE / 'udp_matched_cost_verify_v4.py', *argv, '--manifest', path], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0 if raw['config_qualifying'] else 1, p.stderr)
+            self.assertEqual(json.loads(p.stdout)['qualifying'], raw['qualifying'])
         self.assertEqual(V4.judge(out, path), raw)
         first = out.read_bytes()
         V4.export(self.run, out)
