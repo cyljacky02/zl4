@@ -1115,8 +1115,8 @@ request, a signal or a failure inside zl4 such as an unusable ring, to the end
 of the process, whatever zl4's own threads do. It covers the drain, the grace,
 the health and stats threads, and a stop that arrives while the start is still
 staging its workers. The default is `drain_timeout` + 5 s: it cuts only what is
-already past the drain and the 2 s grace. The plan refuses a `stop_timeout` that does not leave 500 ms past
-`drain_timeout`, for `-t` and a start alike.
+already past the drain and the 2 s grace. The plan refuses a `stop_timeout`
+that does not leave 500 ms past `drain_timeout`, for `-t` and a start alike.
 
 Two kernel timers hold it, armed together by whichever thread first sees the
 request, once: a later signal neither shortens nor extends the stop.
