@@ -555,7 +555,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
             socks, now = self.refuse(tag, f)
             self.check('refused.no_socket_left', set(socks) == set(now), before=len(socks), after=len(now))
         port, = self.holder.give(1)
-        self.wait_for('Recovery to take the port given back', 3, lambda: len(self.held()) == 1)
+        self.pump(3, lambda: len(self.held()) == 1)
         self.holds('returned.port_is_held', 1, 0, port)
         self.move(f, 'A', 1)
         self.check('returned.moved_through_it', f['port'] == port, port=port)
@@ -612,8 +612,11 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.check('held.drops_what_arrives', (now.drops - was.drops, now.queued) == (4, 0), dropped=now.drops - was.drops, queued=now.queued)
         f = self.on('B')[0]
         self.move(f, 'A', 1)
-        self.check('held.none_reaches_a_client', self.scrape()['early'] == 0 and
-                   not [d for got in self.replies.values() for d, _ in got if b'early' in d or not d])
+        strays = [d.decode() for got in self.replies.values() for d, _ in got if b'early' in d or not d]
+        self.check('held.none_reaches_a_client', not strays, got=strays)
+        # Nor did any get as far as the look before the first request.
+        early = self.scrape()['early']
+        self.check('held.none_left_for_the_request', early == 0, seen=early)
         self.unrelated([f])
 
     def case_rollback(self):
@@ -634,8 +637,9 @@ listen udp {VIP[0]}:{VIP[1]} {{
 
     def case_families(self):
         held = self.held()
-        self.check('start.one_socket_per_family', sorted(s.family for s in held.values()) == [4, 6] and
-                   len({s.port for s in held.values()}) == 2, held=[(s.family, s.port) for s in held.values()])
+        if not self.check('start.one_socket_per_family', sorted(s.family for s in held.values()) == [4, 6] and
+                          len({s.port for s in held.values()}) == 2, held=[(s.family, s.port) for s in held.values()]):
+            return
         self.open_flows(4)
         self.leave_free(self.free)
         f = self.on('B')[0]
