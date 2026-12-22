@@ -289,6 +289,9 @@ listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
   `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
   waits beyond it waits in relay buffers, under the cap. The kernel's queue
   is not charged to any budget: count it with the arena.
+  With so small a queue the kernel refuses a reply now and then, one or two in
+  ten thousand under overload: lost whole, and counted in
+  `zl4_udp_failed{direction="down",reason="local_resource"}`.
 - **Every reply that waits also costs a kernel thread** on a listener bound to
   `0.0.0.0` or `[::]` (see "UDP"). An empty reply waits without a buffer:
   where servers send them, add `max_pending`.
