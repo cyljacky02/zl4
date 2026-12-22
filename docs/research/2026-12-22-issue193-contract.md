@@ -17,9 +17,11 @@ binary built from it:
 | Build | Command (Zig 0.17.0) | `zl4 -V` after version and commit |
 | --- | --- | --- |
 | x86_64 product | `zig build --release -Dtarget=x86_64-linux -Dcpu=baseline -Dcommit=<commit>` | nothing |
-| arm64 product | the same with `-Dtarget=aarch64-linux` | the target triple |
-| arm64 movement adapter | the same with `movement-test-adapter.diff` applied | `TEST-ADAPTER-172-movement` and the triple |
+| arm64 product | the same with `-Dtarget=aarch64-linux -Dcpu=baseline+lse` | the target and the CPU |
+| arm64 movement adapter | the same with `movement-test-adapter.diff` applied | `TEST-ADAPTER-172-movement`, target and CPU |
 
+- `+lse` is what a native build on these guests has, and what `held_borrow`
+  reads: it holds a worker at one atomic instruction.
 - Each is built once and used everywhere its architecture is needed. Its
   SHA-256 is taken from the file itself; a row that names another digest,
   version, kernel, boot or architecture than its lane's is no evidence.
@@ -47,7 +49,7 @@ All of them are required. None stands in for another.
 | Permitted shedding | whole datagrams, only in the overloaded enforced cell, each counted under a reason. New UDP flows may be refused, each counted under a reason. **TCP bytes never** | every accounting row |
 | Stop | exit within `stop_timeout`; status 0 only if all work settled; a successor launched at the exit serves TCP and UDP within **1 s** | `stop_deadline`, `together` |
 | Reuse of a UDP source port | never before `udp_reuse_after` of silence; a new flow is refused instead | `udp_port_reuse` |
-| Memory | the relay arena as configured (`workers` x `buffers` x `buffer_size`), a cell never above its budget. Total memory is the process's cgroup **plus what its UDP sockets have queued to send**, which no cgroup charges. In the comparison every contender has 1 GiB, no swap, and may not be killed for it | `cell_budget`, `cell_sustain`, comparison |
+| Memory | the relay arena as configured (`workers` x `buffers` x `buffer_size`), a cell never above its budget. Total memory is the process's cgroup **plus what its UDP sockets have queued to send**, which no cgroup charges. In the comparison every contender has 1 GiB and no swap, and zl4 may not be killed for it | `cell_budget`, `cell_sustain`, comparison |
 | CPU | one worker on one CPU in the comparison, busy time reported per message on time. No bound: isolation of CPU time is not promised | comparison |
 
 ## The nine groups of #167, and what decides each
