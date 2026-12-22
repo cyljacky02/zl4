@@ -208,7 +208,7 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_wit
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
-    udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+    udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -334,6 +334,8 @@ SUITES = {
     # movement adapter too.
     'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
                              lists='udp_retiring.py'),
+    # The product refuses `min_moves` for the same reason (#173).
+    'recovery_refused': appended('recovery_capacity.sh', [('product', ['@BIN@', ROWS])], lists='recovery_capacity.py'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
         (None, ['bash', 'test/wire/udp_reply_identity.sh', '@BIN@', '@OUT@/ledger.jsonl', '--expect-sha256', '@SHA@',
                 '--label', '@LABEL@'], {'GATE_TMP': '@OUT@/tmp'})], adapter='ledger', shape=LEDGER_ROW, minutes=17),
@@ -364,6 +366,9 @@ EXCLUDED = {
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
                             'negative_driver_outputs still covers its verdicts',
+    'recovery_capacity.sh --list-adapter': 'adapter-only rows (move, short, simul, ingress, rollback, families): #173 runs them '
+                                           "on #172's labelled movement-adapter binary; the product refuses `min_moves`, "
+                                           'which is suite recovery_refused',
 }
 
 

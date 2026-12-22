@@ -32,8 +32,9 @@ patched binary's.
 
 Every datagram sent is unique, and at the end each must have been received
 exactly once across A, B and D, or not at all if it was refused. A retired
-binding's source port is held by the driver from its retirement on, so no
-later flow can be given it, and nothing is ever sent to a retired port.
+binding's source port rests (#187): zl4 holds it, connected to its old backend,
+for longer than any case takes, so no later flow can be given it. Nothing is
+ever sent to a retired port.
 
 Prints one JSON row: `checks` name every rule evaluated. Exit 0 pass, 1 a
 check failed, 2 the case could not be set up. Run via udp_move_refusals.sh.
@@ -82,8 +83,8 @@ HELD_SENDS = 12
 # Case -> (the refusal's reason, the errno socket(2) answers).
 CASES = {'socket': ('socket', errno.EPERM), 'memory': ('memory', errno.ENOBUFS), 'descriptors': ('descriptors', None),
          'submission': ('submission', None), 'pending': ('socket', errno.EPERM)}
-MOVE = tuple(MOVE_REASONS) + ('cell_flows', 'budget')
-FLOW = tuple(FLOW_REASONS) + ('cell_flows',)
+MOVE = tuple(MOVE_REASONS) + ('cell_flows', 'budget', 'reuse_distance', 'retiring', 'recovery')
+FLOW = tuple(FLOW_REASONS) + ('cell_flows', 'reuse_distance')
 PLAIN = ('udp_sessions_opened', 'udp_sessions_active', 'udp_sessions_moved', 'udp_moves_attempted', 'udp_moves_deferred',
          'udp_moves_failed', 'udp_dropped', 'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
          'sq_full', 'cq_overflow', 'stale_gen', 'stale_free', 'buf_exhausted')
@@ -124,6 +125,7 @@ def scrape():
     out['rejected.move'] = wv.value(series, 'zl4_udp_rejected', direction='up', reason='move')
     out['pending'] = wv.value(series, 'zl4_udp_pending', direction='up')
     out['cell_flows'] = wv.value(series, 'zl4_cell_flows', cell='moved')
+    out['ports_resting'] = wv.value(series, 'zl4_cell_ports_resting', cell='moved')
     out['cell_flows_peak'] = wv.value(series, 'zl4_cell_flows_peak', cell='moved')
     return {k: int(v) for k, v in out.items()}
 
@@ -142,17 +144,12 @@ def polled(ring):
     raise Precondition('fdinfo without PollList')
 
 
-def bound_ports():
-    return {int(line.split()[1].rsplit(':', 1)[1], 16) for line in Path('/proc/net/udp').read_text().splitlines()[1:]}
-
-
 class Run:
     def __init__(self, zl4, tmp, out):
         self.zl4, self.tmp, self.out, self.case = zl4, tmp, out, out['case']
         self.reason, self.errno = CASES[self.case]
         self.receipts, self.replies = [], []
         self.sent, self.refused = [], []
-        self.parked = []
 
     def check(self, name, ok, **seen):
         """One rule; evaluated twice, it must hold twice."""
@@ -205,15 +202,6 @@ class Run:
         while self.log.read_text().count(fragment) < count:
             require(self.child.wait(0)[0] is None and time.monotonic() < end, 'missing log: ' + fragment)
             self.pump(time.monotonic() + .005)
-
-    def park(self, port):
-        """Hold a retired binding's source port for the rest of the run."""
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        try:
-            s.bind((HOST, port))
-        except OSError as e:
-            raise Precondition(f'retired port {port} not free: {e}') from None
-        self.parked.append(s)
 
     # --- the faults ------------------------------------------------------------
     def ask(self, client, token):
@@ -275,7 +263,7 @@ class Run:
         if self.case == 'submission':
             want['sq_full'] = 1
         # Judged by claims_returned, and pending sends settle meanwhile.
-        seen = {k: v for k, v in delta.items() if k not in ('cell_flows', 'cell_flows_peak', 'pending')}
+        seen = {k: v for k, v in delta.items() if k not in ('cell_flows', 'cell_flows_peak', 'ports_resting', 'pending')}
         self.out['phases'][tag] = {'fault': fault, 'delta': delta}
         self.check('refused.reaches_no_peer', not self.at(token), at=self.at(token))
         self.check('refused.counted_once', seen == want, seen=seen, want=want)
@@ -298,11 +286,10 @@ class Run:
         self.check('moved.trigger_once_at_B', got is not None and got[0] == 'B' and new != port, at=self.at(token))
         fresh = [v for i, v in now.items() if i not in sockets]
         gone = [v for i, v in sockets.items() if i not in now]
-        self.check('moved.one_socket_for_another', fresh == [[new, BACKENDS['B'][1]]] and gone == [[port, BACKENDS['A'][1]]],
-                   fresh=fresh, gone=gone)
+        self.check('moved.one_new_socket', fresh == [[new, BACKENDS['B'][1]]] and gone == [], fresh=fresh, gone=gone)
         delta = changed(after, before)
         held = self.case == 'pending'
-        seen = {k: v for k, v in delta.items() if k not in ('cell_flows', 'cell_flows_peak', 'pending')}
+        seen = {k: v for k, v in delta.items() if k not in ('cell_flows', 'cell_flows_peak', 'ports_resting', 'pending')}
         want = {'udp_moves_attempted': 1, 'udp_sessions_moved': 1, 'udp_sessions_opened': 1}
         self.check('moved.counted_once', seen == want, seen=seen, want=want)
         # A retiring binding keeps its credit until its last send settles (#182).
@@ -320,9 +307,8 @@ class Run:
                        at=sorted({(r[0], r[2]) for r in late}))
             settled = scrape()
             self.check('held.credit_returned', settled['cell_flows'] == before['cell_flows'], after=settled['cell_flows'])
-        self.check('moved.old_port_released', port not in bound_ports(), port=port)
-        if port not in bound_ports():
-            self.park(port)
+        kept = [v for v in stable_sockets(self.pid).values() if v[0] == port]
+        self.check('moved.old_port_rests', kept == [[port, BACKENDS['A'][1]]] and scrape()['ports_resting'] == 1, port=port, kept=kept)
 
     def fill(self):
         live = scrape()['cell_flows']

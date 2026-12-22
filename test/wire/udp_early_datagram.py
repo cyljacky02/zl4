@@ -268,7 +268,7 @@ def stranger_case(a, row, check):
     back.settimeout(2)
     strays = replies = other = asked = opened = 0
     due = set()
-    end = now() + 25
+    end = now() + 45  # the flood takes the guest's CPU: some flows a second
     while now() < end and asked < 1500:
         asked += 1
         c.sendto(b'q%d' % asked, VIP)

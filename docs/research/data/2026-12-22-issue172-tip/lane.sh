@@ -13,6 +13,9 @@
 #   refusals  udp_move_refusals.sh on the adapter, every case, three rounds
 #   product   udp_move_refusals.sh on the product: must be refused as unlabelled
 #   mutant:NAME[:CASE,...]  one mutant built, and the named refusal cases
+#   recovery:BINARY[:CASE,...]  recovery_capacity.sh (#173) on `product`,
+#             `adapter` or a mutant, which is built if it is not there yet;
+#             without cases, that binary's own list
 #   retirement  control_retirement.sh on the product, one round
 #   unit      `zig build test` on the adapter tree (supporting only)
 # Each build and each run holds the timing lock once; nothing nests.
@@ -65,6 +68,14 @@ for phase in "$@"; do
     mutant:*)
       IFS=: read -r _ name cases <<< "$phase"
       build "$name" "$name" && rows "mutant-$name.jsonl" udp_move_refusals.sh "zl4-$name" ${cases//,/ } ;;
+    recovery:*)
+      IFS=: read -r _ name cases <<< "$phase"
+      [[ -e zl4-$name ]] || build "$name" "$name" || continue
+      list=(product)
+      [[ $name == product ]] || mapfile -t list < <(python3 -IB "$wire/recovery_capacity.py" --list-adapter)
+      [[ -z $cases ]] || IFS=, read -ra list <<< "$cases"
+      n=1; while [[ -e recovery-$name.$n.jsonl ]]; do n=$((n + 1)); done
+      rows "recovery-$name.$n.jsonl" recovery_capacity.sh "zl4-$name" "${list[@]}" ;;
     retirement)
       rc=0; locked bash "$wire/control_retirement.sh" "$run/zl4-product" --rounds 1 > retirement.jsonl 2> retirement.log || rc=$?
       note "retirement rc=$rc" ;;

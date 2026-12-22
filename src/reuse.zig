@@ -171,7 +171,7 @@ pub const Ports = struct {
 
     pub const none = std.math.maxInt(u16);
     /// How many ports one flow may be offered and turn down (`settle`).
-    const tries = 16;
+    pub const tries = 16;
     /// Each resting socket has a port of its own, twice with
     /// `net.ipv6.bindv6only` 1. Room for all of them is taken once; pages
     /// never touched cost nothing.
@@ -258,18 +258,13 @@ pub const Ports = struct {
     /// found in `tries`: what was turned down is not offered again, so the
     /// flows after this one get further.
     pub fn settle(self: *Ports, fd: *sys.fd_t, addr: sys.Addr, opts: sys.UpstreamOpts) ?u16 {
-        const t = self.rule.table orelse return 0;
         for (0..tries) |n| {
             if (n > 0) {
                 if (self.count() >= self.rule.limit) return null;
                 fd.* = sys.makeDatagramUpstream(addr.family, opts) catch return null;
                 sys.connectDatagram(fd.*, addr) catch break;
             }
-            const port = portOf(fd.*) orelse break;
-            const left = t.restLeft(port, self.rule.after_ms);
-            if (left == 0) return port;
-            quiet(fd.*);
-            self.push(.{ .due_ms = freshMs() + left, .fd = fd.*, .lid = none });
+            if (self.accept(fd.*)) |port| return port;
             fd.* = -1;
         }
         if (fd.* >= 0) sys.closeFd(fd.*);
@@ -277,7 +272,23 @@ pub const Ports = struct {
         return null;
     }
 
-    /// A flow is open on `port`, which `settle` returned.
+    /// The port the kernel gave `fd`, if no run used it within Q (0 without a
+    /// table). Else null, and the socket is no longer the caller's: it rests
+    /// for what is left.
+    pub fn accept(self: *Ports, fd: sys.fd_t) ?u16 {
+        const t = self.rule.table orelse return 0;
+        const port = portOf(fd) orelse {
+            sys.closeFd(fd);
+            return null;
+        };
+        const left = t.restLeft(port, self.rule.after_ms);
+        if (left == 0) return port;
+        quiet(fd);
+        self.push(.{ .due_ms = freshMs() + left, .fd = fd, .lid = none });
+        return null;
+    }
+
+    /// A flow is open on `port`, which `settle` or `accept` returned.
     pub fn use(self: *Ports, port: u16) void {
         if (self.rule.table) |t| t.inUse(port);
     }

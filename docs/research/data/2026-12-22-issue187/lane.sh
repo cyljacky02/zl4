@@ -32,7 +32,7 @@ build() { # NAME[+adapter]
   [[ ! -e $to ]] || { note "$to exists"; return 2; }
   rm -rf "$tree"; mkdir "$tree"; tar -xzf "$tarball" -C "$tree"
   if [[ $1 == *+adapter ]]; then
-    (cd "$tree" && GIT_CEILING_DIRECTORIES=$run git apply --verbose "$rec/movement-test-adapter.diff") >> "build-$1.log" 2>&1 || { note "build $1: the adapter does not apply"; return 2; }
+    (cd "$tree" && GIT_CEILING_DIRECTORIES=$run git apply --verbose "$src/docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff") >> "build-$1.log" 2>&1 || { note "build $1: the adapter does not apply"; return 2; }
     # Inside some other checkout git apply can skip every file and exit 0.
     ! cmp -s "$tree/src/udp.zig" "$src/src/udp.zig" || { note "build $1: the adapter changed nothing"; return 2; }
   fi

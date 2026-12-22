@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Negative controls for the #187 record: apply one named mutation to a source
-tree (the product's, or one that carries movement-test-adapter.diff). Each
+tree (the product's, or one that carries #172's movement test adapter). Each
 original string must occur exactly once.
 
   mutate.py TREE NAME      mutate.py --list
@@ -20,7 +20,7 @@ MUT = {
     # The rest counts from the end of the flow, not from its last datagram.
     'from-close': ('reuse', KEEP, KEEP.replace('else last_ms + slack_ms', 'else now_ms + 0 * last_ms')),
     # The next run does not look at what the last one used.
-    'no-lookup': ('reuse', "            if (left == 0) return port;\n", "            if (left == 0 or left > 0) return port;\n"),
+    'no-lookup': ('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n"),
     # A port still marked in use by a run that is gone counts as rested.
     'trust-lost': ('reuse', "            t.ports[port].store(stampAt(now), .release);\n            return after_ms;\n", "            return 0;\n"),
     # A table that cannot be trusted is no reason to wait.

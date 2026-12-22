@@ -11,6 +11,7 @@ const build_options = @import("build_options");
 const upstream = @import("upstream.zig");
 const config = @import("config.zig");
 const control = @import("control.zig");
+const recovery = @import("recovery.zig");
 const budget = @import("budget.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
@@ -117,18 +118,22 @@ pub const UdpMoveRefusal = enum {
     /// would park instead of being armed.
     buffers,
     /// The ring had no room for the replacement's receive, the old binding's
-    /// cancel and close, and the triggering send.
+    /// cancel, and the triggering send.
     submission,
     /// The flow's enforced cell already has as many bindings retiring as its
     /// `flow_max_retiring` or `max_retiring` allows (#187): the move waits
     /// for one to finish. By scope in `zl4_cell_moves_deferred`.
     retiring,
+    /// The flow's cell funds Recovery (`min_moves`, #173) and this worker
+    /// held no whole reservation: each was granted to a replacement whose
+    /// old binding has not retired, or could not be acquired.
+    recovery,
 
     /// The same refusal for a new flow. A new flow is never refused for
-    /// `buffers`, `submission`, `budget` or `retiring`.
+    /// `buffers`, `submission`, `budget`, `retiring` or `recovery`.
     pub fn flow(self: UdpMoveRefusal) UdpRefusal {
         return switch (self) {
-            .buffers, .submission, .budget, .retiring => unreachable,
+            .buffers, .submission, .budget, .retiring, .recovery => unreachable,
             inline else => |r| @field(UdpRefusal, @tagName(r)),
         };
     }
@@ -465,14 +470,14 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 93 words (43 scalar counter/gauge fields, the histogram's 18 counter
+    // 94 words (43 scalar counter/gauge fields, the histogram's 18 counter
     // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
     // move refusal reasons, #182 adding `cell_flows` to both and `budget`
     // to moves, #187 adding three gauges, a counter, `retiring` to moves
-    // and `reuse_distance` to both) plus the two
+    // and `reuse_distance` to both, #173 adding `recovery` to moves) plus the two
     // directional ledgers. Keep both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((93 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((94 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];
@@ -520,6 +525,8 @@ pub const Registry = struct {
     groups: []const upstream.Group = &.{},
     /// The funded cells' check slots (#171), one pool per cell and family.
     control: []const control.Pool = &.{},
+    /// The funded cells' Recovery reservations (#173), per worker and cell.
+    recovery: recovery.Pools = .{},
     /// The enforced cells' budgets and ledgers (#182), and each cell's name
     /// in plan order; the budget series are absent unless `active`.
     budgets: ?*const budget.Budgets = null,
@@ -532,7 +539,7 @@ pub const Registry = struct {
     /// series: 29 per cell (#187 adding six and two deferral scopes) and 6
     /// per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL + self.recovery.per_worker * RECOVERY_BYTES_PER_CELL;
         n += (self.cell_names.len * (17 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
@@ -557,6 +564,8 @@ const HEALTH_BYTES_PER_SERVER = 2048;
 const HEALTH_BYTES_PER_LISTENER = 1024;
 /// Eleven series of at most ~150 bytes each (a 64-byte cell name).
 const CONTROL_BYTES_PER_POOL = 2048;
+/// `renderRecovery`: 12 samples a cell, each under 160 bytes.
+const RECOVERY_BYTES_PER_CELL = 2048;
 /// The routing policy's nine series and three TYPE lines (#180), fixed.
 const POLICY_BYTES = 1024;
 
@@ -876,6 +885,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
     n += renderControl(reg, buf[n..]) orelse return buf[0..n];
+    n += renderRecovery(reg, buf[n..]) orelse return buf[0..n];
     n += renderPolicy(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
@@ -1084,6 +1094,67 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
         }
     }
     return out.buffer.n;
+}
+
+/// What each funded cell's Recovery reservations are doing (#173), summed
+/// over the workers, absent when no cell funds Recovery:
+///
+///   zl4_recovery_reservations     state="requested|held|outstanding": held
+///                                 is whole and free; outstanding is granted
+///                                 to a replacement whose old binding has
+///                                 not retired
+///   zl4_recovery_unavailable      reason="none" when every worker holds
+///                                 every reservation it did not grant, else
+///                                 why one does not
+///   zl4_recovery_granted          replacements committed on a reservation
+///   zl4_recovery_returned         reservations given back when the binding
+///                                 their replacement retired was freed;
+///                                 granted - returned is outstanding
+///   zl4_recovery_acquire_refused  attempts to acquire a part refused, by
+///                                 reason
+fn renderRecovery(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    const per = reg.recovery.per_worker;
+    if (per == 0) return 0;
+    const cells = reg.recovery.all[0..per];
+    if (!out.line("# TYPE zl4_recovery_reservations gauge", .{})) return null;
+    for (cells, 0..) |*c, i| {
+        if (!out.line("zl4_recovery_reservations{{cell=\"{s}\",state=\"requested\"}} {d}", .{ c.cell_name, c.items.len * reg.recovery.all.len / per })) return null;
+        inline for (.{ "held", "outstanding" }) |state| {
+            if (!out.line("zl4_recovery_reservations{{cell=\"{s}\",state=\"{s}\"}} {d}", .{ c.cell_name, state, recoverySum(reg, i, state) })) return null;
+        }
+    }
+    if (!out.line("# TYPE zl4_recovery_unavailable gauge", .{})) return null;
+    for (cells, 0..) |*c, i| {
+        var why: recovery.Shortage = .none;
+        var at = i;
+        while (at < reg.recovery.all.len and why == .none) : (at += per) why = reg.recovery.all[at].unavailableReason();
+        if (!out.line("zl4_recovery_unavailable{{cell=\"{s}\",reason=\"{s}\"}} 1", .{ c.cell_name, @tagName(why) })) return null;
+    }
+    inline for (.{ "granted", "returned" }) |name| {
+        if (!out.line("# TYPE zl4_recovery_{s} counter", .{name})) return null;
+        for (cells, 0..) |*c, i| {
+            if (!out.line("zl4_recovery_{s}{{cell=\"{s}\"}} {d}", .{ name, c.cell_name, recoverySum(reg, i, name) })) return null;
+        }
+    }
+    if (!out.line("# TYPE zl4_recovery_acquire_refused counter", .{})) return null;
+    for (cells, 0..) |*c, i| {
+        for (recovery.Shortage.reasons, 0..) |r, k| {
+            var n: u64 = 0;
+            var at = i;
+            while (at < reg.recovery.all.len) : (at += per) n += reg.recovery.all[at].refused[k].load(.monotonic);
+            if (!out.line("zl4_recovery_acquire_refused{{cell=\"{s}\",reason=\"{s}\"}} {d}", .{ c.cell_name, @tagName(r), n })) return null;
+        }
+    }
+    return out.buffer.n;
+}
+
+/// One counter of funded cell `i`, over every worker's pool of it.
+fn recoverySum(reg: *const Registry, i: usize, comptime name: []const u8) u64 {
+    var n: u64 = 0;
+    var at = i;
+    while (at < reg.recovery.all.len) : (at += reg.recovery.per_worker) n += @field(reg.recovery.all[at], name).load(.monotonic);
+    return n;
 }
 
 /// The run's routing policy for new assignments (#179, #180), one set for the
@@ -2143,7 +2214,52 @@ test "UDP move refusals render one bounded series per reason" {
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "zl4_udp_moves_refused{")) lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 14), lines);
+    try std.testing.expectEqual(@as(usize, 15), lines);
+}
+
+// #173: one set of series per cell, summed over the workers' pools.
+test "Recovery reservations render per cell, summed over workers, with the reason one is short" {
+    var workers = [_]Stats{ .{}, .{} };
+    var items: [6]recovery.Reservation = @splat(.{});
+    var pools: [4]recovery.Pool = undefined;
+    for (&pools, 0..) |*p, i| p.* = .{
+        .cell = @intCast(i % 2),
+        .cell_name = if (i % 2 == 0) "rec" else "two",
+        .worker = @intCast(i / 2),
+        .lid = 0,
+        .families = 1,
+        .needs_credit = false,
+        .items = if (i % 2 == 0) items[0..2] else items[2..3],
+    };
+    pools[0].held.store(2, .monotonic);
+    pools[2].held.store(1, .monotonic);
+    pools[2].outstanding.store(1, .monotonic);
+    pools[0].granted.store(4, .monotonic);
+    pools[2].granted.store(3, .monotonic);
+    pools[2].returned.store(2, .monotonic);
+    pools[2].unavailable.store(@backingInt(recovery.Shortage.source_port), .monotonic);
+    pools[2].refused[@backingInt(recovery.Shortage.source_port) - 1].store(4, .monotonic);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .recovery = .{ .all = &pools, .per_worker = 2 } };
+    var buf: [32 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    for ([_][]const u8{
+        "zl4_recovery_reservations{cell=\"rec\",state=\"requested\"} 4\n",
+        "zl4_recovery_reservations{cell=\"rec\",state=\"held\"} 3\n",
+        "zl4_recovery_reservations{cell=\"rec\",state=\"outstanding\"} 1\n",
+        "zl4_recovery_reservations{cell=\"two\",state=\"requested\"} 2\n",
+        "zl4_recovery_unavailable{cell=\"rec\",reason=\"source_port\"} 1\n",
+        "zl4_recovery_unavailable{cell=\"two\",reason=\"none\"} 1\n",
+        "zl4_recovery_granted{cell=\"rec\"} 7\n",
+        "zl4_recovery_returned{cell=\"rec\"} 2\n",
+        "zl4_recovery_acquire_refused{cell=\"rec\",reason=\"source_port\"} 4\n",
+        "zl4_recovery_acquire_refused{cell=\"rec\",reason=\"descriptor\"} 0\n",
+    }) |want| std.testing.expect(std.mem.find(u8, out, want) != null) catch |e| {
+        std.debug.print("missing: {s}", .{want});
+        return e;
+    };
+    // Absent without a funded cell.
+    const none = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_recovery_") == null);
 }
 
 test "budget series name cells, listeners and fixed enumerations only, and only when a cell is enforced" {
