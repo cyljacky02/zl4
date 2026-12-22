@@ -25,6 +25,7 @@ src=$run/src-$commit wire=$run/src-$commit/test/wire
 note() { echo "$(date -u +%FT%TZ) $*" | tee -a phase.log; }
 note "== $(uname -r) boot $want_boot commit $commit tarball $(sha256sum "$tarball" | cut -d' ' -f1) tmpKB $(df --output=avail -k /tmp | tail -1)"
 locked() { flock -x -w 7200 /tmp/zl4-167-timing.lock "$@"; }
+export ZL4_TIMING_LOCK=none # for the runners that take it themselves: locked has it
 bin() { echo "$run/zl4-${commit:0:8}-$1"; }
 build() { # NAME[+adapter]
   local rc=0 to name=${1%+adapter} tree=$run/tree
@@ -61,7 +62,7 @@ for phase in "$@"; do
     locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out.jsonl" "${list[@]}" > "$out.log" 2>&1 || rc=$?
     rows=$out.jsonl
   else
-    ZL4_TIMING_LOCK=none locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out" "" "${list[@]}" > "$out.log" 2>&1 || rc=$?
+    locked bash "$wire/$what.sh" "$(bin "$name")" "$run/$out" "" "${list[@]}" > "$out.log" 2>&1 || rc=$?
     rows=$out/rows.jsonl
   fi
   note "$out rc=$rc pass=$(grep -c '"verdict": "pass"' "$rows") of $(wc -l < "$rows")"
