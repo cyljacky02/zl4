@@ -559,11 +559,15 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     if (w.draining) return refuse(w, moving, .draining);
     // What has rested is anyone's, before the kernel is asked for a port:
     // more is freed than this flow takes. While this run, its worker or the
-    // cell must wait for a rest to end, the kernel is not asked.
+    // cell must wait for a rest to end, the kernel is not asked. A reservation
+    // has its port, and the cell's limit has counted it: only what an earlier
+    // run may have used it for holds that one back too.
     freePorts(w, 2);
-    if (!w.ports.open(w.now) or (w.shared.budgets.active and !w.shared.budgets.mayUsePort(&w.shared.budgets.ledgers[w.id], lid)))
-        return refuse(w, moving, .reuse_distance);
+    if (w.ports.waits(w.now)) return refuse(w, moving, .reuse_distance);
     const drawn: ?recovery.Draw = if (moving) (recovery.draw(w, lid) catch return refuse(w, moving, .recovery)) else null;
+    if (drawn == null and (w.ports.full() or (w.shared.budgets.active and
+        !w.shared.budgets.mayUsePort(&w.shared.budgets.ledgers[w.id], lid, recovery.portsKept(w, lid)))))
+        return refuse(w, moving, .reuse_distance);
     // The cell's flow credit before anything else is taken for the binding:
     // a replacement needs one of its own while the old binding retires.
     const budgets = &w.shared.budgets;
@@ -2531,6 +2535,46 @@ fn movesDuringPortRest(r: *Relay) !void {
     recovery.retry(&r.w);
     try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
     try std.testing.expectEqual(recovery.Shortage.none, p.unavailableReason());
+}
+
+// #187 meets #173. The worker's share of resting ports is full, of Data's
+// making. A reservation's port was taken before that and is paid for: a funded
+// move goes, and what it relays is delivered; an unfunded one is refused.
+test "resting ports that fill the worker's share defer an unfunded move, and not a funded one" {
+    try Relay.inChild(60_000, fundedMovePassesFullShare);
+}
+
+fn fundedMovePassesFullShare(r: *Relay) !void {
+    r.shared.ports = .{ .after_ms = 60_000, .limit = 1 };
+    try r.w.ports.init(&r.shared.ports);
+    const p = try fundRecovery(r, 1);
+    _ = try r.open();
+    const before = try Binding.of(r, try sys.localAddr(r.client));
+    const ended = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try sys.connectDatagram(ended, r.servers[0].addr);
+    try std.testing.expect(r.w.ports.keep(ended, reuse.Ports.none, r.w.now, r.w.now));
+
+    const pools = r.w.recovery.pools;
+    r.w.recovery.pools = &.{};
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_moves_refused.get(.reuse_distance));
+    r.w.recovery.pools = pools;
+
+    // While it is unknown which ports an earlier run used, a reservation's is
+    // no better known than another, and the reservation stays as it is.
+    r.shared.ports.opens_at_ms = r.w.now + 1;
+    try std.testing.expectError(error.Deferred, replaceSession(&r.w, before.si, 0));
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
+    r.shared.ports.opens_at_ms = 0;
+
+    _ = try replaceSession(&r.w, before.si, 0);
+    try std.testing.expectEqual(@as(u64, 1), p.granted.load(.monotonic));
+    try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "next", 4));
+    try r.settle();
+    var buf: [16]u8 = undefined;
+    const got = (try Relay.receiveOne(r.backend2, 1000, &buf)) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("next", buf[0..got]);
 }
 
 // A stop with one reservation held and one outstanding. Neither holds the

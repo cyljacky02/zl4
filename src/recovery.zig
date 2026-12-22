@@ -46,6 +46,11 @@
 //!     obeys the same rule on an account of its own (`State.searches`): on
 //!     the new flows' account it would starve, since a flood of refused flows
 //!     takes every turn the moment a rest ends.
+//!   * Resting ports (reuse.zig, #187). Data's can fill the worker's share or
+//!     the cell's `max_source_ports`, and then hold back what must still take
+//!     a port. A replacement on a reservation does not; the cell's limit has
+//!     counted its port from the start (`portsKept`). After a start that does
+//!     not know what an earlier run used it waits like any other.
 //!   * Datagrams before the first request (`udp.ask`). The guard drops what
 //!     reaches a held port from anyone, and comes off once the socket is
 //!     connected and the backend is still up. From then on the replacement is
@@ -491,6 +496,18 @@ pub fn draw(w: *wrk.Worker, lid: u16) error{NoneFree}!?Draw {
         return error.NoneFree;
     }
     return null;
+}
+
+/// Source ports of its `max_source_ports` that listener `lid`'s cell keeps for
+/// its reservations: one for each and address family, held yet or not. A move
+/// takes one with it, and the old binding's takes its place at the end of that
+/// one's rest, so the cell never has more than its limit.
+pub fn portsKept(w: *const wrk.Worker, lid: u16) u32 {
+    for (w.recovery.pools) |*p| {
+        if (p.cell == w.listeners[lid].cfg.cell_index)
+            return p.requested() * @popCount(p.families) - p.outstanding.load(.monotonic);
+    }
+    return 0;
 }
 
 /// Session `si` has retired: its last operation completed. If a funded

@@ -1206,7 +1206,11 @@ A reservation stays outstanding until the old binding has retired (its last
 completion), which gives its slot and credit back, and that binding's source
 port has rested (`udp_reuse_after`). Only then is a new socket bound: taken
 earlier, each move would cost the others one more port. So `min_moves` is the
-number of moves a worker can make in that time. A held socket drops every datagram that
+number of moves a worker can make in that time. A replacement on a reservation
+is not held back while other ports rest: neither the worker's share of resting
+ports nor the cell's `max_source_ports` refuses it. The cell's limit counts the
+reservations' ports from the start instead, held yet or not, and its new flows
+leave them. A held socket drops every datagram that
 reaches it until a replacement is committed on it, and one whose replacement
 was refused after touching it is closed and never used again. How
 reservations meet the port-search rest, datagrams before the first request,

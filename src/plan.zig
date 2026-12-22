@@ -769,6 +769,11 @@ fn recoveryFunded(cfg: *const config.Config, declared: []const config.Cell, twic
             sys.err("cell {s}: min_moves {d} on each of {d} workers holds {d} of its max_flows {d} credits, leaving none for a flow: lower min_moves or raise max_flows", .{ c.name, c.min_moves, cfg.workers, held, c.max_flows.? });
             ok = false;
         }
+        const ports = @as(u64, c.min_moves) * @popCount(recovery.familiesOf(cfg, @intCast(i)));
+        if (c.max_source_ports) |m| if (ports >= m) {
+            sys.err("cell {s}: min_moves {d} keeps {d} of its max_source_ports {d} on each worker, one for each address family of its servers, leaving none for a flow: lower min_moves or raise max_source_ports", .{ c.name, c.min_moves, ports, m });
+            ok = false;
+        };
         reservations += c.min_moves;
     }
     if (reservations == 0) return ok;
@@ -1660,6 +1665,8 @@ test "a Recovery minimum must fund replacements the cell protects and leave ever
         "sq_entries 128\ncell c { protect recovery min_moves 32 }\n" ++ two_servers,
         // all 4 of an enforced cell's credits, one on each worker
         "cell c { protect recovery min_moves 1 guarantee enforced max_flows 4 }\n" ++ two_servers,
+        // its one source port
+        "cell c { protect recovery min_moves 1 guarantee enforced max_source_ports 1 }\n" ++ two_servers,
     }) |text| {
         var cfg = try config.parse(testing.allocator, text);
         defer cfg.deinit();
@@ -1673,6 +1680,7 @@ test "a Recovery minimum must fund replacements the cell protects and leave ever
         "max_conns 64\ncell c { protect recovery min_moves 15 }\n" ++ two_servers,
         "sq_entries 128\ncell c { protect recovery min_moves 31 }\n" ++ two_servers,
         "cell c { protect recovery min_moves 1 guarantee enforced max_flows 5 }\n" ++ two_servers,
+        "cell c { protect recovery min_moves 1 guarantee enforced max_source_ports 2 }\n" ++ two_servers,
     }) |text| {
         var edge = try compileText(text, four_cpus_moving);
         edge.deinit();

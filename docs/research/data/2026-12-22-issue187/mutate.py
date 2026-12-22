@@ -20,7 +20,7 @@ MUT = {
     # The rest counts from the end of the flow, not from its last datagram.
     'from-close': ('reuse', KEEP, KEEP.replace('else last_ms + slack_ms', 'else now_ms + 0 * last_ms')),
     # The next run does not look at what the last one used.
-    'no-lookup': ('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n"),
+    'no-lookup': ('reuse', "        if (left == 0) return source.port;\n", "        if (left == 0 or left > 0) return source.port;\n"),
     # A port still marked in use by a run that is gone counts as rested.
     'trust-lost': ('reuse', "        if (was == in_use) return after_ms;\n", "        if (was == in_use) return 0;\n"),
     # A run that ends in order does not look at what rests.
@@ -46,7 +46,7 @@ MUT = {
 # What a mutation above needs changed with it.
 ALSO = {
     # The table would turn the port down in this run too.
-    'no-rest': [('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n")],
+    'no-rest': [('reuse', "        if (left == 0) return source.port;\n", "        if (left == 0 or left > 0) return source.port;\n")],
     'early-release': [('udp', "        w.shared.budgets.retired(&w.shared.budgets.ledgers[w.id], s.lid);\n        w.shared.budgets.ledgers[w.id].detach(si);\n",
                        "        w.shared.budgets.ledgers[w.id].detach(si);\n"),
                       ('udp', "    w.stats.udp_sessions_retiring.add(-1);\n", "")],

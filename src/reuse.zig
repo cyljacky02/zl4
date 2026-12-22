@@ -200,9 +200,14 @@ pub const Ports = struct {
         return @intCast(self.resting.items.len);
     }
 
-    /// Whether a new flow may be opened at all.
-    pub fn open(self: *const Ports, now_ms: u64) bool {
-        return now_ms >= self.rule.opens_at_ms and self.count() < self.rule.limit;
+    /// Whether no port may be used yet: an earlier run's uses are unknown.
+    pub fn waits(self: *const Ports, now_ms: u64) bool {
+        return now_ms < self.rule.opens_at_ms;
+    }
+
+    /// Whether as many rest as may for this worker to take another port.
+    pub fn full(self: *const Ports) bool {
+        return self.count() >= self.rule.limit;
     }
 
     /// The flow of listener `lid` that used `fd` has ended, and every
@@ -268,7 +273,7 @@ pub const Ports = struct {
     pub fn settle(self: *Ports, fd: *sys.fd_t, addr: sys.Addr, opts: sys.UpstreamOpts) ?u16 {
         for (0..tries) |n| {
             if (n > 0) {
-                if (self.count() >= self.rule.limit) return null;
+                if (self.full()) return null;
                 fd.* = sys.makeDatagramUpstream(addr.family, opts) catch return null;
                 sys.connectDatagram(fd.*, addr) catch break;
             }
@@ -646,12 +651,12 @@ test "the port silent the longest is freed first, and a full worker opens no flo
     defer ports.deinit();
     const now = sys.nowMs();
     for ([_]u16{ 0, 1, 2 }, [_]u64{ 1_000, 9_000, 4_000 }) |lid, silent| {
-        try testing.expect(ports.open(now));
+        try testing.expect(!ports.full());
         try testing.expect(ports.keep(try lab.flow(), lid, now - silent, now));
     }
-    try testing.expect(!ports.open(now));
+    try testing.expect(ports.full());
     try testing.expectEqual(@as(u16, 1), ports.turn(now + 1_100).freed.lid);
-    try testing.expect(ports.open(now));
+    try testing.expect(!ports.full());
     try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 1_100));
     try testing.expectEqual(@as(u16, 2), ports.turn(now + 20_000).freed.lid);
     try testing.expectEqual(@as(u16, 0), ports.turn(now + 20_000).freed.lid);
@@ -911,8 +916,8 @@ test "a run without a table it can trust opens no flow for the distance, and one
     try testing.expectEqual(@as(?*Table, null), rule.table);
     try testing.expectEqual(@as(u32, 256), rule.limit);
     var ports = Ports{ .rule = &rule };
-    try testing.expect(!ports.open(sys.nowMs() + 1_900));
-    try testing.expect(ports.open(sys.nowMs() + 2_100));
+    try testing.expect(ports.waits(sys.nowMs() + 1_900));
+    try testing.expect(!ports.waits(sys.nowMs() + 2_100));
     var tcp = try config.parse(testing.allocator, "udp_reuse_after 2s\nlisten tcp 127.0.0.1:53 { server 10.0.0.1:1 }");
     defer tcp.deinit();
     try testing.expectEqual(Rule{}, begin(&tcp, 1024));
