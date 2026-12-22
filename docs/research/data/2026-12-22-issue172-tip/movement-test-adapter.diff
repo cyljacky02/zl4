@@ -12,7 +12,7 @@ index e389fca..f499019 100644
      // build is fast or, with `-Drelease=false`, debug.
      if (optimize == .debug) version = b.fmt("{s} -Drelease=false", .{version});
 diff --git a/src/config.zig b/src/config.zig
-index 3697dd2..f353c06 100644
+index 9550a39..79fe940 100644
 --- a/src/config.zig
 +++ b/src/config.zig
 @@ -44,6 +44,15 @@ pub const Health = struct {
@@ -31,7 +31,7 @@ index 3697dd2..f353c06 100644
  };
  
  /// What a cell promises when its declared limits bind. `best_effort` (the
-@@ -748,6 +757,10 @@ fn parseListenerBlock(
+@@ -775,6 +784,10 @@ fn parseListenerBlock(
              l.health.rise = try parseSmall(u8, val);
          } else if (std.mem.eql(u8, tok, "health_fall")) {
              l.health.fall = try parseSmall(u8, val);
@@ -43,10 +43,10 @@ index 3697dd2..f353c06 100644
              sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
              return error.BadSyntax;
 diff --git a/src/health.zig b/src/health.zig
-index ef91cd3..c45c0c1 100644
+index 37ae1e8..9b09eb8 100644
 --- a/src/health.zig
 +++ b/src/health.zig
-@@ -74,6 +74,7 @@ const control = @import("control.zig");
+@@ -75,6 +75,7 @@ const control = @import("control.zig");
  const linux = sys.linux;
  const Unissued = upstream.Unissued;
  
@@ -54,7 +54,7 @@ index ef91cd3..c45c0c1 100644
  const POLLOUT: i16 = linux.POLL.OUT;
  const POLLERR: i16 = linux.POLL.ERR;
  const POLLHUP: i16 = linux.POLL.HUP;
-@@ -179,6 +180,9 @@ const Probe = struct {
+@@ -234,6 +235,9 @@ const Probe = struct {
      deadline_ms: u64,
      /// The held slot a funded check runs on; null for a socket of its own.
      held: ?Held = null,
@@ -64,7 +64,7 @@ index ef91cd3..c45c0c1 100644
  };
  
  /// What a probe found, and when the backend gave that answer.
-@@ -237,7 +241,7 @@ const Sweep = struct {
+@@ -292,7 +296,7 @@ const Sweep = struct {
              const funded = self.shared.cfg.cells.len > l.cell_index and self.shared.cfg.cells[l.cell_index].min_checks > 0;
              if (!funded) self.checked_groups += 1;
              for (l.servers, 0..) |srv, si| {
@@ -73,7 +73,7 @@ index ef91cd3..c45c0c1 100644
                  self.targets[k] = .{ .group = @intCast(gi), .server = @intCast(si), .due_ms = self.since, .pool = pool };
                  k += 1;
              }
-@@ -418,16 +422,18 @@ const Sweep = struct {
+@@ -473,16 +477,18 @@ const Sweep = struct {
          const t = &self.targets[i];
          const g = self.group(t);
          const srv = g.servers[t.server];
@@ -99,7 +99,7 @@ index ef91cd3..c45c0c1 100644
              .SUCCESS => {
                  sys.closeFd(fd);
                  self.turn(t, now, true);
-@@ -439,8 +445,9 @@ const Sweep = struct {
+@@ -494,8 +500,9 @@ const Sweep = struct {
                  if (self.per_group[t.group] > 0) self.shared_used += 1;
                  self.per_group[t.group] += 1;
                  self.unfunded_n += 1;
@@ -111,7 +111,7 @@ index ef91cd3..c45c0c1 100644
                  self.n += 1;
                  _ = g.health_in_flight.fetchAdd(1, .monotonic);
              },
-@@ -560,6 +567,17 @@ const Sweep = struct {
+@@ -615,6 +622,17 @@ const Sweep = struct {
      }
  };
  
@@ -129,7 +129,7 @@ index ef91cd3..c45c0c1 100644
  /// Says once when a backend's last real result outlives the freshness bound.
  /// A missing observation never freshens it: only `record` of a pass or fail
  /// clears the flag.
-@@ -588,7 +606,7 @@ fn look(fd: sys.fd_t, revents: i16, probe: Probe, now: u64) ?Settled {
+@@ -643,7 +661,7 @@ fn look(fd: sys.fd_t, revents: i16, probe: Probe, now: u64) ?Settled {
      // The poll that saw nothing may have looked before the deadline and this
      // thread only now, so a handshake may have completed in between. Look
      // again: a probe still pending now, after its deadline, was pending at it.
@@ -138,7 +138,7 @@ index ef91cd3..c45c0c1 100644
      const rc = linux.poll(&pfd, 1, 0);
      const seen = sys.nowMs();
      if (linux.errno(rc) != .SUCCESS) return unresolved(.poll_unreadable, seen);
-@@ -617,6 +635,11 @@ fn answer(fd: sys.fd_t, revents: i16, probe: Probe, seen: u64) Settled {
+@@ -672,6 +690,11 @@ fn answer(fd: sys.fd_t, revents: i16, probe: Probe, seen: u64) Settled {
          // at the latest the deadline.
          return .{ .outcome = completionRefusal(so_error), .at_ms = @min(seen, probe.deadline_ms) };
      }
@@ -151,10 +151,10 @@ index ef91cd3..c45c0c1 100644
      const earliest = if (window) |w| w.earliest else probe.issued_ms;
      if (seen <= probe.deadline_ms) return .{ .outcome = .pass, .at_ms = earliest };
 diff --git a/src/metrics.zig b/src/metrics.zig
-index fbbcd3f..2cfc942 100644
+index b57b452..6c113da 100644
 --- a/src/metrics.zig
 +++ b/src/metrics.zig
-@@ -273,6 +273,9 @@ pub const Stats = struct {
+@@ -280,6 +280,9 @@ pub const Stats = struct {
      /// message. Also in `udp_dropped`. Counted apart because the remedy is a
      /// larger `buffer_size`, not less load (udp.zig).
      udp_oversized: Counter = .{},
@@ -164,23 +164,23 @@ index fbbcd3f..2cfc942 100644
      /// Moves of an open UDP flow to a new binding that its listener's policy
      /// asked for (`udp.replaceSession`). Each attempt ends in exactly one of
      /// the three below, so `attempted = moved + deferred + failed`.
-@@ -435,13 +438,13 @@ pub const Stats = struct {
+@@ -442,13 +445,13 @@ pub const Stats = struct {
      /// Counter nor a Gauge, so the summed series below never include it.
      zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
  
--    // 86 words (43 scalar counter/gauge fields, the histogram's 18 counter
-+    // 87 words (44 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
+-    // 87 words (43 scalar counter/gauge fields, the histogram's 18 counter
++    // 88 words (44 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
      // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
      // move refusal reasons, #182 adding `cell_flows` to both and `budget`
-     // to moves) plus the two
+     // to moves, #173 adding `recovery` to moves) plus the two
      // directional ledgers. Keep both
      // builds on whole cache lines; the size tests below guard the count.
--    _pad: [(64 - ((86 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
-+    _pad: [(64 - ((87 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+-    _pad: [(64 - ((87 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
++    _pad: [(64 - ((88 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
  
      pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
          return &self.udp_work[@backingInt(direction)];
-@@ -923,10 +926,12 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
+@@ -935,10 +938,12 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
                      .eligible => !seen or out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
                          name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(eligible_at.isSet(base[gi] + i)),
                      }),
@@ -198,10 +198,10 @@ index fbbcd3f..2cfc942 100644
                      .age => result == .none or out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
                          name, lst, i, now -| ev.result_ms.load(.monotonic),
 diff --git a/src/plan.zig b/src/plan.zig
-index a997d50..317726e 100644
+index e4075e7..0886512 100644
 --- a/src/plan.zig
 +++ b/src/plan.zig
-@@ -311,6 +311,7 @@ pub const Plan = struct {
+@@ -349,6 +349,7 @@ pub const Plan = struct {
                  // checker's threshold, and only where the checker runs.
                  .passive_fail = if (l.health.enabled) l.health.fall else 0,
                  .fresh_bound_ms = upstream.freshnessBoundMs(l.health),
@@ -209,11 +209,25 @@ index a997d50..317726e 100644
              };
              g.setLabel(l);
              g.policy = pol;
+diff --git a/src/recovery.zig b/src/recovery.zig
+index 046a263..8d2af5a 100644
+--- a/src/recovery.zig
++++ b/src/recovery.zig
+@@ -97,7 +97,8 @@ pub const SQ_ENTRIES = 5;
+ /// Whether this build has something that moves a flow, and so a use for
+ /// reservations. The plan refuses `min_moves` without it. The movement test
+ /// adapter (#172) sets it with the caller it adds; the product has neither.
+-pub const moves_flows = false;
++/// This tree is that adapter's.
++pub const moves_flows = true;
+ 
+ /// Why a reservation is not whole.
+ pub const Shortage = enum(u8) {
 diff --git a/src/udp.zig b/src/udp.zig
-index ed3c1ac..9a96805 100644
+index 7cfa729..082520f 100644
 --- a/src/udp.zig
 +++ b/src/udp.zig
-@@ -325,7 +325,13 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
+@@ -331,7 +331,13 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
      }
      const len = total - payload_off;
  
@@ -228,7 +242,7 @@ index ed3c1ac..9a96805 100644
      if (found) |idx| {
          if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
      }
-@@ -702,6 +708,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
+@@ -787,6 +793,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
              // ECONNREFUSED on a connected UDP socket means an ICMP port
              // unreachable came back: the backend is not listening.
              .CONNREFUSED => {
@@ -237,10 +251,10 @@ index ed3c1ac..9a96805 100644
                  closeSession(w, si);
              },
 diff --git a/src/upstream.zig b/src/upstream.zig
-index eebf3b8..8809594 100644
+index 1d0cef0..5c62726 100644
 --- a/src/upstream.zig
 +++ b/src/upstream.zig
-@@ -283,6 +283,8 @@ pub const Group = struct {
+@@ -292,6 +292,8 @@ pub const Group = struct {
      evidence: []Evidence = &.{},
      /// `freshnessBoundMs` of the listener's health settings.
      fresh_bound_ms: u64 = 0,
@@ -249,7 +263,7 @@ index eebf3b8..8809594 100644
      /// `proto/address` of the listener, for the log and metrics.
      label_buf: [72]u8 = @splat(0),
      label_len: u8 = 0,
-@@ -697,6 +699,14 @@ pub const Selector = struct {
+@@ -713,6 +715,14 @@ pub const Selector = struct {
          return null;
      }
  
