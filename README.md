@@ -459,7 +459,9 @@ Two independent mechanisms, both necessary:
   buffer free gives the oldest parked receive one turn. New arrivals queue
   behind earlier waiters in both cases, so a few returned buffers are not
   stranded behind held ones that may never come back (#143, #183). With no
-  buffer free, nothing is submitted.
+  buffer free, nothing is submitted. A turn is taken only once the ring has
+  room for it: while the ring refuses, every waiter keeps its place, and the
+  next iteration, at most a few milliseconds later, tries again.
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.

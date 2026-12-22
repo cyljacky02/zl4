@@ -17,7 +17,9 @@
 //!   otherwise. The held buffers may never come back, so the bulk wake
 //!   alone could strand a receive with buffers free. A newly due receive
 //!   queues behind earlier waiters even with headroom. Zero credit gives
-//!   no turn, so nothing is submitted into a dry ring (#28).
+//!   no turn, so nothing is submitted into a dry ring (#28). Nor does a
+//!   submission queue that refuses: the worker finds room before it takes a
+//!   turn, so every waiter keeps its place until the queue drains (#183).
 //! - A retired arm (its listener drains, its connection or session closes)
 //!   is never due again. Retiring one in flight owes a cancel.
 //!
@@ -172,7 +174,9 @@ pub const Parked = struct {
 
     /// With `available` buffers free, the oldest waiter's turn: it leaves the
     /// queue due, and `admit` lets it past the queue until `endTurn`. With
-    /// none free, or nobody waiting, no turn. One receive per turn: the work
+    /// none free, or nobody waiting, no turn. It does not come back to the
+    /// head, so the caller makes sure first that its submission cannot be
+    /// refused for want of a submission entry. One receive per turn: the work
     /// a turn admits is what that one receive takes of `available`.
     pub fn turn(self: *Parked, host: anytype, available: u32) ?Node {
         if (available == 0 or self.head == NIL) return null;
@@ -187,8 +191,8 @@ pub const Parked = struct {
         return node;
     }
 
-    /// The worker has submitted the turn's receive, or could not: the turn is
-    /// spent either way.
+    /// The worker has submitted the turn's receive, or its relay did not want
+    /// it (a paused direction): the turn is spent either way.
     pub fn endTurn(self: *Parked) void {
         self.granted = NIL;
     }
@@ -455,8 +459,8 @@ test "retiring a waiter at the head, middle or tail leaves the queue whole and i
     try testing.expectEqual(Parked.Admission.submit, parked.admit(&arms, 7, 1));
 }
 
-// A turn the worker could not use (a paused TCP direction is not submitted,
-// a full ring refuses) is spent: the next due receive is not mistaken for it.
+// A turn the worker could not use (a paused TCP direction is not submitted)
+// is spent: the next due receive is not mistaken for it.
 test "an unused turn does not let a later receive past the queue" {
     var arms: TestArms = .{};
     var parked: Parked = .{};
@@ -466,7 +470,7 @@ test "an unused turn does not let a later receive past the queue" {
     try testing.expectEqual(Parked.Admission.queued, parked.admit(&arms, 3, 2));
     var order: [8]Node = undefined;
     try testing.expectEqualSlices(Node, &.{ 2, 3 }, try turns(&arms, &parked, 2, &order));
-    // Arm 1 kept its turn's state: due, so the worker's own retry submits it.
+    // Arm 1 kept its turn's state: due, for when its relay wants it again.
     try testing.expect(arms.armOf(1).due());
 }
 

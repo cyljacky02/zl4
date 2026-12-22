@@ -1007,8 +1007,8 @@ pub const Worker = struct {
     /// Whether the lap may wait for a completion, however long one takes. Not
     /// while the ring has refused something the worker still needs: a control
     /// (there may be no timeout or wake read among the entries it holds), work
-    /// marked for `retryRefused`, or the no-op that carries the parked
-    /// receives' turns on (`publishBuffers`). Nothing else need complete,
+    /// marked for `retryRefused`, or a parked receive's turn or the no-op that
+    /// carries the turns on (`publishBuffers`). Nothing else need complete,
     /// so waiting on would make the tick the only way back.
     fn mayWait(self: *const Worker) bool {
         if (!self.tick_armed or (!self.wake_armed and !self.draining)) return false;
@@ -1302,22 +1302,29 @@ pub const Worker = struct {
     }
 
     /// Publish once, then attempt a bounded FIFO batch, or just one below
-    /// an eighth free. A paused or refused arm also spends its turn. Idle
-    /// receives may never complete, so continue on a counted no-op while
-    /// credit and waiters remain. No credit means neither receives nor a
-    /// continuation: submitting into a dry arena would spin on ENOBUFS.
+    /// an eighth free. A turn is taken only once the ring has room for its
+    /// receive, so a refusal leaves every waiter in its place, the oldest at
+    /// the head, for the next lap. An arm its relay does not want submitted
+    /// (a paused direction) still spends its turn. Idle receives may never
+    /// complete, so continue on a counted no-op while credit and waiters
+    /// remain. No credit means neither receives nor a continuation:
+    /// submitting into a dry arena would spin on ENOBUFS.
     pub fn publishBuffers(self: *Worker) void {
         _ = self.br.flush();
         if (!self.parked.waiting()) return;
         const available = self.br.available();
         if (available == 0) return;
         for (0..rearm.Parked.budget(available, self.br.count)) |_| {
-            const node = self.parked.turn(self, available) orelse return;
+            if (!self.parked.waiting()) return;
+            // Refused, here or for the no-op below: `mayWait` keeps the next
+            // lap at most a millisecond away.
+            if (!self.ensureSqRoom(1)) return;
+            const node = self.parked.turn(self, available).?;
             self.submitArm(node);
             self.parked.endTurn();
         }
         if (!self.parked.waiting() or self.turn_armed) return;
-        const s = self.sqe() orelse return; // mayWait keeps the next lap live.
+        const s = self.sqe() orelse return;
         s.prep_nop();
         s.user_data = (UD{ .op = .turn }).pack();
         self.turn_armed = true;
@@ -3070,10 +3077,17 @@ const Fixture = struct {
     /// IORING_SETUP_R_DISABLED every submit fails until the ring is enabled,
     /// so `reserve` finds no room even after submitting: a ring that refuses.
     fn ringRefuses(fx: *Fixture) void {
-        while (fx.w.ring.get_sqe()) |s| {
+        fx.ringRefusesAfter(0);
+    }
+
+    /// The same, with room left for `n` entries before it refuses.
+    fn ringRefusesAfter(fx: *Fixture, n: u32) void {
+        const entries: u32 = @intCast(fx.w.ring.sq.sqes.len);
+        while (entries - fx.w.ring.sq_ready() > n) {
+            const s = fx.w.ring.get_sqe() catch unreachable;
             s.prep_nop();
             s.user_data = (UD{ .op = .ignore }).pack();
-        } else |_| {}
+        }
     }
 
     /// Enable the ring: the next reservation submits the fillers and finds room.
@@ -4103,6 +4117,109 @@ fn parkedSessions(fx: *Fixture, comptime n: usize) ![n]UD {
     return recvs;
 }
 
+/// The next receive in `it`, whatever fillers and no-ops stand before it.
+fn nextReceive(it: *Queued) ?UD {
+    while (it.next()) |s| if (s.opcode == .RECV) return UD.unpack(s.user_data);
+    return null;
+}
+
+// #183. A turn spent on a ring that refuses took its waiter off the queue
+// with nothing submitted, and each lap of a refusal spent another one: the
+// tick was then the only way back for all of them. The refusal can fall on
+// any turn of a batch, or after the last.
+test "a ring that refuses at any turn of a batch leaves the waiters it did not seat in their places" {
+    inline for (0..5) |room| try Fixture.inChild(.{
+        .proto = .udp,
+        .ring_flags = linux.IORING_SETUP_R_DISABLED,
+        .sessions = 4,
+    }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.cfg.tick_ms = 60_000;
+            const recvs = try parkedSessions(fx, 4);
+            fx.ringRefusesAfter(room);
+            for (0..64) |i| w.br.release(@intCast(i));
+
+            // Laps of a refusal: the first seats what has room, and none
+            // after it spends a turn or submits anything.
+            var it = queuedEntries(w);
+            for (0..3) |_| w.finishLap();
+            for (recvs[0..room]) |recv| try std.testing.expectEqual(recv, nextReceive(&it).?);
+            try std.testing.expect(nextReceive(&it) == null);
+            for (recvs[room..]) |recv|
+                try std.testing.expectEqual(rearm.State.short_of_buffers, w.sessions.at(recv.idx).arm.state);
+            // One refused enter a lap, however many wait.
+            try std.testing.expectEqual(@as(u64, if (room < 4) 3 else 0), fx.stats.sq_full.get());
+            w.tick_armed = true;
+            w.wake_armed = true;
+            try std.testing.expectEqual(room == 4, w.mayWait());
+
+            try fx.ringAccepts();
+            w.finishLap();
+            for (recvs[room..]) |recv| try std.testing.expectEqual(recv, nextReceive(&it).?);
+            w.finishLap();
+            try std.testing.expect(nextReceive(&it) == null);
+            for (recvs) |recv| try std.testing.expectEqual(@as(u16, 1), w.sessions.at(recv.idx).refs);
+            try std.testing.expect(w.mayWait());
+        }
+    }.scenario);
+}
+
+// One buffer back gives one turn a lap, carried on by a no-op. Refused, the
+// no-op is not what is lost either: the next lap gives the next turn.
+test "a refused continuation after a turn leaves the next waiter the next lap's turn" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED, .sessions = 3 }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const recvs = try parkedSessions(fx, 3);
+            w.tick_armed = true;
+            w.wake_armed = true;
+            try std.testing.expect(w.mayWait());
+            fx.ringRefusesAfter(1);
+            w.br.release(0);
+            var it = queuedEntries(w);
+            for (0..3) |_| w.finishLap();
+            try std.testing.expectEqual(recvs[0], nextReceive(&it).?);
+            try std.testing.expect(nextReceive(&it) == null);
+            try std.testing.expect(!w.turn_armed and !w.mayWait());
+
+            try fx.ringAccepts();
+            w.finishLap();
+            try std.testing.expectEqual(recvs[1], nextReceive(&it).?);
+            try std.testing.expect(nextReceive(&it) == null);
+            // The no-op is out now: its completion, not a timer, brings the
+            // last turn.
+            try std.testing.expect(w.turn_armed and w.mayWait());
+            w.dispatch(posted(.{ .op = .turn }, 0, 0));
+            w.finishLap();
+            try std.testing.expectEqual(recvs[2], nextReceive(&it).?);
+        }
+    }.scenario);
+}
+
+// The waiter at the head closes while the ring refuses its turn: it leaves
+// the queue, nothing submits its receive, and the next one is the head.
+test "a waiter retired while the ring refuses its turn is not submitted, and the next takes its place" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED, .sessions = 3 }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const recvs = try parkedSessions(fx, 3);
+            fx.ringRefuses();
+            for (0..64) |i| w.br.release(@intCast(i));
+            w.finishLap();
+            try std.testing.expect(!w.parked.retire(w, Worker.sessionArm(recvs[0].idx)));
+            w.finishLap();
+            var it: Queued = .{ .w = w, .at = w.ring.sq.sqe_tail };
+            try fx.ringAccepts();
+            w.finishLap();
+            try std.testing.expectEqual(recvs[1], nextReceive(&it).?);
+            try std.testing.expectEqual(recvs[2], nextReceive(&it).?);
+            try std.testing.expect(nextReceive(&it) == null);
+            try std.testing.expectEqual(rearm.State.retired, w.sessions.at(recvs[0].idx).arm.state);
+        }
+    }.scenario);
+}
+
 // A listener names no object to mark, so its refused arm was left to the
 // tick alone.
 test "a listener's accept or receive the ring refuses is armed again on the next lap, without a tick" {
@@ -4182,10 +4299,10 @@ test "a wait while a turn or a retry is owed ends within a millisecond or so, an
 }
 
 // #125/#129/#183: returned buffers give a parked return receive a turn even
-// without an idle deadline, below the bulk wake too. If that turn's
-// submission is refused, the next lap must recover that same Arm, not leave it
-// stranded or resurrect a retired neighbor.
-test "a timeout-zero UDP turn refused by the ring queues one return receive on the next lap" {
+// without an idle deadline, below the bulk wake too. A ring that refuses the
+// turn leaves the receive its place, and the next lap with room submits it
+// once; a retired neighbor is not resurrected.
+test "a timeout-zero UDP turn refused by the ring keeps its place and queues one return receive on the next lap" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUdpHeadroomWakeRetries);
 }
 
@@ -4225,15 +4342,14 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
 
     fx.ringRefuses();
     const refused_before = fx.stats.sq_full.get();
-    // One back, below the bulk wake of eight. This must traverse
-    // publishBuffers -> receiveDue -> submitFor: the turn removes the parked
-    // node, but the disabled/full SQ refuses its receive.
+    // One back, below the bulk wake of eight: a turn is due, and the full
+    // SQ has no room for its receive.
     w.br.release(0);
     w.publishBuffers();
     try std.testing.expectEqual(refused_before + 1, fx.stats.sq_full.get());
-    try std.testing.expectEqual(rearm.State.unarmed, s.arm.state);
-    try std.testing.expectEqual(rearm.NIL, w.parked.head);
-    try std.testing.expect(s.refused and w.retry_due);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, s.arm.state);
+    try std.testing.expectEqual(Worker.sessionArm(si), w.parked.head);
+    try std.testing.expect(!s.refused and !w.retry_due and !w.mayWait());
     try std.testing.expectEqual(@as(u16, 0), s.refs);
     try std.testing.expect(queuedFor(w, recv) == null);
     try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
