@@ -83,7 +83,9 @@ pub const UdpRefusals = struct {
 /// broken down by UdpMoveRefusal as `admission` is by UdpRefusal (#172).
 /// `budget`: an enforced cell's flow, listener, cell or reserve budget bound
 /// (#182); broken down by cell, scope and kind in `zl4_cell_shed`.
-pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, move, budget };
+/// `early`: `down` only. It was on the flow's upstream socket before the
+/// flow's first request was sent, so it is no reply (`udp.ask`).
+pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, move, budget, early };
 
 /// Why the replacement binding a move asked for was not had (#172): the
 /// reasons a new flow is refused for (`UdpRefusal`, same meanings), and three

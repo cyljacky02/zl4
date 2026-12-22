@@ -48,9 +48,10 @@ Cases:
                       (counted as sockets, not calls); each upstream adjustment is named
                       once per run however many flows; SIGTERM exits 0.
                       Control: `nodelay` (default on) and `keepalive on` are
-                      asked on every TCP flow's upstream socket and the
-                      kernel takes them, so no line names them and no
-                      `[error]` line is written.
+                      asked on every TCP flow's upstream socket, and so is
+                      IP_LOCAL_PORT_RANGE as 1 to 65535; the kernel takes
+                      them, so no line names them and no `[error]` line is
+                      written.
   upstream_refused    `log err`, in-range `rcvbuf`/`sndbuf`/`notsent_lowat`
                       and `keepalive on` on a TCP listener; after startup
                       every setsockopt is refused (strace inject, counted per
@@ -59,8 +60,8 @@ Cases:
                       marker and no other call is refused, every flow but
                       the first is refused every option (counted as sockets),
                       every flow still relays, and each refused upstream kernel option
-                      (the three knobs, TCP_NODELAY, SO_KEEPALIVE and the
-                      three keepalive timers) is named once, with its errno,
+                      (the three knobs, TCP_NODELAY, SO_KEEPALIVE, the three
+                      keepalive timers and IP_LOCAL_PORT_RANGE) is named once, with its errno,
                       not per flow, and as not applied: no line says or
                       implies any part took effect; no `[error]` line is
                       written.
@@ -901,11 +902,12 @@ def udp_trip(tag, timeout=1.0):
 
 # The best-effort options zl4 asks on each TCP flow's upstream socket, with
 # what `nodelay on` and `keepalive on` ask (the keepalive timers' defaults).
-UPSTREAM_OPTS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT', 'TCP_NODELAY', 'SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT')
+# IP_LOCAL_PORT_RANGE is asked whatever the settings: 1 to 65535.
+UPSTREAM_OPTS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT', 'TCP_NODELAY', 'SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT', 'IP_LOCAL_PORT_RANGE')
 FLOW_ASKS = dict(TCP_NODELAY=1, SO_KEEPALIVE=1, TCP_KEEPIDLE=60, TCP_KEEPINTVL=10, TCP_KEEPCNT=3)
 KNOBS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT')
 # `strace -f -y`: `<tid> setsockopt(<fd><socket:[<inode>]>, <level>, <opt>, [<v>], 4) = <rc>[ <errno> (...)][ (INJECTED)]`
-SETSOCKOPT = re.compile(r'^(\d+) +setsockopt\(\d+<[^>]*\[(\d+)\]>, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (\w+), \[(-?\d+)\], 4\) = (-?\d+)(.*)$')
+SETSOCKOPT = re.compile(r'^(\d+) +setsockopt\(\d+<[^>]*\[(\d+)\]>, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP|SOL_IP|IPPROTO_IP), (\w+), \[(-?\w+)(?: /\*[^*]*\*/)?\], 4\) = (-?\d+)(.*)$')
 
 
 def setsockopts(path):
@@ -921,7 +923,7 @@ def setsockopts(path):
         assert m, f'unparsed strace line: {line[:160]}'
         tid = int(m.group(1))
         per_tid[tid] = per_tid.get(tid, 0) + 1
-        calls.append(dict(tid=tid, sock=m.group(2), opt=m.group(3), val=int(m.group(4)), rc=int(m.group(5)),
+        calls.append(dict(tid=tid, sock=m.group(2), opt=m.group(3), val=int(m.group(4), 0), rc=int(m.group(5)),
                           injected='(INJECTED)' in m.group(6), nth=per_tid[tid]))
     return calls
 
@@ -1006,6 +1008,8 @@ def case_upstream_tuning(exe, root):
                   and all('3221225472` adjusted' in l and '2147483647' in l for l in upstream),
                   flow_options_taken=all(obs['flow_asked'][o] == [v] for o, v in FLOW_ASKS.items()) and not obs['flow_refused']
                   and all(sum(1 for k in roles['tcp_flow'] if o in socks[k]) == len(roles['tcp_flow']) for o in FLOW_ASKS),
+                  every_port_searched=all(c['rc'] == 0 for c in calls if c['opt'] == 'IP_LOCAL_PORT_RANGE')
+                  and all((socks[k].get('IP_LOCAL_PORT_RANGE') == [0xffff0001]) == (r == 'tcp_flow') for k, r in role.items()),
                   no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks

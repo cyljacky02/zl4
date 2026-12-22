@@ -1319,7 +1319,7 @@ FLOW_REASONS = ('cell_flows', 'connect', 'descriptors', 'draining', 'memory', 'n
 OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped', 'zl4_udp_moves_failed')
                  + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'short', 'socket'))
                  + _each('zl4_udp_receive_errors', 'reason', ('buffers', 'interrupted', 'refused', 'socket'))
-                 + _each('zl4_udp_rejected', 'reason', ('admission', 'backlog', 'budget', 'closing', 'malformed', 'move', 'oversized', 'submission'))
+                 + _each('zl4_udp_rejected', 'reason', ('admission', 'backlog', 'budget', 'closing', 'early', 'malformed', 'move', 'oversized', 'submission'))
                  + _each('zl4_udp_flows_refused', 'reason', FLOW_REASONS, None)
                  + _each('zl4_udp_moves_refused', 'reason', FLOW_REASONS + ('budget', 'buffers', 'submission'), None)
                  + tuple(f'zl4_udp_kernel_drop_sample_errors{{direction="{d}"}}' for d in ('down', 'up')))

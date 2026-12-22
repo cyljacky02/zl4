@@ -123,6 +123,14 @@ pub fn nowMs() u64 {
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
+/// Monotonic nanoseconds, the precise clock: a vDSO read too, but one that
+/// reads the counter. For timing one call, not for deadlines.
+pub fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
+}
+
 pub fn sleepMs(ms: u64) void {
     var req: linux.timespec = .{
         .sec = @intCast(ms / 1000),
@@ -765,9 +773,12 @@ pub fn connectStream(fd: fd_t, addr: Addr) Error!bool {
 }
 
 pub const DatagramConnectError = error{
-    /// The kernel had no local source for the socket: no free port in the
-    /// automatic range (EAGAIN from the implicit bind) or no usable source
-    /// address (EADDRNOTAVAIL). A local shortage, not the peer's failure.
+    /// The kernel had no local source for the socket. A local shortage, not
+    /// the peer's failure. No free port in the automatic range: EAGAIN from
+    /// the implicit bind, which looks at no address, so it holds for every
+    /// destination and only after a search of the whole range (port_search.zig).
+    PortsUnavailable,
+    /// No usable source address for this destination (EADDRNOTAVAIL).
     SourceUnavailable,
     MemoryUnavailable,
     DescriptorsUnavailable,
@@ -785,7 +796,8 @@ pub fn connectDatagram(fd: fd_t, addr: Addr) DatagramConnectError!void {
     const rc = linux.connect(fd, @ptrCast(&ss), len);
     return switch (linux.errno(rc)) {
         .SUCCESS => {},
-        .AGAIN, .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
+        .AGAIN => error.PortsUnavailable,
+        .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
         .NOMEM, .NOBUFS => error.MemoryUnavailable,
         .MFILE, .NFILE => error.DescriptorsUnavailable,
         else => fail("connect", rc),
@@ -842,8 +854,9 @@ pub const ListenOpts = struct {
 ///
 /// Two kinds of option (#177; ADR-0027 §5, #166). A required one decides
 /// which traffic the socket takes or whether it can share its port: the reuse
-/// options, dual-stack on IPv6 (the run plan's endpoint checks rely on it),
-/// `freebind`, `transparent` and wildcard UDP's packet info (#186). The
+/// options (SO_REUSEADDR on TCP only), dual-stack on IPv6 (the run plan's
+/// endpoint checks rely on it), `freebind`, `transparent` and wildcard UDP's
+/// packet info (#186). The
 /// kernel refusing one refuses the socket, with a line naming the socket, the
 /// option and the errno. The rest are named best-effort tuning: buffer sizes,
 /// `nodelay`, `defer_accept`, `fastopen` and `notsent_lowat`. A refused one is
@@ -863,7 +876,12 @@ pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     const fd: fd_t = @intCast(rc);
     errdefer closeFd(fd);
 
-    try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
+    // TCP alone, so that a start does not wait out connections in TIME_WAIT;
+    // no other socket can bind a port that is listened on. On a UDP port it
+    // would let any local user bind beside us with the same option, and the
+    // kernel then gives the newcomer every datagram. SO_REUSEPORT is what the
+    // workers' sockets share a port by, and only with their own user.
+    if (opts.stream) try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
     if (opts.reuseport) try at.require(fd, SOL_SOCKET, SO_REUSEPORT, "SO_REUSEPORT", ": each worker's socket joins one group on this port");
     if (addr.family == Addr.AF_INET6) {
         var v6only: i32 = 0;
@@ -958,8 +976,9 @@ fn tuningInt(value: u32) i32 {
 
 /// The best-effort options upstream sockets take from their listener (#178),
 /// one per kernel option: `nodelay on` asks TCP_NODELAY, `keepalive on` asks
-/// SO_KEEPALIVE and the three keepalive timers.
-const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt };
+/// SO_KEEPALIVE and the three keepalive timers. `port_range` is no setting:
+/// every TCP upstream socket asks it (`searchEveryPort`).
+const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt, port_range };
 
 /// Whether this run has named an upstream knob's adjustment or refusal.
 const UpstreamSaid = struct {
@@ -1002,12 +1021,40 @@ fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: Upstrea
             .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` timer not applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows go on without this timer setting (best-effort tuning; named once per run)", .{
                 v, errnoName(e), @backingInt(e),
             }),
+            .port_range => comptime unreachable, // searchEveryPort
         };
         return;
     }
     if (value > std.math.maxInt(i32) and firstTime(&said.adjusted))
         deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} is asked; the kernel may limit it further (best-effort tuning; named once per run)", .{
             value, v,
+        });
+}
+
+/// IP_LOCAL_PORT_RANGE, uapi/linux/in.h (Linux 6.3): the low port in the low
+/// half, the high port in the high half. An IPv6 socket takes it too, at
+/// IPPROTO_IP.
+const IP_LOCAL_PORT_RANGE: u32 = 51;
+const EVERY_PORT: u32 = 65535 << 16 | 1;
+
+/// Have a TCP socket's connect look for its source port among all of them at
+/// once. By default the kernel tries every port of one parity before the
+/// first of the other, so once more than half the range has a connection to
+/// one backend, each further connect to it first walks the full half: 0.3 to
+/// 0.6 ms at 14,500 connections on a range of 28,232, against 5 us, inside
+/// the worker's own io_uring_enter, and every flow the worker has waits.
+/// A socket with a range of its own is searched port by port from a random
+/// start instead, whatever that range is. The kernel ignores an end outside
+/// the namespace's `ip_local_port_range`, so 1 to 65535 leaves that range in
+/// force, as it is at each connect. Best-effort: a refusal is named once and
+/// costs time only. What is lost is the parity itself, which the kernel keeps
+/// free for programs that bind port 0.
+fn searchEveryPort(fd: fd_t) void {
+    var v = EVERY_PORT;
+    const e = linux.errno(linux.setsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&v), @sizeOf(u32)));
+    if (e != .SUCCESS and firstTime(&upstream_said[@backingInt(UpstreamKnob.port_range)].refused))
+        deviation("upstream sockets: the search of every source port at once not applied: setsockopt IP_LOCAL_PORT_RANGE refused with {s} (errno {d}); a connect takes longer once half the port range is in use towards its backend (best-effort tuning; named once per run)", .{
+            errnoName(e), @backingInt(e),
         });
 }
 
@@ -1028,6 +1075,7 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     const fd = try socket(family, stype, 0);
     errdefer closeFd(fd);
     if (stream) {
+        searchEveryPort(fd);
         if (opts.nodelay) upstreamTune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, .nodelay, "TCP_NODELAY");
         if (opts.keepalive) {
             upstreamTune(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1, .keepalive, "SO_KEEPALIVE");
@@ -1177,6 +1225,30 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "a TCP upstream socket has its source port searched among all of them, a UDP one as the kernel likes" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    for ([_]u16{ Addr.AF_INET, Addr.AF_INET6 }) |family| for ([_]bool{ true, false }) |stream| {
+        const fd = try makeUpstreamSocket(family, stream, .{});
+        defer closeFd(fd);
+        var range: u32 = undefined;
+        var len: linux.socklen_t = @sizeOf(u32);
+        try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.getsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&range), &len)));
+        try std.testing.expectEqual(@as(u32, if (stream) 0xffff0001 else 0), range);
+    };
+}
+
+test "no socket can bind a UDP listener's port by asking for SO_REUSEADDR" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const listener = try makeListener(try Addr.parse("127.0.0.1:0"), .{ .stream = false });
+    defer closeFd(listener);
+    const other = try socket(Addr.AF_INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer closeFd(other);
+    try setOpt(other, SOL_SOCKET, SO_REUSEADDR, 1);
+    var ss: posix.sockaddr.storage = undefined;
+    const len = (try localAddr(listener)).toSockaddr(&ss);
+    try std.testing.expectEqual(E.ADDRINUSE, linux.errno(linux.bind(other, @ptrCast(&ss), len)));
 }
 
 test "an address is read from kernel form at any offset, aligned or not" {

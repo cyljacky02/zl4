@@ -83,7 +83,7 @@ def check(m, direction, received, queued, completed, failures=None, **rejected):
     expect(m, key('local_completed', direction), completed)
     for name in ('pending', 'deferred'):
         expect(m, key(name, direction), 0)
-    for reason in ('oversized', 'admission', 'malformed', 'backlog', 'closing', 'submission'):
+    for reason in ('oversized', 'admission', 'malformed', 'backlog', 'closing', 'submission', 'early'):
         expect(m, key('rejected', direction, reason), rejected.get(reason, 0))
     require(received == queued + sum(rejected.values()), 'unbalanced intake')
     failures = failures or {}

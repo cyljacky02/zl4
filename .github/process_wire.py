@@ -207,6 +207,7 @@ SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_stat
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
+    udp_admission_pressure udp_early_datagram udp_port_stranger
     udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked cell_budget credit udp_retention'''
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
@@ -307,6 +308,11 @@ SUITES = {
                                       rows='small-retry-first small-fresh-first actual-retry-first actual-fresh-first',
                                       own='order width',
                                       minutes=15),
+    'udp_admission_pressure': runner('udp_admission_pressure.sh', '''held_small held_actual own_actual split_actual
+        workers2_actual churn_small churn_actual churn_block_actual tcp_half_actual tcp_held_actual tcp_conns_actual
+        control contended''', minutes=15),
+    'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry at_once'),
+    'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),

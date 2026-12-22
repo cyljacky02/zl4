@@ -518,6 +518,10 @@ pub const Selector = struct {
     weights: []u16 = &.{},
     /// Smooth weighted round-robin credits, indexed like `group.servers`.
     credits: []i32 = &.{},
+    /// Servers this worker's last TCP connect to found no source port for
+    /// (port_search.zig), indexed like `group.servers`. Not health: it says
+    /// nothing about the server, and `pick` does not look at it.
+    portless: []bool = &.{},
     total_weight: u32 = 0,
     uniform: bool = true,
 
@@ -530,7 +534,7 @@ pub const Selector = struct {
     pub fn init(self: *Selector, group: *Group) !void {
         const n = group.servers.len;
         const table_len: usize = if (group.balance == .hash) TABLE_SIZE else 0;
-        const bytes = 4 * (std.mem.alignForward(usize, n * @sizeOf(u16), 8)) + std.mem.alignForward(usize, n * @sizeOf(i32), 8) + table_len * @sizeOf(u16) + 64;
+        const bytes = 4 * (std.mem.alignForward(usize, n * @sizeOf(u16), 8)) + std.mem.alignForward(usize, n * @sizeOf(i32), 8) + table_len * @sizeOf(u16) + n * @sizeOf(bool) + 64;
         self.mem = try sys.mapAnon(bytes);
 
         var p: usize = 0;
@@ -551,7 +555,10 @@ pub const Selector = struct {
         if (table_len > 0) {
             const table_ptr: [*]u16 = @ptrCast(@alignCast(self.mem.ptr + p));
             self.table = table_ptr[0..table_len];
+            p += table_len * @sizeOf(u16);
         }
+        // Mapped zeroed: every server starts false.
+        self.portless = @as([*]bool, @ptrCast(self.mem.ptr + p))[0..n];
         self.version = 0;
         self.refresh();
     }

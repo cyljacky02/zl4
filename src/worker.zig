@@ -19,6 +19,7 @@ const tcp = @import("tcp.zig");
 const send_pipeline = @import("send_pipeline.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
+const port_search = @import("port_search.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 const budget = @import("budget.zig");
@@ -46,6 +47,9 @@ pub const Op = enum(u6) {
     udp_recv_up,
     udp_send_up,
     udp_send_cli,
+    /// What was on a UDP flow's upstream socket right before its first
+    /// request (`udp.ask`).
+    udp_before_ask,
     udp_close,
     evidence_cancel,
     /// An ASYNC_CANCEL. Its completion ends only itself, never its target.
@@ -321,6 +325,11 @@ pub const Worker = struct {
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
+    /// What searches for a source port have cost this worker, IPv4's and
+    /// IPv6's apart: whether a new UDP flow may ask for one (port_search.zig).
+    port_searches: [2]port_search.Searches = @splat(.{}),
+    /// The same for TCP connects, whose search the ring makes.
+    connect_searches: port_search.Connects = .{},
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,
@@ -868,6 +877,18 @@ pub const Worker = struct {
         obj.refs += 1;
     }
 
+    /// Two submissions naming `obj`, one right behind the other in the ring:
+    /// from one reservation, so no submit can fall between them and leave
+    /// the kernel to run the second a lap later. Both or neither.
+    pub fn submitPairFor(self: *Worker, obj: anytype, uds: [2]UD, ops: [2]linux.io_uring_sqe) bool {
+        const pair = self.reserve(2) orelse {
+            self.markRefused(obj);
+            return false;
+        };
+        for (pair, uds, ops) |s, ud, op| fillNaming(s, obj, ud, op);
+        return true;
+    }
+
     /// Close `fd` asynchronously, as a submission naming `obj`. False when
     /// the ring refused: the descriptor is still the caller's, and the next
     /// lap asks again. It is never closed synchronously instead, because
@@ -1408,7 +1429,7 @@ pub const Worker = struct {
             .wake => self.onWake(cqe),
             .accept => self.onAccept(ud, cqe),
             .tcp_connect, .tcp_recv, .tcp_send, .tcp_close => tcp.dispatch(self, ud, cqe),
-            .udp_recv_listen, .udp_recv_up, .udp_send_up, .udp_send_cli, .udp_close => udp.dispatch(self, ud, cqe),
+            .udp_recv_listen, .udp_recv_up, .udp_send_up, .udp_send_cli, .udp_before_ask, .udp_close => udp.dispatch(self, ud, cqe),
         }
     }
 
@@ -3378,8 +3399,8 @@ test "a session is freed once every submission naming it has completed, and not 
 fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     const w = &fx.w;
 
-    // A client's first datagram opens a session: its return receive and the
-    // datagram's send both name it.
+    // A client's first datagram opens a session: its return receive, the
+    // datagram's send and the look right before it all name it.
     const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
     const n = datagram(w, 0, client, "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
@@ -3387,8 +3408,11 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     const s = w.sessions.at(0);
     const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
     const send = UD{ .op = .udp_send_up, .idx = 0, .gen = s.gen, .aux = 0 };
-    try std.testing.expectEqual(recv.pack(), queued(w, 1).user_data);
+    const look = UD{ .op = .udp_before_ask, .idx = 0, .gen = s.gen };
+    try std.testing.expectEqual(recv.pack(), queued(w, 2).user_data);
+    try std.testing.expectEqual(look.pack(), queued(w, 1).user_data);
     try std.testing.expectEqual(send.pack(), queued(w, 0).user_data);
+    s.asked = true; // an earlier request of the flow has been sent
     // Even queued entries can become real I/O at a later reservation. The
     // child's process exit retains and reclaims the descriptor, not a defer.
     // The backend's reply goes back to the client, in a send that names the
@@ -3401,6 +3425,7 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     const close = UD{ .op = .udp_close, .idx = 0, .gen = s.gen };
     try std.testing.expectEqual(close.pack(), queued(w, 0).user_data);
     for ([_]linux.io_uring_cqe{
+        posted(look, negErrno(.AGAIN), 0),
         posted(send, 4, 0),
         posted(reply, 4, 0),
         posted(recv, negErrno(.CANCELED), 0),
@@ -3457,6 +3482,7 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), cell.held.get());
     try std.testing.expectEqual(@as(u32, 1), cell.pending.get());
     try std.testing.expectEqual(@as(u64, 4), cell.pendingBytes());
+    s.asked = true; // an earlier request of the flow has been sent
 
     // A reply takes the second buffer; a third would exceed max_buffers 2,
     // so it is shed whole: nothing queued, its buffer straight back.
@@ -3500,6 +3526,7 @@ fn budgetedSession(fx: *Fixture) !void {
     const close = UD{ .op = .udp_close, .idx = 0, .gen = s.gen };
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
     try std.testing.expectEqual(@as(u32, 3), cell.pending.get());
+    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 0, .gen = s.gen }, negErrno(.AGAIN), 0));
     w.dispatch(posted(send, 4, 0));
     try std.testing.expectEqual(@as(u32, 2), cell.pending.get());
     try std.testing.expectEqual(@as(u32, 1), cell.held.get());
@@ -3529,6 +3556,122 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
 }
 
+// What a refused flow costs in the kernel is the wire suite's to show
+// (udp_admission_pressure). Here: a flow refused without asking is counted as
+// one the kernel refused and holds nothing, and only its own address family's
+// searches refuse it.
+test "a new UDP flow is refused as source, once, while its own family's port searches are rested for" {
+    try Fixture.inChild(.{ .proto = .udp }, udpSearchRested);
+}
+
+fn udpSearchRested(fx: *Fixture) !void {
+    const w = &fx.w;
+    const now = sys.nowNs();
+    w.port_searches[1].asked(now, now + 8 * std.time.ns_per_ms, false);
+    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+
+    w.port_searches[0].asked(now, now + 8 * std.time.ns_per_ms, false);
+    const sqes = fx.stats.sqes.get();
+    const refused = datagram(w, 1, try sys.Addr.parse("127.0.0.1:4001"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(refused), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.source));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_source_unavailable.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.admission));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(sqes, fx.stats.sqes.get());
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 1), w.br.held); // the first flow's request
+}
+
+// What is on a flow's upstream socket before its first request is no reply.
+// The kernel's side of it, real strays against the real binary, is the wire
+// suite's (udp_early_datagram).
+test "a datagram received before a flow's first request was sent is dropped as early and ends the flow, and one after it is relayed" {
+    try Fixture.inChild(.{ .proto = .udp }, udpEarlyDatagram);
+}
+
+/// Open client `port`'s flow with a request in buffer `bid`: the return
+/// receive, the look and the request it queued, in that order.
+fn opensFlow(w: *Worker, port: u16, bid: u16) ![3]UD {
+    var client = try sys.Addr.parse("127.0.0.1:1");
+    client.port = port;
+    const n = datagram(w, bid, client, "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT)));
+    const out: [3]UD = .{ UD.unpack(queued(w, 2).user_data), UD.unpack(queued(w, 1).user_data), UD.unpack(queued(w, 0).user_data) };
+    for (out, [_]Op{ .udp_recv_up, .udp_before_ask, .udp_send_up }) |ud, op| try std.testing.expectEqual(op, ud.op);
+    // The look waits for nothing and takes no buffer.
+    const look = queued(w, 1);
+    try std.testing.expectEqual(linux.IORING_OP.RECV, look.opcode);
+    try std.testing.expectEqual(@as(u32, 0), look.len);
+    try std.testing.expectEqual(@as(u8, 0), look.flags & linux.IOSQE_BUFFER_SELECT);
+    try std.testing.expectEqual(@as(u32, linux.MSG.DONTWAIT | linux.MSG.TRUNC), look.rw_flags);
+    return out;
+}
+
+fn udpEarlyDatagram(fx: *Fixture) !void {
+    const w = &fx.w;
+    const down = fx.stats.udp(.down);
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+
+    // Before the request's completion, an empty one: dropped, and the flow
+    // with it, for what is behind it could be anything.
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(recv, 0, 0));
+    try std.testing.expectEqual(@as(u64, 1), down.rejected.get(.early));
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
+    w.dispatch(posted(look, 5, 0));
+    try std.testing.expectEqual(@as(u64, 1), down.rejected.get(.closing));
+    w.dispatch(posted(request, 4, 0));
+    try std.testing.expectEqual(@as(u64, 2), down.received.get());
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(i64, 0), down.pending.get());
+    try std.testing.expectEqual(@as(u32, 0), w.br.held);
+    w.dispatch(posted(.{ .op = .udp_close, .idx = recv.idx, .gen = recv.gen }, 0, 0));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+
+    // Only the look sees it: the receive found no buffer.
+    const recv2, const look2, const request2 = try opensFlow(w, 4000, 1);
+    w.dispatch(posted(recv2, negErrno(.NOBUFS), 0));
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_active.get());
+    w.dispatch(posted(look2, 5, 0));
+    try std.testing.expectEqual(@as(u64, 2), down.rejected.get(.early));
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
+    w.dispatch(posted(request2, 4, 0));
+
+    // Nothing there: what comes after the request is a reply, and the flow's
+    // next request goes without a look.
+    const recv3, const look3, const request3 = try opensFlow(w, 4001, 2);
+    w.dispatch(posted(look3, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request3, 4, 0));
+    w.dispatch(posted(recv3, 4, F_MORE | F_BUFFER | (3 << shift)));
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 2), down.rejected.get(.early));
+    const sqes = fx.stats.sqes.get();
+    const again = datagram(w, 4, try sys.Addr.parse("127.0.0.1:4001"), "more");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(again), F_MORE | F_BUFFER | (4 << shift)));
+    try std.testing.expectEqual(sqes + 1, fx.stats.sqes.get());
+}
+
+test "a first request the kernel did not send leaves the flow unasked: the next one looks again" {
+    try Fixture.inChild(.{ .proto = .udp }, udpUnsentFirstRequest);
+}
+
+fn udpUnsentFirstRequest(fx: *Fixture) !void {
+    const w = &fx.w;
+    _, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, negErrno(.MSGSIZE), 0));
+    const n = datagram(w, 1, try sys.Addr.parse("127.0.0.1:4000"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(Op.udp_before_ask, UD.unpack(queued(w, 1).user_data).op);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+}
+
 test "UDP cancellation settles only its target and does not consume another pending send" {
     try Fixture.inChild(.{ .proto = .udp }, udpCancelledSend);
 }
@@ -3539,8 +3682,10 @@ fn udpCancelledSend(fx: *Fixture) !void {
     const n = datagram(w, 0, client, "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
     const request = UD.unpack(queued(w, 0).user_data);
-    const recv = UD.unpack(queued(w, 1).user_data);
+    const recv = UD.unpack(queued(w, 2).user_data);
     try std.testing.expectEqual(Op.udp_send_up, request.op);
+    try std.testing.expectEqual(Op.udp_recv_up, recv.op);
+    w.sessions.at(0).asked = true; // an earlier request of the flow has been sent
     // Empty reply: no payload buffer, but a full send obligation.
     w.dispatch(posted(recv, 0, 0));
     const reply = UD.unpack(queued(w, 1).user_data);
@@ -3590,7 +3735,9 @@ fn cancelledNamedReply(fx: *Fixture) !void {
     const listen = UD{ .op = .udp_recv_listen };
     w.dispatch(posted(listen, @intCast(n + 28), F_MORE | F_BUFFER));
     const request = UD.unpack(queued(w, 0).user_data);
-    const recv = UD.unpack(queued(w, 1).user_data);
+    const look = UD.unpack(queued(w, 1).user_data);
+    const recv = UD.unpack(queued(w, 2).user_data);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
     w.dispatch(posted(request, 0, 0));
     w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
     const reply = UD.unpack(queued(w, 0).user_data);
@@ -4000,6 +4147,7 @@ fn refusedSessionTeardownKeepsSocket(fx: *Fixture) !void {
     udp.closeSession(w, 0);
     try std.testing.expectEqual(udp.State.closing, s.state);
     try std.testing.expectEqual(upstream_fd, s.fd_up);
+    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 0, .gen = s.gen }, negErrno(.AGAIN), 0));
     // The datagram's send completes: the session still holds its socket.
     w.dispatch(posted(send, 4, 0));
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);

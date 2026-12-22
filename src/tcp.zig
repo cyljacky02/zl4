@@ -21,6 +21,7 @@ const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
 const proxyproto = @import("proxyproto.zig");
 const wrk = @import("worker.zig");
+const port_search = @import("port_search.zig");
 const evidence = @import("evidence.zig");
 const send_pipeline = @import("send_pipeline.zig");
 
@@ -301,6 +302,12 @@ fn startConnect(w: *Worker, ci: u32) void {
     l.group.acquire(bi);
     c.acquired = true;
 
+    // With no source port left towards a backend, the kernel's search for
+    // one stalls every flow this worker has. It is asked again only now and
+    // then, and a connect in between is refused as the kernel would have
+    // refused it (port_search.zig).
+    if (!w.connect_searches.mayAsk(l.sel.portless[bi], w.now)) return connectRefused(w, ci);
+
     const family = l.group.servers[bi].addr.family;
     const fd = sys.makeUpstreamSocket(family, true, .{
         .nodelay = l.cfg.nodelay,
@@ -345,6 +352,21 @@ pub fn isLocalConnectRefusal(e: linux.E) bool {
     };
 }
 
+/// A connect was refused, by the backend, by this host, or by this worker
+/// without asking: try another backend while tries are left. At most
+/// `retries` deep, no more than the listener has servers.
+fn connectRefused(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.tries < w.listeners[c.lid].cfg.retries) {
+        c.tries += 1;
+        w.stats.connect_retried.inc();
+        startConnect(w, ci);
+        return;
+    }
+    w.stats.connect_failed.inc();
+    beginClose(w, ci);
+}
+
 fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
     const c = w.conns.at(ci);
     // A connect completes once, so this is its final completion.
@@ -357,21 +379,17 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
         // memory) says nothing about the backend: it is retried elsewhere
         // like any failure, but it is not a vote to eject the backend (#169).
         if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend);
+        const portless = cqe.err() == .ADDRNOTAVAIL;
+        l.sel.portless[c.backend] = portless;
+        if (portless) w.connect_searches.refused(w.now);
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;
         }
-        if (c.tries < l.cfg.retries) {
-            c.tries += 1;
-            w.stats.connect_retried.inc();
-            startConnect(w, ci);
-            return;
-        }
-        w.stats.connect_failed.inc();
-        beginClose(w, ci);
-        return;
+        return connectRefused(w, ci);
     }
 
+    l.sel.portless[c.backend] = false;
     l.group.reportSuccess(c.backend);
     c.state = .active;
     c.last_ms = w.now;
@@ -1370,4 +1388,82 @@ test "relay: a refused connect retries the other backend, then closes the client
     try std.testing.expectEqual(@as(u32, 1), t.w.conns.live);
     t.complete(close.user_data, 0, 0);
     try std.testing.expectEqual(@as(u32, 0), t.w.conns.live);
+}
+
+test "relay: a backend without a source port is asked again once a rest, by one connect, and the other backend takes the rest" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .retries = 1, .balance = .round_robin });
+    defer t.deinit();
+    const stats = &t.shared.stats[0];
+    const accept = struct {
+        /// Accept a client; the one connect the ring is asked for.
+        fn next(w: *TestWorker) !Sqe {
+            _ = try acceptClient(w);
+            const connect = try w.expectSqe(.CONNECT);
+            _ = try w.expectSqe(.LINK_TIMEOUT);
+            try w.expectNoSqe();
+            return connect;
+        }
+    }.next;
+
+    _ = try acceptClient(&t);
+    const first = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    t.fail(first.user_data, .ADDRNOTAVAIL, 0);
+    const other = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    try std.testing.expect(other.addr != first.addr);
+
+    // Round robin picks it for connections after that: none is sent there.
+    for (0..4) |_| try std.testing.expectEqual(other.addr, (try accept(&t)).addr);
+    try std.testing.expect(stats.connect_retried.get() > 1);
+    try std.testing.expectEqual(@as(u64, 0), stats.connect_failed.get());
+
+    // After a rest one connection asks, and only one.
+    t.w.now += port_search.CONNECT_REST_MS;
+    var asked: ?Sqe = null;
+    for (0..4) |_| {
+        const connect = try accept(&t);
+        if (connect.addr != first.addr) continue;
+        try std.testing.expect(asked == null);
+        asked = connect;
+    }
+    // It finds a port: the backend takes its share again.
+    t.complete(asked.?.user_data, 0, 0);
+    for ([_]u1{ 0, 1 }) |_| _ = try t.expectSqe(.RECV);
+    var shared: u32 = 0;
+    for (0..4) |_| shared += @intFromBool((try accept(&t)).addr == first.addr);
+    try std.testing.expect(shared > 1);
+}
+
+test "relay: with no source port towards any backend a client is closed without another search, and no connect is the backend's failure" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .retries = 0, .balance = .round_robin });
+    defer t.deinit();
+    const stats = &t.shared.stats[0];
+    // Both backends lose their ports, each by its own search.
+    for (0..2) |_| {
+        _ = try acceptClient(&t);
+        const connect = try t.expectSqe(.CONNECT);
+        _ = try t.expectSqe(.LINK_TIMEOUT);
+        t.fail(connect.user_data, .ADDRNOTAVAIL, 0);
+        _ = try t.expectSqe(.CLOSE);
+    }
+    for (0..4) |_| {
+        const client = try acceptClient(&t);
+        const close = try t.expectSqe(.CLOSE);
+        try std.testing.expectEqual(client, close.fd);
+        try t.expectNoSqe();
+    }
+    try std.testing.expectEqual(@as(u64, 6), stats.connect_failed.get());
+    for (t.shared.groups[0].state) |*s| try std.testing.expectEqual(@as(u32, 0), s.consec_fail.load(.monotonic));
+
+    // One question for both, a rest later.
+    t.w.now += port_search.CONNECT_REST_MS;
+    _ = try acceptClient(&t);
+    _ = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    _ = try acceptClient(&t);
+    _ = try t.expectSqe(.CLOSE);
+    try t.expectNoSqe();
 }
