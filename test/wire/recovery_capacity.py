@@ -469,7 +469,9 @@ listen udp {VIP[0]}:{VIP[1]} {{
             now = self.look()[0]
             gone, new = set(socks) - set(now), set(now) - set(socks)
             most = max(most, len(new) - len(gone))
-            if len(gone) == len(olds) and len(self.held()) == self.moves:
+            # Of one look: it reads the ports, then whose they are, and a port
+            # let go in between is in neither its old place nor its new one.
+            if len(gone) == len(olds) and sum(not s.connected for s in now.values()) == self.moves:
                 break
             require(time.monotonic() < end, f'the old ports {olds} rest and are let go: {gone} {new}')
             self.pump(.05)

@@ -20,7 +20,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # A passing row of this driver: every field beside `verdict`, `checks` and
 # `failed` that the row and a check may carry.
 wire_shape=(--fields 'kernel machine boot_id netns range sha driver_sha version exit log idle_ended_after_s offered opened
-    could least_gap_s ports_reused first_ms start_ms turned_down resting descriptors'
+    could least_gap_s ports_reused first_ms start_ms end_ms turned_down resting descriptors'
   --details 'held strays at refused ledger silent_s port early wrong offered opened could served first_ms taken said asked
     resting active allocatable descriptors stop_ms exit waited_ms')
 driver="$here/udp_port_reuse.py"
@@ -28,7 +28,7 @@ lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 9 || exit 2
+  wire_cases "$driver" 13 || exit 2
 fi
 fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
@@ -40,8 +40,8 @@ for c in "${cases[@]}"; do
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       case $4 in
-        late|silent) sysctl -q -w net.ipv4.ip_local_port_range="40000 40000" ;;
-        distance|restart|killed|cell) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
+        late|silent|heard-*) sysctl -q -w net.ipv4.ip_local_port_range="40000 40000" ;;
+        distance|restart|killed|beside|cell) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
       esac
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"

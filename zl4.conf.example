@@ -98,9 +98,10 @@ log            info          # err | warn | info | debug
 # payload) apply per worker on a cell or listener. flow_max_pending and
 # flow_max_bytes apply per flow. flow_max_retiring and max_retiring (per
 # worker) bound how many replaced or closed bindings may still be retiring
-# before a move of the cell's flows waits, and max_resting_ports (per worker)
-# how many source ports of its ended flows may rest (udp_reuse_after) before
-# its new flows are refused; they need no shed. A cell's min_buffers reserve
+# before a move of the cell's flows waits, and max_source_ports (per worker)
+# how many UDP source ports the cell may have, of open flows and of ended ones
+# that still rest (udp_reuse_after), before its new flows are refused; they
+# need no shed. A cell's min_buffers reserve
 # requires every cell to explicitly consent to shed, so no implicit listener
 # or TCP.
 # `overload queue` and `recovery move` remain unsupported.

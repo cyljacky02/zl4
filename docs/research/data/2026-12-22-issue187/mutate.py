@@ -20,15 +20,22 @@ MUT = {
     # The rest counts from the end of the flow, not from its last datagram.
     'from-close': ('reuse', KEEP, KEEP.replace('else last_ms + slack_ms', 'else now_ms + 0 * last_ms')),
     # The next run does not look at what the last one used.
-    'no-lookup': ('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n"),
+    'no-lookup': ('reuse', "        if (left == 0) return source.port;\n", "        if (left == 0 or left > 0) return source.port;\n"),
     # A port still marked in use by a run that is gone counts as rested.
-    'trust-lost': ('reuse', "            t.ports[port].store(stampAt(now), .release);\n            return after_ms;\n", "            return 0;\n"),
+    'trust-lost': ('reuse', "        if (was == in_use) return after_ms;\n", "        if (was == in_use) return 0;\n"),
+    # The first run keeps the table's lock, so one beside it has no table.
+    'lock-kept': ('reuse', "        defer _ = linux.flock(fd, LOCK_UN);\n", ""),
+    # A run that ends in order does not look at what rests.
+    'blind-end': ('reuse', "self.free(r.fd, if (heard(r.fd)) freshMs() else ", "self.free(r.fd, if (false) freshMs() else "),
+    # A resting port is entered as last used when its rest began.
+    'rest-unmarked': ('reuse', "            self.free(fd, last);\n            return false;\n        }\n",
+                      "            self.free(fd, last);\n            return false;\n        }\n        if (self.rule.table) |t| if (sourceOf(fd)) |a| t.used(a, last);\n"),
     # A table that cannot be trusted is no reason to wait.
     'no-wait': ('reuse', "    if (wait > 0) rule.opens_at_ms = freshMs() + wait;\n", ""),
     # A reservation takes a port at the retirement, while the old one rests.
     'refill-early': ('recovery', "            if (rests) |fd| {\n", "            if (rests != null and w.id == 9999) {\n                const fd = rests.?;\n"),
-    # A cell's limit of resting ports is not asked.
-    'no-cell-limit': ('budget', "        return led.cells[cell].ports.now < m;\n", "        return led.cells[cell].ports.now < m or true;\n"),
+    # A cell's limit of source ports is not asked.
+    'no-cell-limit': ('budget', "u.ports.now + reserved < m;\n", "u.ports.now + reserved < m or true;\n"),
     # A resting port keeps its session.
     'rest-is-session': ('udp', "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n",
                         "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n    if (w.ports.count() > 0) return;\n"),
@@ -40,6 +47,8 @@ MUT = {
 }
 # What a mutation above needs changed with it.
 ALSO = {
+    # The table would turn the port down in this run too.
+    'no-rest': [('reuse', "        if (left == 0) return source.port;\n", "        if (left == 0 or left > 0) return source.port;\n")],
     'early-release': [('udp', "        w.shared.budgets.retired(&w.shared.budgets.ledgers[w.id], s.lid);\n        w.shared.budgets.ledgers[w.id].detach(si);\n",
                        "        w.shared.budgets.ledgers[w.id].detach(si);\n"),
                       ('udp', "    w.stats.udp_sessions_retiring.add(-1);\n", "")],

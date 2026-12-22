@@ -96,8 +96,8 @@ pub const Cell = struct {
     min_checks: u32 = 0,
     /// The cell's Recovery minimum (#173): UDP binding replacements it keeps
     /// funded at once on each worker (recovery.zig). Needs `protect recovery`
-    /// and a build that moves flows, which the product is not: its plan
-    /// refuses any but 0.
+    /// and a build that moves flows, which the product is not: it refuses the
+    /// directive. 0 when not given.
     min_moves: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.
@@ -123,10 +123,10 @@ pub const Cell = struct {
     /// The same limit for one logical flow: its replaced generations still
     /// retiring. A move that would retire one more waits.
     flow_max_retiring: ?u32 = null,
-    /// `guarantee enforced` only (#187). Source ports of the cell's ended
-    /// flows that may rest at once on each worker before it opens no more
-    /// for the cell; null when uncapped.
-    max_resting_ports: ?u32 = null,
+    /// `guarantee enforced` only (#187). UDP source ports the cell may have
+    /// at once on each worker: its open flows', its retiring bindings' and
+    /// those that rest; null when uncapped.
+    max_source_ports: ?u32 = null,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -654,6 +654,10 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.min_checks = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_moves")) {
             c.min_moves = try parseU32(val);
+            if (c.min_moves == 0) {
+                sys.err("cell {s}: min_moves 0 near line {d} holds nothing: remove it", .{ c.name, lx.line });
+                return error.BadValue;
+            }
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
             c.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_buffers")) {
@@ -670,8 +674,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_retiring = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "flow_max_retiring")) {
             c.flow_max_retiring = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_resting_ports")) {
-            c.max_resting_ports = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
+            c.max_source_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "burst")) {

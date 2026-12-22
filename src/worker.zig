@@ -1237,14 +1237,13 @@ pub const Worker = struct {
                     sys.sleepMs(5);
                 },
             }
-            self.now = sys.nowMs();
 
             while (true) {
-                const n = self.ring.copy_cqes(&cqes, 0) catch 0;
-                if (n == 0) break;
-                self.stats.cqes.add(n);
-                self.dispatchBatch(cqes[0..n]);
-                if (n < CQE_BATCH) break;
+                const batch = self.nextBatch(&cqes);
+                if (batch.len == 0) break;
+                self.stats.cqes.add(batch.len);
+                self.dispatchBatch(batch);
+                if (batch.len < CQE_BATCH) break;
             }
 
             self.finishLap();
@@ -1378,6 +1377,15 @@ pub const Worker = struct {
         s.user_data = (UD{ .op = .turn }).pack();
         self.turn_armed = true;
         self.control_inflight += 1;
+    }
+
+    /// The next completions of this lap, at most `out`, and the worker's clock
+    /// read after they were copied: what they report has happened by `now`,
+    /// however long the batches before them took (#187, `reuse.slack_ms`).
+    fn nextBatch(self: *Worker, out: []linux.io_uring_cqe) []linux.io_uring_cqe {
+        const n = self.ring.copy_cqes(out, 0) catch 0;
+        self.now = sys.nowMs();
+        return out[0..n];
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -3985,15 +3993,39 @@ fn retiringGenerationWaits(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_refused.get(.retiring));
 }
 
+// #187. A port's rest counts from the last datagram on it, by this clock. A
+// lap goes on for as long as there are completions, those posted while it ran
+// included, so a clock read once a lap would date them before they happened.
+test "a batch copied late in a lap is dated when it was copied, not when the lap began" {
+    try Fixture.inChild(.{ .proto = .udp }, laterBatchIsLater);
+}
+
+fn laterBatchIsLater(fx: *Fixture) !void {
+    const w = &fx.w;
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    var last: u64 = 0;
+    for (0..2) |_| {
+        const e = w.sqe().?;
+        e.prep_nop();
+        e.user_data = (UD{ .op = .ignore }).pack();
+        _ = try w.ring.submit_and_wait(1);
+        const posted_at = sys.nowMs();
+        try std.testing.expectEqual(@as(usize, 1), w.nextBatch(&cqes).len);
+        try std.testing.expect(w.now >= posted_at and w.now > last);
+        last = w.now;
+        sys.sleepMs(30); // the batch takes its time
+    }
+}
+
 // #187. The end of a binding is not the end of its source port: the slot and
 // the flow credit go back at the last completion, the port only once it has
 // been silent for the reuse distance. Meanwhile it is no session, is charged
 // to its cell, and is refused as what it is, never as a backend's failure.
-test "an ended flow's port rests after its slot is free, and new flows wait for it at the limit" {
+test "an ended flow's port rests after its slot is free, and new flows wait for it at the cell's limit of ports" {
     try Fixture.inChild(.{
         .proto = .udp,
         .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_resting_ports = 1 },
+        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 1 },
     }, portRestsAfterItsFlow);
 }
 
@@ -4008,6 +4040,12 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     w.dispatch(posted(look, negErrno(.AGAIN), 0));
     w.dispatch(posted(request, 4, 0));
+    // The cell may have one port, and its open flow has it.
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const client = try sys.Addr.parse("127.0.0.1:4001");
+    w.dispatch(posted(listen, @intCast(datagram(w, 4, client, "ping")), F_MORE | F_BUFFER | (4 << shift)));
+    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
     const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
     udp.closeSession(w, 0);
     try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
@@ -4019,12 +4057,9 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
     try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port }));
 
-    // The cell may have one resting: its next flow is refused, once.
-    const listen = UD{ .op = .udp_recv_listen };
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const client = try sys.Addr.parse("127.0.0.1:4001");
+    // It rests, and is still the cell's one: the next flow is refused, once.
     w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "ping")), F_MORE | F_BUFFER | (1 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 1), opened.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_source_unavailable.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());
@@ -4041,7 +4076,7 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     // A run that may not open flows yet refuses under the same reason.
     fx.shared.ports.opens_at_ms = w.now + 1;
     w.dispatch(posted(listen, @intCast(datagram(w, 3, try sys.Addr.parse("127.0.0.1:4002"), "ping")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 3), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 2), opened.get());
 }
 
@@ -4362,6 +4397,60 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
 // #171 with #183. One lap asks again for every connect a refusal held back.
 // Where the backend's source ports ran out meanwhile, each would cost the
 // kernel a search for a port there is none of, inside one enter.
+// #187 meets #173. A reservation's port is one of the ports its cell may have,
+// from the start, held or not: new flows leave it, so that the move it funds
+// finds room under the limit, and the cell never has more than the limit.
+test "a funded cell's flows leave its reservations their share of the cell's source ports" {
+    try Fixture.inChild(.{
+        .proto = .udp,
+        .backends = 2,
+        .sessions = 4,
+        .sq_entries = 32,
+        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 2 },
+    }, flowsLeaveReservedPorts);
+}
+
+fn flowsLeaveReservedPorts(fx: *Fixture) !void {
+    const w = &fx.w;
+    const cell = &w.shared.budgets.ledgers[0].cells[0];
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports);
+    fx.cells[0].protect.recovery = true;
+    fx.cells[0].min_moves = 1;
+    fx.shared.recovery = try recovery.plan(fx.cfg.arena.allocator(), &fx.cfg);
+    w.recovery.pools = fx.shared.recovery.ofWorker(0);
+    recovery.acquire(w);
+    const p = &w.recovery.pools[0];
+    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
+
+    // Two ports: one flow's, and the reservation's.
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const other = try sys.Addr.parse("127.0.0.1:4001");
+    w.dispatch(posted(listen, @intCast(datagram(w, 1, other, "ping")), F_MORE | F_BUFFER | (1 << shift)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.reuse_distance));
+
+    _ = try udp.replaceSession(w, @intCast(recv.idx), 0);
+    try std.testing.expectEqual(@as(u64, 1), p.granted.load(.monotonic));
+    // The old binding retires and its port rests: both are the cell's still,
+    // and neither a flow nor another move gets one.
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
+    try std.testing.expectEqual(@as(u32, 1), cell.ports.get());
+    w.dispatch(posted(listen, @intCast(datagram(w, 2, other, "ping")), F_MORE | F_BUFFER | (2 << shift)));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_flows_refused.get(.reuse_distance));
+
+    // Rested, the port is the reservation's again before a flow can ask.
+    w.now += 60_100;
+    w.dispatch(posted(listen, @intCast(datagram(w, 3, other, "ping")), F_MORE | F_BUFFER | (3 << shift)));
+    try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_flows_refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get() - fx.stats.udp_sessions_moved.get());
+}
+
 test "connects the ring refused share one question to a backend whose source ports ran out meanwhile" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedConnectsShareTheRest);
 }
