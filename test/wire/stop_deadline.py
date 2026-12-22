@@ -335,6 +335,9 @@ class Zl4:
         self.pid = os.fork()
         if self.pid == 0:
             try:
+                # Whatever this driver was started under: nohup's ignored
+                # SIGHUP would be inherited.
+                signal.signal(signal.SIGHUP, signal.SIG_DFL)
                 out = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
                 os.dup2(out, 1)
                 os.dup2(out if stderr is None else stderr, 2)
