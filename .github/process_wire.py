@@ -251,6 +251,7 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_wit
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
     udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
+ADAPTER_PATCH = 'docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -630,6 +631,10 @@ def tree_problems():
                 continue
             lost = {r.split('#')[0] for r in s.rows} - set(got.stdout.replace(',', ' ').split())
             bad += [f'suite {name} requires {r}, which {s.lists} does not list' for r in sorted(lost)]
+    # The adapter suites' binary is this source with this patch.
+    got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
+    if got.returncode != 0:
+        bad.append(f'{ADAPTER_PATCH} does not apply: ' + '; '.join(ln for ln in got.stdout.splitlines() if 'FAILED' in ln or 'failed' in ln))
     # The guest is the VM lanes' guest: the same steps, their condition aside.
     guest = re.findall(r'^      - name: KVM, QEMU and virtme-ng\n.*?^          ls -l [^\n]*/boot\n',
                        (ROOT / '.github/workflows/test.yml').read_text(), re.M | re.S)

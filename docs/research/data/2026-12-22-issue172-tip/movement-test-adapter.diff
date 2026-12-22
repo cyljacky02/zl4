@@ -168,16 +168,16 @@ index ed6b525..2536f81 100644
      /// Counter nor a Gauge, so the summed series below never include it.
      zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
  
--    // 94 words (43 scalar counter/gauge fields, the histogram's 18 counter
-+    // 95 words (44 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
+-    // 96 words (45 scalar counter/gauge fields, the histogram's 18 counter
++    // 97 words (46 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
      // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
      // move refusal reasons, #182 adding `cell_flows` to both and `budget`
      // to moves, #187 adding three gauges, a counter, `retiring` to moves
      // and `reuse_distance` to both, #173 adding `recovery` to moves) plus the two
      // directional ledgers. Keep both
      // builds on whole cache lines; the size tests below guard the count.
--    _pad: [(64 - ((94 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
-+    _pad: [(64 - ((95 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+-    _pad: [(64 - ((96 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
++    _pad: [(64 - ((97 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
  
      pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
          return &self.udp_work[@backingInt(direction)];
