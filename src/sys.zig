@@ -748,6 +748,16 @@ pub fn setOptSoft(fd: fd_t, levelv: i32, opt: u32, value: i32) void {
     setOpt(fd, levelv, opt, value) catch {};
 }
 
+/// `struct linger` (include/linux/socket.h).
+pub const Linger = extern struct { onoff: i32 = 0, seconds: i32 = 0 };
+
+/// Closed from now on, TCP socket `fd` is reset: its peer reads an error
+/// after what it already has, not an end of stream.
+pub fn resetOnClose(fd: fd_t) void {
+    const now = Linger{ .onoff = 1, .seconds = 0 };
+    check("setsockopt SO_LINGER", linux.setsockopt(fd, SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), @sizeOf(Linger))) catch {};
+}
+
 pub fn bind(fd: fd_t, addr: Addr) Error!void {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);

@@ -904,6 +904,12 @@ def run_stuck():
     rule('stuck.request_served_after', request == b'open', f'the request that waited: {request}')
     final, back = reached(lambda m: m['bufs_held'] == 0 and m['conns_live'] == 0, 1)
     rule('stuck.buffers_back', back, f'held {final["bufs_held"]}, relays {final["conns_live"]}')
+    # Both streams are cut short: neither peer may read a clean end.
+    head.settimeout(2)
+    for n, s in (('client', head), ('server', far)):
+        data, how = rest(s)
+        w[n] = dict(bytes=len(data), ended=how)
+        rule(f'stuck.{n}_sees_a_reset', how == 'reset', f'after {len(data)} bytes: {how}')
     final = metrics(STRAND_KEYS, IDLE_KEYS)
     moved = {k: (final[k] - before[k]) if final[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
     rule('stuck.counted_apart', moved == dict(timeouts=0, local_waits=0, local_wait_closed=1), f'counted {moved}')

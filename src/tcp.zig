@@ -858,6 +858,10 @@ pub fn retry(w: *Worker, ci: u32) void {
 /// looked at again an `idle_timeout` later at most. Whatever ended the wait
 /// was activity and started the clock again, so after a wait a silent peer
 /// has one whole `idle_timeout`, as after any other byte.
+///
+/// Ended with bytes a peer has not taken, or that zl4 has not read, a stream
+/// is cut short. Both sockets are then reset, so no peer can take what it has
+/// for the whole. A relay with nothing left to pass on ends with a FIN.
 pub fn onTimeout(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .free or c.state == .closing) return;
@@ -872,6 +876,10 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
         w.stats.local_waits.inc();
         return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms);
     } else w.stats.local_wait_closed.inc();
+    // Bytes left unread mean that it holds some too: without, it was kept.
+    if (holdsForPeer(c)) for ([_]sys.fd_t{ c.fd_c, c.fd_u }) |fd| {
+        if (fd >= 0) sys.resetOnClose(fd);
+    };
     beginClose(w, ci);
 }
 
@@ -1723,6 +1731,35 @@ test "relay: a relay with nothing waiting ends at idle_timeout though its receiv
     try std.testing.expectEqual(State.closing, r.state(&t));
     try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
     try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].local_waits.get());
+    // Nothing is missing from either stream: they end as streams do.
+    try expectResetOnClose(r, false);
+}
+
+/// Whether closing the relay's two sockets resets their peers.
+fn expectResetOnClose(r: TestRelay, want: bool) !void {
+    for ([_]sys.fd_t{ r.client, r.backend }) |fd| {
+        var now: sys.Linger = .{ .seconds = -1 };
+        var len: linux.socklen_t = @sizeOf(sys.Linger);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), &len)));
+        try std.testing.expectEqual(want, now.onoff != 0 and now.seconds == 0);
+    }
+}
+
+// The peer that reads on after `idle_timeout` would find an end of stream
+// behind what the kernel had taken, and the rest missing without a word.
+test "relay: a relay ended by idle_timeout with bytes its peer has not taken resets both peers" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+    const stuck = t.arrive(r.recv(1), "stuck", true);
+    _ = try expectSend(&t, .SEND, r, 1, 0xFFFF, t.w.br.data(stuck)[0..5]);
+    for (0..5) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    try expectResetOnClose(r, true);
 }
 
 // A relay that holds buffers itself is part of the shortage. Were it kept for
@@ -1747,4 +1784,5 @@ test "relay: a relay whose peer took nothing for idle_timeout ends though its ot
     // Said for what it was, not as an idle peer.
     try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].local_wait_closed.get());
     try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
+    try expectResetOnClose(r, true);
 }
