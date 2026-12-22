@@ -657,12 +657,13 @@ const StopSignals = struct {
         // `wait` polls the descriptor. A policy that allows signalfd4 and
         // refuses the poll would leave the same process nobody can stop, so
         // the poll is asked once here, where a refusal can still be one: the
-        // very call `wait` makes (two descriptors, the second -1 until a
-        // policy socket takes its place, and WAIT_MS), not a smaller one a
-        // filter could tell apart. It waits up to WAIT_MS once, at the start.
-        // Nothing is read: a signal it sees stays queued for the activation
-        // decision.
-        var pfd = waitSet(fd, -1);
+        // very call `wait` makes (two descriptors and WAIT_MS), not a
+        // smaller one a filter could tell apart: seccomp sees a call's
+        // arguments, not the descriptors they point to. The second is
+        // `never_open`, which poll reports (POLLNVAL) without waiting, so a
+        // start does not sit out WAIT_MS. Nothing is read: a signal it sees
+        // stays queued for the activation decision.
+        var pfd = waitSet(fd, never_open);
         const polled = linux.errno(linux.poll(&pfd, pfd.len, WAIT_MS));
         if (polled != .SUCCESS and polled != .INTR) {
             sys.err("poll on the signalfd was refused with {s} (errno {d}): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll", .{ errnoName(polled), @backingInt(polled) });
@@ -674,6 +675,9 @@ const StopSignals = struct {
     /// The longest `wait` goes without looking at the stop flag, and its
     /// poll's timeout.
     const WAIT_MS = 200;
+
+    /// A number no descriptor can have: Linux keeps `fs.nr_open` below it.
+    const never_open: sys.fd_t = std.math.maxInt(sys.fd_t);
 
     /// What `wait` polls: the signalfd first, then the policy socket (-1
     /// when there is none, which poll skips).

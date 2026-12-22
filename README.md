@@ -1069,11 +1069,11 @@ without one: with the signals blocked and nothing reading them, only `SIGKILL`
 could end the process, and that drains nothing. A seccomp profile written for
 zl4 must allow `signalfd4`, and `poll` or `ppoll`: the start asks the very
 poll the wait makes (two descriptors, 200 ms), so a profile that refuses it
-refuses the start; this costs the start up to 200 ms. If that poll fails
-later, while zl4 serves, no stop signal is read until it works again: the
-log says so once, with the errno, and once more when it works again. zl4
-keeps serving meanwhile and asks again every 200 ms; it does not exit on
-its own for that.
+refuses the start. That one poll answers at once, so it does not delay the
+start. If the poll fails later, while zl4 serves, no stop signal is read until
+it works again: the log says so once, with the errno, and once more when it
+works again. zl4 keeps serving meanwhile and asks again every 200 ms; it does
+not exit on its own for that.
 
 ### Exit status
 
