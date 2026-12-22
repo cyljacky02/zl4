@@ -1179,7 +1179,9 @@ said apart:
 These receipts are written at every `log` level, `log err` included, and so
 are `shutting down`, each `worker N: listeners withdrawn`, `partial start`
 and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
-larger than setsockopt's int is asked as 2147483647 and said so). Receipts
+larger than setsockopt's int is asked as 2147483647 and said so; if the
+kernel then refuses it, the line names both the configured value and the
+2147483647 refused). Receipts
 keep their `[info ]` tag and deviations their `[warn ]` tag.
 
 Which writes can wait for stderr's reader depends on what stderr is,
