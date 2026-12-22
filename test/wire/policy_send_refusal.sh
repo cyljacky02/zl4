@@ -72,8 +72,14 @@ for i in $(seq 1 "$runs"); do
       ZL4_ROUTE_CTL=$d setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@" &
       drv=$!
+      line=
       while kill -0 "$drv" 2>/dev/null; do
-        if read -r -t 0.2 -u 3 n cmd arg; then
+        # A time-out may fall inside a command; what was read of it is kept.
+        if ! IFS= read -r -t 0.2 -u 3 part; then
+          line+=$part
+        else
+          read -r n cmd arg <<< "$line$part"
+          line=
           [[ $n =~ ^[0-9]+$ ]] || continue
           st=1
           case $cmd in
