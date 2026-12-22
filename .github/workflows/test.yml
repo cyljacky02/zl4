@@ -396,7 +396,7 @@ jobs:
     needs: process-wire-build
     if: inputs.process_wire
     runs-on: ubuntu-24.04
-    # The suites took 17 minutes on each arm64 lab guest. The lane stops
+    # The suites took 21 minutes on each arm64 lab guest. The lane stops
     # itself after 50, so that this limit does not cost the evidence.
     timeout-minutes: 75
     strategy:
