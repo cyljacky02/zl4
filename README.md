@@ -597,6 +597,17 @@ kernel finding none; the ports still come into use, because searches get
 shorter as free ports collect. Until the kernel first finds none, every flow
 is asked for, whatever its search costs.
 
+So a limit remains: new flows that all get a port can still slow the flows a
+worker has, when few ports are left and those are neighbours. The kernel
+walks the ports from a random place on, so it goes a long way to such a block,
+and a search that took long but found a port is not rested for until one has
+failed. With a block of 300 ports free of 28,232 and flows that end after
+100 ms, 1,600 new flows a second were all served, and an established flow fell
+to about 15% of its rate (Linux 6.12.115 and 6.18.68, loopback). With 300 free
+ports scattered over the range it kept three quarters or more. Refusing earlier
+would refuse flows a port is free for. What helps is room: widen
+`net.ipv4.ip_local_port_range`, or shorten `idle_timeout`.
+
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
 range), but their ports are taken per destination, and it is slow long before
 the end: the kernel tries every port of one parity first, so with more than
