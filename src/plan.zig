@@ -1648,6 +1648,8 @@ test "a build that moves no flow refuses a Recovery minimum, and takes the same 
     var cfg = try config.parse(testing.allocator, "cell c { protect recovery min_moves 1 }\n" ++ two_servers);
     defer cfg.deinit();
     try testing.expectError(error.PlanRefused, compile(&cfg, .{ .cpus = 4, .moves_flows = false }));
+    // Named at all: 0 would hold nothing in any build.
+    try testing.expectError(error.BadValue, config.parse(testing.allocator, "cell c { protect recovery min_moves 0 }\n" ++ two_servers));
     var without = try compileText("cell c { protect recovery }\n" ++ two_servers, .{ .cpus = 4, .moves_flows = false });
     without.deinit();
 }
