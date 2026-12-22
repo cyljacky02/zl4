@@ -58,6 +58,16 @@ sq_entries     4096          # io_uring submission queue depth per worker
 # napi_tracking          dynamic
 tick           250ms         # timer granularity
 drain_timeout  10s           # how long established connections survive SIGTERM
+# The longest the process lives past the first stop request, whatever its
+# threads do: main cuts a stop that has not settled 250 ms before it (exit
+# status 3), the kernel kills the process at it (signal 9). Unset, it is
+# drain_timeout + 5s; at least drain_timeout + 500ms. Keep the service
+# manager's own stop limit above it.
+# stop_timeout   15s
+# How long a start waits for a previous run's sockets, which the kernel can
+# release some milliseconds after that run has exited. Never for a run that is
+# alive. At most 10s; 0 refuses at once.
+start_wait     1s
 stats          127.0.0.1:9600
 # Opt-in live routing-policy updates (server weight and assign only):
 #   zl4 -c zl4.conf --update /run/zl4/policy.sock

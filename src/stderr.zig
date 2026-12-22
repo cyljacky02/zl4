@@ -330,6 +330,19 @@ pub fn put(line: []const u8) void {
     _ = drain();
 }
 
+/// One line at once, ahead of anything kept, then what is kept: for a caller
+/// about to end the process that may have interrupted any writer, on its own
+/// thread too (stop_deadline.zig). Never waits: without room the line is lost.
+pub fn lastWords(line: []const u8) void {
+    if (mode == .direct) {
+        var pfd = [_]linux.pollfd{.{ .fd = 2, .events = linux.POLL.OUT, .revents = 0 }};
+        if (linux.errno(linux.poll(&pfd, 1, 0)) != .SUCCESS or pfd[0].revents & linux.POLL.OUT == 0) return;
+        _ = linux.write(2, line.ptr, line.len);
+        return;
+    }
+    if (tryWrite(line) == line.len) _ = finish();
+}
+
 /// Writes what is kept, as far as the reader has room. Never waits.
 pub fn pump() void {
     if (mode == .direct) return;

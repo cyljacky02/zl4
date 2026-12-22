@@ -1204,7 +1204,7 @@ pub const Worker = struct {
                         sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
                     if (enter_errors > 64) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
-                        self.shared.stop.store(true, .release);
+                        @import("stop_deadline.zig").request(self.shared.stop);
                         return .ring_unusable;
                     }
                     sys.sleepMs(5);
@@ -1233,7 +1233,7 @@ pub const Worker = struct {
                 .busy => {},
                 .retired => break,
                 .abandoned => {
-                    self.shared.stop.store(true, .release);
+                    @import("stop_deadline.zig").request(self.shared.stop);
                     return .unsettled;
                 },
             };
@@ -1600,7 +1600,7 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        sys.info("worker {d}: draining {d} connections, closing {d} udp sessions", .{
+        sys.receipt("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
         // Entries queued so far may name a listening socket: a UDP reply is
@@ -1673,7 +1673,7 @@ pub const Worker = struct {
 
     fn forceClose(self: *Worker) void {
         if (self.conns.live == 0 and self.sessions.live == 0) return;
-        sys.warn("worker {d}: drain deadline reached, closing {d} connections", .{
+        sys.deviation("worker {d}: drain deadline reached, closing {d} connections", .{
             self.id, self.conns.live,
         });
         var i: u32 = 0;
