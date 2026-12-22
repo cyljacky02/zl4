@@ -29,7 +29,11 @@
 //!   without `SO_REUSEPORT`, must not answer `EADDRINUSE`. That is a check at
 //!   one instant, not a lock against a program that binds afterwards. The
 //!   check's socket is bound for that instant and closed before `acquire`
-//!   returns, so a refused start leaves no public socket behind.
+//!   returns, so a refused start leaves no public socket behind. A socket
+//!   still bound may be one the kernel is about to release (#191), so the
+//!   check is asked again until `start_wait` is spent, with the claims held.
+//!   Nothing else is waited for: a claim another run holds means it is alive,
+//!   and refuses the start at once.
 //! - Anything across hosts.
 //!
 //! A borrowed listener (inherit.zig) is claimed like any other: one run per
@@ -80,7 +84,8 @@ pub const Claims = struct {
     n: usize = 0,
 
     /// Claim every transport and port `p` binds, in `Key` order, then check
-    /// that no socket is still bound to any of its endpoints. On any refusal
+    /// that no socket is still bound to any of its endpoints, waiting at most
+    /// `start_wait` in all for one that is, and saying so once. On any refusal
     /// every claim taken so far is released, the reason is logged naming the
     /// endpoint, and no listener has been bound. Port 0 asks the kernel for a
     /// fresh port, so it needs no claim. `borrowed` is the per-listener row of
@@ -109,15 +114,27 @@ pub const Claims = struct {
             self.fds[self.n] = try take(k, self.n, eps);
             self.n += 1;
         }
+        const began = sys.nowMs();
+        var waited: ?plan.Endpoint = null;
         for (eps, 0..) |e, i| {
             // Endpoints are the listeners in file order, then stats.
             if (!e.stats and i < borrowed.len and borrowed[i] >= 0) continue;
-            if (e.addr.port == 0 or !stillBound(e)) continue;
+            if (e.addr.port == 0) continue;
+            const left = while (stillBound(e)) {
+                if (sys.nowMs() - began >= p.cfg.start_wait_ms) break false;
+                waited = waited orelse e;
+                sys.sleepMs(1);
+            } else true;
+            if (left) continue;
             var eb: [160]u8 = undefined;
-            sys.err("{s}: zl4's claim on {s} port {d} was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. No listener was bound (the check's own plain binds were closed at once) and the claims were released; start again once the port is free", .{
-                e.describe(&eb), @tagName(e.proto), e.addr.port,
+            sys.err("{s}: zl4's claim on {s} port {d} was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. No listener was bound (the check's own plain binds were closed at once) and the claims were released; start again once the port is free. The start had waited start_wait, {d} ms, for it to leave", .{
+                e.describe(&eb), @tagName(e.proto), e.addr.port, p.cfg.start_wait_ms,
             });
             return error.EndpointStillBound;
+        }
+        if (waited) |e| {
+            var eb: [160]u8 = undefined;
+            sys.receipt("start waited {d} ms (start_wait {d} ms) for a socket still bound to {s}, whose zl4 claim was free; it has left", .{ sys.nowMs() - began, p.cfg.start_wait_ms, e.describe(&eb) });
         }
         return self;
     }
@@ -410,12 +427,43 @@ test "a socket still bound without a claim refuses the start and releases the cl
         const fd = try sys.makeListener(bound, .{ .stream = stream, .reuseport = true });
         var run = try Planned.init("listen {s} 127.0.0.1:{d} {{ server 10.0.0.1:1 }}", .{ @tagName(proto), p });
         defer run.deinit();
+        run.cfg.start_wait_ms = 0;
         try testing.expectError(error.EndpointStillBound, run.acquire());
         sys.closeFd(fd);
         // Nothing of the refused start is left: the same plan now starts.
         var got = try run.acquire();
         got.release();
     }
+}
+
+test "a start waits start_wait for a socket to leave, holding its claims, and never for a live claim" {
+    const p = basePort() + 12;
+    var addr = try sys.Addr.parse("127.0.0.1:0");
+    addr.port = p;
+    var fd = try sys.makeListener(addr, .{ .stream = false, .reuseport = true });
+    var run = try Planned.init("start_wait 300ms\nlisten udp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}", .{p});
+    defer run.deinit();
+    const t0 = sys.nowMs();
+    try testing.expectError(error.EndpointStillBound, run.acquire());
+    try testing.expect(sys.nowMs() - t0 >= 300);
+    // It leaves while another start waits. Meanwhile the waiting start's
+    // claim refuses a third at once.
+    const closer = try std.Thread.spawn(.{}, struct {
+        fn close(which: *sys.fd_t) void {
+            sys.sleepMs(100);
+            sys.closeFd(which.*);
+        }
+    }.close, .{&fd});
+    run.cfg.start_wait_ms = 5_000;
+    const t1 = sys.nowMs();
+    var held = try run.acquire();
+    defer held.release();
+    closer.join();
+    const took = sys.nowMs() - t1;
+    try testing.expect(took >= 50 and took < 2_000);
+    const t2 = sys.nowMs();
+    try testing.expectError(error.EndpointClaimed, run.acquire());
+    try testing.expect(sys.nowMs() - t2 < 500);
 }
 
 test "a borrowed listener is still claimed, and only its own socket is exempt from the bound check" {
@@ -427,6 +475,7 @@ test "a borrowed listener is still claimed, and only its own socket is exempt fr
     defer sys.closeFd(holder);
     var run = try Planned.init("listen tcp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}\nlisten udp 127.0.0.1:{d} {{ server 10.0.0.1:1 }}", .{ p, p + 1 });
     defer run.deinit();
+    run.cfg.start_wait_ms = 0;
     // Bound there and not borrowed: refused, as before.
     try testing.expectError(error.EndpointStillBound, run.acquire());
     // Borrowed: claimed, and a second run is refused by the claim.

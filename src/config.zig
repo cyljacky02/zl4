@@ -256,6 +256,9 @@ pub const Config = struct {
     /// `stop_timeout` (#191): the longest the process lives past the first
     /// stop request, whatever its threads do (stop_deadline.zig).
     stop_timeout_ms: u64 = defaultStopTimeout(10_000),
+    /// `start_wait` (#191): how long a start waits, holding its claims, for a
+    /// socket still bound to one of its endpoints to leave (claim.zig).
+    start_wait_ms: u32 = 1_000,
     stats: ?Addr = null,
     /// `policy_socket <absolute path>` (#179): opt-in. A Unix datagram socket
     /// through which `zl4 --update` submits a routing-policy update. Empty:
@@ -546,6 +549,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.drain_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "stop_timeout")) {
             stop_timeout = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "start_wait")) {
+            cfg.start_wait_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
         } else if (std.mem.eql(u8, tok, "policy_socket")) {
@@ -931,15 +936,16 @@ test "a duration or size out of its field's range is refused, and the largest th
 test "stop_timeout follows drain_timeout unless the file sets it, wherever it does" {
     const t = std.testing;
     const listen = "listen udp :1 { server 127.0.0.1:2 }\n";
-    for ([_]struct { text: []const u8, stop: u64 }{
-        .{ .text = listen, .stop = defaultStopTimeout(10_000) },
-        .{ .text = "drain_timeout 0\n" ++ listen, .stop = defaultStopTimeout(0) },
-        .{ .text = "stop_timeout 40s\ndrain_timeout 30s\n" ++ listen, .stop = 40_000 },
-        .{ .text = listen ++ "drain_timeout 4294967295ms\n", .stop = defaultStopTimeout(std.math.maxInt(u32)) },
+    for ([_]struct { text: []const u8, stop: u64, wait: u32 }{
+        .{ .text = listen, .stop = defaultStopTimeout(10_000), .wait = 1_000 },
+        .{ .text = "drain_timeout 0\nstart_wait 0\n" ++ listen, .stop = defaultStopTimeout(0), .wait = 0 },
+        .{ .text = "stop_timeout 40s\ndrain_timeout 30s\nstart_wait 250ms\n" ++ listen, .stop = 40_000, .wait = 250 },
+        .{ .text = listen ++ "drain_timeout 4294967295ms\n", .stop = defaultStopTimeout(std.math.maxInt(u32)), .wait = 1_000 },
     }) |want| {
         var cfg = try parse(t.allocator, want.text);
         defer cfg.deinit();
         try t.expectEqual(want.stop, cfg.stop_timeout_ms);
+        try t.expectEqual(want.wait, cfg.start_wait_ms);
     }
 }
 

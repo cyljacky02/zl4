@@ -67,6 +67,10 @@ pub const max_workers = 1024;
 /// end closes what is left and the run settles.
 pub const stop_room_ms = 2 * stop_deadline.lead_ms;
 
+/// The longest `start_wait`. A socket that has not left by then is not one
+/// the kernel is still releasing, and the start would hide a port conflict.
+pub const max_start_wait_ms = 10_000;
+
 /// What the plan needs to know about the host it will run on.
 pub const Host = struct {
     cpus: u32,
@@ -144,6 +148,7 @@ pub const Plan = struct {
         sys.info("stop: drain_timeout={d}ms stop_timeout={d}ms; the process ends within stop_timeout of the first stop request, settled or not: main cuts a stop that has not settled {d} ms before that with status {d}, and the kernel kills the process at it (signal 9){s}", .{
             cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.lead_ms, stop_deadline.cut_status, note,
         });
+        sys.info("start: start_wait={d}ms, the longest it waits for a socket still bound to one of its endpoints to leave; an endpoint a live zl4 run claims is refused at once", .{cfg.start_wait_ms});
     }
 
     fn reportCell(self: Plan, c: *const config.Cell, index: u16) void {
@@ -539,14 +544,19 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     return .{ .cfg = cfg };
 }
 
-/// `stop_timeout` against `drain_timeout`; logs why not.
+/// `stop_timeout` against `drain_timeout`, and `start_wait`; logs why not.
 fn boundsHold(cfg: *const config.Config) bool {
+    var ok = true;
     const least = @as(u64, cfg.drain_timeout_ms) + stop_room_ms;
     if (cfg.stop_timeout_ms < least) {
         sys.err("stop_timeout {d} ms cannot hold with drain_timeout {d} ms: a stop lets connections drain for drain_timeout and then needs {d} ms to close them, settle and exit, or every stop that uses its drain would be cut short. Give stop_timeout at least {d} ms, or lower drain_timeout", .{ cfg.stop_timeout_ms, cfg.drain_timeout_ms, stop_room_ms, least });
-        return false;
+        ok = false;
     }
-    return true;
+    if (cfg.start_wait_ms > max_start_wait_ms) {
+        sys.err("start_wait {d} ms is more than {d} ms: it is for a previous run's sockets, which the kernel releases within milliseconds of its exit; a longer wait would only hide that something else holds the port", .{ cfg.start_wait_ms, max_start_wait_ms });
+        ok = false;
+    }
+    return ok;
 }
 
 /// Resolves every listener to exactly one cell and checks each cell's
@@ -1087,17 +1097,18 @@ test "steering that cannot hold is refused from the configuration alone" {
     cfg.deinit();
 }
 
-test "a stop_timeout that would cut every full drain is refused" {
+test "a stop_timeout that would cut every full drain, and an unbounded start_wait, are refused" {
     const listen = "listen udp 127.0.0.1:1 { server 10.0.0.1:1 }\n";
     try expectRefused("drain_timeout 10s\nstop_timeout 9s\n" ++ listen);
     try expectRefused("stop_timeout 10s\n" ++ listen);
     try expectRefused("drain_timeout 1s\nstop_timeout 1499ms\n" ++ listen);
     try expectRefused("drain_timeout 0\nstop_timeout 0\n" ++ listen);
+    try expectRefused("start_wait 10001ms\n" ++ listen);
     for ([_][]const u8{
-        "drain_timeout 1s\nstop_timeout 1500ms\n" ++ listen,
+        "drain_timeout 1s\nstop_timeout 1500ms\nstart_wait 10s\n" ++ listen,
         // The default leaves room whatever the drain.
         "drain_timeout 0\n" ++ listen,
-        "drain_timeout 4294967295ms\n" ++ listen,
+        "drain_timeout 4294967295ms\nstart_wait 0\n" ++ listen,
     }) |text| {
         var cfg = try compileText(text, .{ .cpus = 4 });
         cfg.deinit();
