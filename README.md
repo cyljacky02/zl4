@@ -838,13 +838,23 @@ counted against the one it was meant for.
 A check has three outcomes. It passes when the TCP handshake completes in
 time, and fails when the backend refuses, the network reports it unreachable,
 or nothing answers within `health_timeout`. When this host cannot issue the
-check at all (no descriptor, no automatic source port, no socket memory) the
+check at all (no descriptor, no automatic source port, no socket memory, or
+this host's own policy refuses its socket or connect) the
 outcome is unknown: it moves neither the rise nor the fall count, leaves the
 backend UP or DOWN as it was, and does not refresh the time of the last real
 result. The log says once per episode which check was not issued and why.
 An issued check whose answer this host could not read (its socket error
 could not be read, or a late look could not date it) is an unknown of the
 same kind, counted as `local_other` and logged every time.
+A connect refused at once with EPERM or EACCES comes only from this host:
+a seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule that
+refuses the SYN or a `prohibit` route. It is an unknown, `denied`, and so is
+EPERM as a connect's completed error. Any other errno a connect returns at
+once that is not the network's answer (refused, network or host
+unreachable, timed out, reset, host or network down) is `local_other`. A
+connect that completes with EACCES stays a fail: that is also how an
+ICMPv6 "administratively prohibited" from any router on the way arrives,
+and the checker cannot tell the two apart.
 An unfunded check refused a descriptor or socket memory waits if another
 unfunded check is in flight; otherwise its turn is an unknown. A funded
 check returns its socket to its own pool, not to this queue. An unfunded
@@ -863,7 +873,7 @@ index in it:
 | `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
 | `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
 | `zl4_health_stale` | 1 once that result is older than the bound |
-| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`), or `none` |
+| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`, `denied`), or `none` |
 | `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
 | `zl4_health_unissued` | the unknowns by `reason` |
 | `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
@@ -1099,8 +1109,15 @@ errno:
   the calls work when the start asks them, not on a TCP client's socket
   and not later: a refusal first met by a real scrape after activation is
   logged once and outlived, not a refusal;
-- `health`: the checker's memory, had before any worker is staged, and its
-  thread;
+- `health`: the checker's memory and, for each address family the checks
+  use, a TCP socket, a connect on it and its socket error read back, had
+  before any worker is staged, and its thread. The connect is to
+  AF_UNSPEC: it reaches no address and sends nothing, so it needs no
+  backend, and a profile that refuses `socket` or `connect` refuses the
+  start, naming the call and errno. A policy that refuses only some
+  destinations (a netfilter rule, a cgroup connect hook, a `prohibit`
+  route) is not seen here; the checks meet it, each an unknown (`denied`),
+  never a fail;
 - the stats endpoint's thread;
 - the listening sockets' required options: `SO_REUSEADDR`, `SO_REUSEPORT`,
   dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs

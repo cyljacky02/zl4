@@ -23,7 +23,8 @@
 //! A probe has three outcomes (#169). `pass`: the TCP handshake completed in
 //! time. `fail`: the backend refused, the network said it is unreachable, or
 //! nothing came back in time. `unknown`: this host could not issue the probe
-//! (no descriptor, no source port, no socket memory). Only the first two are
+//! (no descriptor, no source port, no socket memory, or its own policy
+//! denied the socket or the connect; see `connectRefusal`). Only the first two are
 //! evidence about the backend: they move the rise and fall counts and the
 //! time of the last real result. An unknown moves neither; it is counted by
 //! reason, and the result it could not refresh is reported stale once it is
@@ -133,6 +134,60 @@ pub const Checker = struct {
             self.targets = &.{};
             return error.OutOfMemory;
         };
+    }
+
+    /// What every probe needs of this host besides a backend's answer,
+    /// asked once per address family the checks use, on the caller's thread
+    /// before anything is staged (#177): a TCP socket opened as `start`
+    /// opens it, a connect on it and its socket error read back. The
+    /// connect is to AF_UNSPEC (what a funded slot's reset asks): it reaches
+    /// no address and sends nothing, so it needs no backend, yet it is the
+    /// same connect(2) a seccomp filter or an LSM is asked about. A refusal
+    /// refuses the start, naming the call and its errno; a shortage (EMFILE,
+    /// ENFILE, ENOBUFS, ENOMEM) is said as one, as it may pass by a later
+    /// start. Not covered: a policy that refuses only some destinations (a
+    /// netfilter rule, a cgroup connect hook, a `prohibit` route). The
+    /// checks meet it, each such check an unknown (`denied`), never a vote
+    /// against the backend; nor the checker's polls of its probes.
+    pub fn verify(self: *const Checker) error{HealthProbeRefused}!void {
+        var families: [2]u16 = undefined;
+        var nf: usize = 0;
+        var servers: usize = 0;
+        for (self.shared.cfg.listeners) |*l| {
+            if (!l.health.enabled) continue;
+            for (l.servers) |srv| {
+                servers += 1;
+                const f = srv.check_addr.family;
+                if (std.mem.indexOfScalar(u16, families[0..nf], f) == null and nf < families.len) {
+                    families[nf] = f;
+                    nf += 1;
+                }
+            }
+        }
+        for (families[0..nf]) |f| {
+            const name = if (f == linux.AF.INET6) "IPv6" else "IPv4";
+            const rc = linux.socket(f, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(rc) != .SUCCESS) return probeRefused(servers, name, "socket", linux.errno(rc));
+            const fd: sys.fd_t = @intCast(rc);
+            defer sys.closeFd(fd);
+            var sa = std.mem.zeroes(std.posix.sockaddr);
+            sa.family = linux.AF.UNSPEC;
+            const c = linux.errno(linux.connect(fd, @ptrCast(&sa), @sizeOf(std.posix.sockaddr)));
+            if (c != .SUCCESS) return probeRefused(servers, name, "connect", c);
+            if (sys.sockError(fd) == null) {
+                sys.err("health checker: `health` asks for active checks of {d} server(s), and the socket error of an {s} TCP socket could not be read, so no check's answer could be; the start is refused before anything is staged", .{ servers, name });
+                return error.HealthProbeRefused;
+            }
+        }
+    }
+
+    fn probeRefused(servers: usize, family: []const u8, comptime call: []const u8, e: linux.E) error{HealthProbeRefused} {
+        const kind = switch (e) {
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => "met a shortage",
+            else => "was refused",
+        };
+        sys.err("health checker: `health` asks for active checks of {d} server(s), and " ++ call ++ " on an {s} TCP socket {s} with {s} (errno {d}) before anything was staged, so no check could be issued; the start is refused. A shortage may pass by a later start; under a seccomp profile, allow socket and connect", .{ servers, family, kind, sys.errnoName(e), @backingInt(e) });
+        return error.HealthProbeRefused;
     }
 
     /// Frees what `prepare` allocated, once no thread runs the checker.
@@ -694,33 +749,49 @@ fn handshakeWindow(fd: sys.fd_t, issued_ms: u64, seen: u64) ?Window {
     return .{ .earliest = earliest, .latest = latest, .last_ack_ms = before -| info.last_ack_recv };
 }
 
-/// socket(2) failed: nothing was sent, whatever the reason.
+/// socket(2) failed: nothing was sent, whatever the reason. EPERM and
+/// EACCES are this host's policy (a seccomp filter, an LSM).
 fn socketRefusal(e: linux.E) Unissued {
     return switch (e) {
         .MFILE, .NFILE => .descriptor,
         .NOBUFS, .NOMEM => .send_resource,
+        .PERM, .ACCES => .denied,
         else => .local_other,
     };
 }
 
-/// connect(2) failed at once. Port exhaustion is EADDRNOTAVAIL for TCP (and
-/// EAGAIN where autobind fails); refusals and unreachable routes are the
-/// network's answer about the target.
+/// connect(2) failed at once (#169). Only the network's answers about the
+/// target are a fail: a refusal (ECONNREFUSED; a reset), an unreachable
+/// network or host (ENETUNREACH, EHOSTUNREACH: no route, or a neighbour
+/// that does not answer), a timeout, a reset, a host or network down.
+/// Port exhaustion is EADDRNOTAVAIL for TCP (and EAGAIN where autobind
+/// fails). EPERM and EACCES at once come only from this host's policy: a
+/// seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule that
+/// refuses the SYN, a `prohibit` route (EACCES); a remote answer arrives
+/// later, as the socket error, never in the call. Any other errno (EINVAL
+/// for a blackhole route, an unsupported family, a bad descriptor) is this
+/// host's own as well. None of these is a vote against the backend.
 fn connectRefusal(e: linux.E) Outcome {
     return switch (e) {
+        .CONNREFUSED, .NETUNREACH, .HOSTUNREACH, .TIMEDOUT, .CONNRESET, .HOSTDOWN, .NETDOWN => .fail,
         .ADDRNOTAVAIL, .AGAIN => .{ .unknown = .source_port },
         .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
-        .INTR => .{ .unknown = .local_other },
-        else => .fail,
+        .PERM, .ACCES => .{ .unknown = .denied },
+        else => .{ .unknown = .local_other },
     };
 }
 
 /// A connect that completed with an error. A buffer shortage reported here
-/// is still this host's; anything else came from the path to the backend.
+/// is still this host's, and so is EPERM, which no network answer becomes.
+/// Anything else came from the path to the backend: an ICMP or ICMPv6 error
+/// (EACCES included: ICMPv6 administratively prohibited, a source policy
+/// failure or a reject route, sent by any router on the way), a reset or a
+/// timeout.
 fn completionRefusal(so_error: i32) Outcome {
     const e: linux.E = @fromBackingInt(@as(u16, @intCast(@max(so_error, 0))));
     return switch (e) {
         .NOBUFS, .NOMEM => .{ .unknown = .send_resource },
+        .PERM => .{ .unknown = .denied },
         else => .fail,
     };
 }

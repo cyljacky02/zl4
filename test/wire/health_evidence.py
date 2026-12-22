@@ -16,6 +16,10 @@ Scenarios:
   sendres      connect() returns ENOBUFS (send resources), injected at the
                syscall boundary by a seccomp user-notification supervisor
                (the one emulated shortage here; the others are real).
+  denied       connect() returns EPERM, then EACCES, as a local policy
+               (seccomp, an LSM, a netfilter OUTPUT rule, a `prohibit`
+               route) answers it, injected the same way: unknown, reason
+               `denied`, never a vote against the backend.
 
 Prints one JSON row and exits 1 if any check failed. A missing metric, a
 timeout or an unexpected exit is a failed check, never a skip.
@@ -48,7 +52,7 @@ assert (LO, HI) == (40000, 40031), (LO, HI)
 SCENARIO = sys.argv[1]
 EXE = Path(sys.argv[2]).resolve(strict=True)
 ORDER = sys.argv[3] if len(sys.argv) > 3 else 'ABC'
-assert SCENARIO in ('evidence', 'descriptors', 'sendres')
+assert SCENARIO in ('evidence', 'descriptors', 'sendres', 'denied')
 ADDR = '127.0.0.1'
 LISTEN, STATS, UDP_LISTEN, UDP_ECHO = 62000, 62004, 62010, 62110
 PORT = {'A': 62101, 'B': 62102, 'C': 62103}
@@ -318,12 +322,14 @@ AUDIT = {'aarch64': (0xC00000B7, 203, 277), 'x86_64': (0xC000003E, 42, 317)}
 class Injector:
     """Traps every connect(2) of the proxy. zl4's data path connects through
     io_uring, which seccomp does not see; only the health checker calls
-    connect(2) on a TCP listener. While `on`, the call fails with ENOBUFS
-    without reaching the network; otherwise it continues unchanged."""
+    connect(2) on a TCP listener. While `on`, the call fails with `errno`
+    (ENOBUFS unless set) without reaching the network; otherwise it
+    continues unchanged."""
 
     def __init__(self):
         self.parent, self.child = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
         self.on, self.injected, self.passed, self.fd = False, 0, 0, None
+        self.errno = errno.ENOBUFS
         self.stop = False
 
     def preexec(self):
@@ -361,7 +367,7 @@ class Injector:
                 continue
             nid = struct.unpack_from('Q', notif, 0)[0]
             if self.on:
-                resp = struct.pack('QqiI', nid, 0, -errno.ENOBUFS, 0)
+                resp = struct.pack('QqiI', nid, 0, -self.errno, 0)
                 self.injected += 1
             else:
                 resp = struct.pack('QqiI', nid, 0, 0, 1)
@@ -648,6 +654,48 @@ def scenario_sendres(inj):
           and ea['unissued'].get('send_resource', 0) >= 4, ea)
 
 
+def scenario_denied(inj):
+    """A local policy refuses the checker's connect(2) after the start:
+    EPERM for 1.2 s, then EACCES for 1.2 s. No probe leaves; neither is
+    the backend's answer, so A stays UP with its last pass (no false DOWN),
+    B stays DOWN (no false UP), both go stale with reason `denied`, said
+    once each. With the policy gone A is probed and fresh again."""
+    A, B = peers['A'], peers['B']
+    settle()
+    a0 = len(A.probes)
+    n0 = inj.injected
+    inj.errno, inj.on = errno.EPERM, True
+    run_for(1.2)
+    n_perm = inj.injected - n0
+    inj.errno = errno.EACCES
+    run_for(1.2)
+    m = scrape()
+    inj.on = False
+    n_acces = inj.injected - n0 - n_perm
+    ea, eb = evidence_of(m, 'A'), evidence_of(m, 'B')
+    check('denied: the supervisor refused the checker\'s connects with EPERM, then EACCES',
+          n_perm >= 4 and n_acces >= 4, {'EPERM': n_perm, 'EACCES': n_acces})
+    check('denied: A received no probe (peer witness)', len(A.probes) == a0, len(A.probes) - a0)
+    check('denied: no false DOWN for A, no false UP for B',
+          not lines(rf'backend {addr("A")} is DOWN') and not lines(rf'backend {addr("B")} is UP'))
+    check('denied: A up, pass kept, unavailable denied, age not reset, stale',
+          ea.get('up') == 1 and ea.get('result') == 'pass' and ea.get('unavailable') == 'denied'
+          and ea.get('age_ms', 0) >= 2000 and ea.get('stale') == 1, ea)
+    check('denied: B down, fail kept, unavailable denied, stale',
+          eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('unavailable') == 'denied'
+          and eb.get('stale') == 1, eb)
+    for k in 'AB':
+        check(f'denied: the log names the reason for {k} once',
+              len(lines(rf'backend {addr(k)} health check not issued: denied by local policy')) == 1,
+              lines(rf'backend {addr(k)} health check not issued'))
+    wait(lambda: len(A.probes) > a0, 2, 'A probed after relief')
+    run_for(.05)
+    ea = evidence_of(scrape(), 'A')
+    check('relieved: A fresh pass, unknown counted as denied',
+          ea.get('result') == 'pass' and ea.get('stale') == 0 and ea.get('unavailable') == 'none'
+          and ea['unissued'].get('denied', 0) >= 8, ea)
+
+
 def main():
     global log_path, udp_echo
     peers['A'].respond()
@@ -667,7 +715,7 @@ def main():
         # and the namespace has 32 ports: the limit must be reachable with
         # fewer flows than that once #168 refuses a flow without a port.
         preexec = lambda: resource.setrlimit(resource.RLIMIT_NOFILE, (40, 40))
-    if SCENARIO == 'sendres':
+    if SCENARIO in ('sendres', 'denied'):
         inj = Injector()
         preexec = inj.preexec
     exit_code, err = None, None
@@ -683,6 +731,8 @@ def main():
                 scenario_evidence()
             elif SCENARIO == 'descriptors':
                 scenario_descriptors(p)
+            elif SCENARIO == 'denied':
+                scenario_denied(inj)
             else:
                 scenario_sendres(inj)
         except Exception as e:  # a failed wait or a missing series fails the row

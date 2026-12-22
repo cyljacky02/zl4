@@ -982,6 +982,25 @@ def case_signals_wait_fault(root):
     return obs, checks
 
 
+def case_health_connect_denied(root):
+    """From exec, a seccomp filter answers every connect(2) with EPERM. With
+    a TCP listener only connect(2) is the health checker's alone (relays
+    connect through io_uring). No check could ever be issued, so the start
+    is refused before serving, naming the checker; a retry without the
+    filter serves and probes both backends."""
+    install = seccomp_arg('connect', RET_ERRNO | EPERM)
+    obs, checks, _ = refused(root, 'health_connect_denied', conf(), ['health checker', 'connect', 'PERM'],
+                             preexec_fn=install, trace_extra='connect')
+    cs, _ = calls(Path(obs['trace_file']).read_text())
+    conns = [(tid, text[:140]) for _, tid, n, text in cs if n == 'connect']
+    obs['connects'] = conns[:4]
+    checks['connect_refused_in_trace'] = bool(conns) and all(re.search(r'= -1 EPERM', t) for _, t in conns)
+    again = serves(root, 'health_connect_denied-retry', conf(), full=True, trace_extra='connect')
+    checks.update({f'retry_{k}': v for k, v in served(again).items()})
+    checks['retry_probes_each_6_to_14'] = len(again.get('probes_1s', [])) == 2 and all(6 <= n <= 14 for n in again['probes_1s'])
+    return dict(refused=obs, retry=again), checks
+
+
 validate = pw.validate_row  # the runner's judgement of one driver invocation
 
 
@@ -990,7 +1009,8 @@ CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_s
              transparent=case_transparent, tuning_denied=case_tuning_denied,
              decision_poll_fault=case_decision_poll_fault, decision_poll_unreadable=case_decision_poll_unreadable,
              decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged,
-             signals_wait_refused=case_signals_wait_refused, signals_wait_fault=case_signals_wait_fault)
+             signals_wait_refused=case_signals_wait_refused, signals_wait_fault=case_signals_wait_fault,
+             health_connect_denied=case_health_connect_denied)
 EXE = None
 BACKENDS = None
 

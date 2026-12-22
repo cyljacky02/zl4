@@ -392,9 +392,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- auxiliaries (#177) -------------------------------------------------
     // What the configuration asks for besides the workers and the stop
-    // signals is required: the health checker's allocations and the stats
-    // endpoint's socket and storage are had here, before any worker is
-    // staged, or the start is refused, naming which and why. The stats port
+    // signals is required: the health checker's allocations and a probe's
+    // socket and connect, and the stats endpoint's socket, storage, client
+    // I/O and accept are had or asked here, before any worker is staged, or
+    // the start is refused, naming which and why. The stats port
     // is bound before any check slot, with the plan's listeners, so a slot's
     // bind(0) cannot take it (#171).
     var aux = Auxiliaries{
@@ -512,6 +513,9 @@ const Auxiliaries = struct {
             sys.err("health checker: `health` asks for active checks of {d} server(s), and the checker could not be prepared ({s}), so the start is refused before anything is staged", .{ checked, @errorName(e) });
             return e;
         };
+        // A checker whose probes this host refuses would serve checks that
+        // can never be issued: asked once here, needing no backend.
+        if (checked > 0) try self.checker.verify();
         if (cfg.stats) |addr| {
             var b: [64]u8 = undefined;
             self.stats.open() catch |e| {

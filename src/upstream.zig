@@ -61,8 +61,12 @@ pub const Unissued = enum(u8) {
     /// Any other refusal by this host before the probe left it; also an
     /// issued probe whose answer this host could not read or date (#170).
     local_other,
+    /// Refused by this host's policy (EPERM, EACCES from socket or connect:
+    /// a seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule,
+    /// a `prohibit` route), never the backend's answer (#169).
+    denied,
 
-    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other };
+    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other, .denied };
 
     pub fn text(self: Unissued) []const u8 {
         return switch (self) {
@@ -71,6 +75,7 @@ pub const Unissued = enum(u8) {
             .source_port => "no source port",
             .send_resource => "no send resources",
             .local_other => "a local error",
+            .denied => "denied by local policy",
         };
     }
 };
@@ -107,7 +112,8 @@ pub const Evidence = struct {
 
     pub fn unknowns(self: *const Evidence) u64 {
         var n: u64 = 0;
-        for (&self.unissued) |*c| n += c.load(.monotonic);
+        // Saturating: five reasons at a quarter of the range each sum past it.
+        for (&self.unissued) |*c| n +|= c.load(.monotonic);
         return n;
     }
 };
