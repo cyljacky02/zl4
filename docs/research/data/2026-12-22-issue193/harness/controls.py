@@ -53,7 +53,7 @@ CASES |= {
                      lambda r: r["status"] == "ok" and all(r["services"][n]["missing"] > 0 for n in ("quiet-tcp", "quiet-udp"))),
     # Replies on the slow path fill the send buffer: the total must hold what the cgroup does not.
     "C-send-queue": ("w2", dict(name="zl4-nocell", cond="sx", secs=3.0),
-                     lambda r: r["status"] == "ok" and max(x[-1] for x in r["memory_series"]["rows"]) > 100_000 and r["memory"]["peak"] > max(x[1] for x in r["memory_series"]["rows"])),
+                     lambda r: r["status"] == "ok" and r["memory"]["peak"] - r["memory"]["at_peak"]["memory"] > 100_000),
     # A changed binary must not run under a pinned name.
     "C-changed-binary": ("w1", dict(name="nginx", kind="udp64", grid=RATE, step=1.0), lambda r: r["status"] == "failed" and "identities.json" in r.get("error", "")),
 }

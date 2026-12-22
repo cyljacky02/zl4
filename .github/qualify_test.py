@@ -79,7 +79,7 @@ def control(case, name):
         'not-forwarded': lambda: dict(account=account(missing=2, **up), **lost(2, 0)),
         'kernel-drop': lambda: dict(account=account(missing=2, **up), **lost(2, 0, 2)),
         'quiet-loss': lambda: dict(services={n: dict(missing=1) for n in ('quiet-tcp', 'quiet-udp')}),
-        'send-queue': lambda: dict(memory_series=dict(rows=[[0, 1000, 200_000]]), memory=dict(peak=201_000)),
+        'send-queue': lambda: dict(memory=dict(peak=201_000, at_peak=dict(memory=1000))),
         'changed-binary': lambda: dict(status='failed', error='not the binary identities.json names'),
     }[case.removeprefix('C-').removesuffix(f'-{name}')]()
 
