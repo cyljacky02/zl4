@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess as sp
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 STUB = r'''import os, runpy, sys
@@ -441,9 +442,10 @@ def main(argv):
         bad += 1
         results.append(dict(runner=f, mutation='in_this_table', want='listed', outcome='WRONG'))
         print(f'WRONG {f} is neither in this table nor in NOT_RUN', flush=True)
-    for name, sp_ in table.items():
-        if only and name not in only:
-            continue
+
+    def one_runner(name):
+        """Every planted output of one runner, in a scratch tree of its own."""
+        sp_, results = table[name], []
         # The same layout as the tree under test: credit.sh finds the judge
         # in test/wire from bench/wire.
         scratch = out / 'scratch' / name / 'test' / 'wire'
@@ -497,7 +499,6 @@ def main(argv):
             said = kept.get('error') if sp_['kept'] in ('dir', 'file') and isinstance(kept, dict) else (o.parent / f'{mname}.stderr').read_text(errors='replace')
             reason_ok = must_pass or why is None or why in str(said)
             good = passed == must_pass and reason_ok
-            bad += not good
             res = dict(runner=name, mutation=mname, planted_rc=rc, runner_rc=p.returncode, recorded_verdict=recorded,
                        accepted=passed, why=why, why_given=reason_ok,
                        want='pass' if must_pass else 'not pass', outcome='ok' if good else 'WRONG')
@@ -505,6 +506,14 @@ def main(argv):
             print(f"{'ok   ' if good else 'WRONG'} {name:22} {mname:24} runner_rc={p.returncode:<3} recorded={recorded}"
                   + ('' if reason_ok else f' (not refused for {why!r})'),
                   flush=True)
+        return results
+
+    # The runners share nothing but the machine, so they run side by side; the
+    # calls of one runner stay in order.
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for got in pool.map(one_runner, [n for n in table if not only or n in only]):
+            results += got
+            bad += sum(r['outcome'] != 'ok' for r in got)
     with open(out / 'results.jsonl', 'w') as f:
         for r in results:
             f.write(json.dumps(r) + '\n')

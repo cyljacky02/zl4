@@ -863,13 +863,13 @@ def main():
     ap.add_argument('--variant', choices=('standard', 'fresh', 'quiet'), default='standard')
     ap.add_argument('--rate', type=int, choices=(0, 256), default=256)
     ap.add_argument('--order', choices=('0-first', '1-first'), default='0-first')
-    ap.add_argument('--label', default='')
+    ap.add_argument('--case', default='', help='what the row says it is')
     args = ap.parse_args()
     if args.list or args.list_adapter:
         print('\n'.join(ADAPTER_ROWS if args.list_adapter else PRODUCT_ROWS))
         return 0
     require(args.zl4 and args.topology and args.mode, 'a binary, a topology and a mode')
-    out = {'issue': 187, 'case': args.label, 'topology': args.topology, 'mode': args.mode, 'spare': args.spare,
+    out = {'issue': 187, 'case': args.case, 'topology': args.topology, 'mode': args.mode, 'spare': args.spare,
            'variant': args.variant, 'rate': args.rate, 'order': args.order, 'checks': {}, 'errors': []}
     status = 2
     lab = None

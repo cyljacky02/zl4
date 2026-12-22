@@ -36,6 +36,7 @@ print LAB, neither verdict passes for the other's, and test.yml may use
 neither: `plan` checks that.
 """
 import argparse
+import builtins
 import ctypes
 import functools
 import hashlib
@@ -46,6 +47,7 @@ import shlex
 import shutil
 import signal
 import subprocess as sp
+import symtable
 import sys
 import time
 from pathlib import Path
@@ -493,9 +495,23 @@ def adapt_pktinfo(steps, out):
 # plan
 # ---------------------------------------------------------------------------
 
+def undefined_names(path):
+    """Names `path` reads and nothing in it binds: what breaks a case only
+    once it runs, as a merge of two drivers can."""
+    tables = [symtable.symtable(path.read_text(), str(path), 'exec')]
+    for t in tables:
+        tables += t.get_children()
+    at = [(t is tables[0], s) for t in tables for s in t.get_symbols()]
+    bound = {s.get_name() for top, s in at if (top or s.is_declared_global())
+             and (s.is_assigned() or s.is_imported() or s.is_namespace())}
+    read = {s.get_name() for top, s in at if s.is_referenced() and (top or s.is_global())}
+    return sorted(read - bound - {*dir(builtins), '__file__'})
+
+
 def tree_problems():
     """What this lane would miss or could not run of the tree as it is."""
-    bad = []
+    bad = [f'{f.relative_to(ROOT)} reads {n}, which nothing defines'
+           for d in (WIRE, CREDIT, ROOT / '.github') for f in sorted(d.glob('*.py')) for n in undefined_names(f)]
     used = {(WIRE / f).resolve() for s in SUITES.values() for f in s.files}
     for f in sorted(used):
         if not f.exists():
