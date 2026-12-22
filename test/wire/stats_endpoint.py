@@ -48,6 +48,15 @@ Contract:
   (not hung by the interrupted reads), naming the request bytes read; a
   retry without the filter serves.
 
+- accept_denied, accept_short: the start-up accept on the stats listener
+  answered EPERM from exec (seccomp) or EMFILE (strace): refused, named
+  (a shortage said as one), the fault shown on that call; a retry serves.
+- accept_early: a scrape queued before that accept is kept and answered
+  after the serving receipt.
+- client_io_readback, client_io_reply: the start-up test's read-back (EIO)
+  or its answer's write (EPIPE) refused from exec: the refusal names the
+  call, the errno and the bytes; a retry serves.
+
 --probe-timeo (internal) installs the timeout-option filter in its own
 process and reports, as JSON, what setsockopt answers: timeouts_refused
 runs it as a plain child, with no Python code between fork and exec.
@@ -432,37 +441,7 @@ def seccomp_read_1024(action, listener=None):
     """preexec_fn installing a filter that answers read(fd, buf, 1024) with
     `action` and lets everything else through. With `listener` (a socket),
     the filter's user-notification descriptor is sent over it."""
-    import ctypes
-    import struct
-    m = os.uname().machine
-    arch = {'aarch64': 0xC00000B7, 'x86_64': 0xC000003E}[m]
-    nr = {'aarch64': 63, 'x86_64': 0}[m]
-    ld, jeq, ret = 0x20, 0x15, 0x06
-    prog = [(ld, 0, 0, 4), (jeq, 1, 0, arch), (ret, 0, 0, 0x80000000),
-            (ld, 0, 0, 0), (jeq, 0, 3, nr),
-            (ld, 0, 0, 16 + 8 * 2), (jeq, 0, 1, 1024),
-            (ret, 0, 0, action), (ret, 0, 0, 0x7fff0000)]
-    raw = b''.join(struct.pack('HBBI', *f) for f in prog)
-    buf = ctypes.create_string_buffer(raw)
-
-    class Fprog(ctypes.Structure):
-        _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_void_p)]
-    fp = Fprog(len(prog), ctypes.addressof(buf))
-    libc = ctypes.CDLL(None, use_errno=True)
-    nr_seccomp = {'aarch64': 277, 'x86_64': 317}[m]
-    flags = SECCOMP_FILTER_FLAG_NEW_LISTENER if listener else 0
-
-    def install():
-        if libc.prctl(38, 1, 0, 0, 0) != 0:
-            os._exit(98)
-        fd = libc.syscall(nr_seccomp, 1, flags, ctypes.byref(fp))
-        if fd < 0:
-            os._exit(98)
-        if listener:
-            socket.send_fds(listener, [b'L'], [fd])
-            os.close(fd)
-    install.keep = (buf, fp)
-    return install
+    return ax.seccomp_arg('read', action, arg=2, value=1024, listener=listener)
 
 
 class Supervisor:
@@ -474,6 +453,8 @@ class Supervisor:
         self.sock, self.fd, self.pid, self.fault = sock, None, None, False
         self.counts = dict(continued=0, faulted=0, other=0, unanswered=0)
         self.send_errors = []
+        # What a faulted call answers (EIO unless a case says otherwise).
+        self.errno = 5
         self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -522,7 +503,7 @@ class Supervisor:
             mine = self.pid is not None and self.tgid(tid) == self.pid
             fault = mine and self.fault
             key = 'faulted' if fault else 'continued' if mine else 'other'
-            resp = struct.pack('QqiI', nid, 0, -5 if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
+            resp = struct.pack('QqiI', nid, 0, -self.errno if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
             try:
                 fcntl.ioctl(self.fd, NOTIF_SEND, resp)
             except OSError as e:
@@ -618,10 +599,144 @@ def case_client_io_after(root):
     return obs, checks
 
 
+def accepts(trace):
+    """Every accept4 a run made, whole (split lines joined): (tid, text)."""
+    cs, _ = ax.calls(trace)
+    return [(tid, text) for _, tid, n, text in cs if n == 'accept4']
+
+
+def accept_result(text):
+    m = re.search(r'\)\s+= (.*)$', text.rstrip())
+    return m.group(1) if m else None
+
+
+def case_accept_denied(root):
+    """From exec, a seccomp filter answers every accept4 with EPERM. No
+    scrape could ever be accepted, so the start is refused before serving,
+    naming the stats endpoint, the accept and the errno; a retry without the
+    filter serves, and its start-up accept on the stats listener is the main
+    thread's, answered EAGAIN (nothing queued) or a client."""
+    install = ax.seccomp_arg('accept4', ax.RET_ERRNO | ax.EPERM)
+    obs, checks, _ = ax.refused(root, 'accept_denied', ax.conf(health=False), ['stats endpoint', 'accept', 'PERM'],
+                                preexec_fn=install, trace_extra='accept4')
+    acc = accepts(Path(obs['trace_file']).read_text())
+    obs['accept4'] = [(t, x[:120]) for t, x in acc[:3]]
+    checks['accept_refused_in_trace'] = bool(acc) and all((accept_result(x) or '').startswith('-1 EPERM') for _, x in acc)
+    again = ax.serves(root, 'accept_denied-retry', ax.conf(health=False), trace_extra='accept4')
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    first = accepts(Path(again['trace_file']).read_text())[:1]
+    again['first_accept4'] = [(t, x[:120]) for t, x in first]
+    checks['retry_startup_accept_by_main_thread'] = bool(first) and first[0][0] == str(again['pid']) and \
+        re.match(r'(-1 EAGAIN|\d+)', accept_result(first[0][1]) or '') is not None
+    return dict(refused=obs, retry=again), checks
+
+
+def case_accept_short(root):
+    """strace answers each thread's first accept4 with EMFILE: the start-up
+    accept on the stats listener meets a shortage. Not verified is not
+    working: the start is refused, naming the accept, the errno and that it is
+    a shortage; a retry without the fault serves."""
+    obs, checks, _ = ax.refused(root, 'accept_short', ax.conf(health=False),
+                                ['stats endpoint', 'accept', 'MFILE', 'shortage'],
+                                strace_args=['-e', 'inject=accept4:error=EMFILE:when=1'], trace_extra='accept4')
+    acc = accepts(Path(obs['trace_file']).read_text())
+    obs['accept4'] = [(t, x[:120]) for t, x in acc[:3]]
+    checks['injected_into_main_thread_accept'] = bool(acc) and acc[0][0] == str(obs['pid']) and \
+        (accept_result(acc[0][1]) or '').startswith('-1 EMFILE') and acc[0][1].rstrip().endswith('(INJECTED)')
+    again = ax.serves(root, 'accept_short-retry', ax.conf(health=False))
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+def case_accept_early(root):
+    """A scrape that connects while the start is staged, before the start-up
+    accept (held 1 s at entry by strace), is the one that accept returns: it
+    is kept, answered after the serving receipt with a complete document,
+    and later scrapes count exactly."""
+    got = {}
+
+    def early():
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            try:
+                c = socket.create_connection((L4, ax.S), timeout=0.2)
+            except OSError:
+                time.sleep(0.002)
+                continue
+            got['connected'] = time.monotonic()
+            try:
+                c.settimeout(8)
+                c.sendall(b'GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n')
+                got['answer'] = document(read_to_close(c))
+            except OSError as e:
+                got['answer'] = (None, type(e).__name__)
+            got['answered'] = time.monotonic()
+            c.close()
+            return
+
+    t = threading.Thread(target=early, daemon=True)
+    t.start()
+    px = launch(root, 'accept_early', ax.conf(health=False), trace_extra='accept4',
+                strace_args=['-e', 'inject=accept4:delay_enter=1000000:when=1'])
+    serving = wait_serving(px)
+    t.join(10)
+    obs = dict(serving=serving, early_connected=got.get('connected') is not None,
+               early_answer=[got.get('answer', (None, 'none'))[0], got.get('answer', (None, 'none'))[1][:80] if got.get('answer', (None,))[0] != 200 else 'complete'])
+    if serving:
+        obs.update(scraped_delta(ax.S, 'accept_early'))
+    obs['rc'] = px.stop()
+    acc = accepts(px.trace.read_text())
+    obs['accept4'] = [(tid, x[:120]) for tid, x in acc[:3]]
+    first = acc[0] if acc else (None, '')
+    checks = dict(serves=serving, early_client_connected=obs['early_connected'],
+                  early_client_answered=obs['early_answer'][0] == 200,
+                  startup_accept_returned_it=first[0] == str(px.pid) and re.fullmatch(r'\d+ \(DELAYED\)', accept_result(first[1]) or '') is not None,
+                  metrics_after=obs.get('metrics') == [200, 200] and obs.get('accepted_delta') == 12,
+                  relays_exact=obs.get('exact') == 12, clean_exit=obs['rc'] == 0)
+    return obs, checks
+
+
+def refused_preflight(root, name, call, count, errno, words, pattern):
+    """The start-up test of a scrape's client I/O, faulted from exec at one
+    call of a size nothing else in a run asks for: refused, naming the call
+    with its errno and byte counts; the trace shows the fault met that call;
+    a retry without it serves."""
+    install = ax.seccomp_arg(call, ax.RET_ERRNO | errno, arg=2, value=count)
+    obs, checks, _ = ax.refused(root, name, ax.conf(health=False), words, preexec_fn=install, trace_extra=call)
+    hit = [ln[:160] for ln in Path(obs['trace_file']).read_text().splitlines() if re.search(pattern, ln)]
+    obs['faulted_calls'] = hit[:3]
+    checks['fault_met_the_call'] = len(hit) >= 1
+    checks['refused_within_bound'] = obs['seconds'] <= 2 + 2
+    again = ax.serves(root, f'{name}-retry', ax.conf(health=False))
+    checks.update({f'retry_{k}': v for k, v in ax.served(again).items()})
+    return dict(refused=obs, retry=again), checks
+
+
+# The start-up test's answer, "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection:
+# close\r\n\r\n", is 57 bytes; it is read back with one read of 58.
+REPLY_LEN = 57
+
+
+def case_client_io_readback(root):
+    """The read that takes the test answer back answers EIO."""
+    return refused_preflight(root, 'client_io_readback', 'read', REPLY_LEN + 1, ax.EIO,
+                             ['stats endpoint', 'read back 0 of', f'{REPLY_LEN}', 'IO'],
+                             rf'\bread\(\d+, .*, {REPLY_LEN + 1}\)\s+= -1 EIO')
+
+
+def case_client_io_reply(root):
+    """The write of the test answer answers EPIPE."""
+    return refused_preflight(root, 'client_io_reply', 'write', REPLY_LEN, ax.EPIPE,
+                             ['stats endpoint', 'write', 'PIPE', f'0 of {REPLY_LEN}'],
+                             rf'\bwrite\(\d+, "HTTP/1\.1 200 OK.*, {REPLY_LEN}\)\s+= -1 EPIPE')
+
+
 CASES = dict(port_zero=case_port_zero, timeouts_refused=case_timeouts_refused, silent_stop=case_silent_stop,
              accept_retry=case_accept_retry, client_io_failure=case_client_io_failure,
              client_io_after=case_client_io_after, client_io_eof=case_client_io_eof,
-             client_io_eintr=case_client_io_eintr)
+             client_io_eintr=case_client_io_eintr, accept_denied=case_accept_denied, accept_short=case_accept_short,
+             accept_early=case_accept_early, client_io_readback=case_client_io_readback,
+             client_io_reply=case_client_io_reply)
 
 
 def main():

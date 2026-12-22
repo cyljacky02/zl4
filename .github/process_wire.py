@@ -252,15 +252,17 @@ SUITES = {
         degraded_init''',
                            minutes=12),
     'aux_startup': runner('aux_startup.sh', '''valid stats_taken stats_absent stats_denied signals_refused thread_spawn
-        transparent tuning_denied decision_poll_fault decision_poll_unreadable decision_poll_eintr signal_staged''',
+        transparent tuning_denied decision_poll_fault decision_poll_unreadable decision_poll_eintr signal_staged
+        signal_at_probe signals_wait_refused signals_wait_fault health_connect_denied start_time''',
                           driver='aux_startup.py'),
     'stats_endpoint': runner('aux_startup.sh', '''port_zero timeouts_refused silent_stop accept_retry client_io_failure
-        client_io_after client_io_eof client_io_eintr''', driver='stats_endpoint.py'),
+        client_io_after client_io_eof client_io_eintr accept_denied accept_short accept_early client_io_readback
+        client_io_reply''', driver='stats_endpoint.py'),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),
     'lifecycle_receipts': runner('lifecycle_receipts.sh', '''stalled_activation stalled_stop stalled_update
         stalled_then_read log_err_receipts log_err_refused log_err_partial overflow_pipe overflow_socket control_pipe
         control_socket partial_init_stalled statx_refused reopen_refused first_scrape_counts upstream_tuning
-        upstream_refused'''),
+        upstream_refused clamped_refused'''),
     'policy_update': runner('policy_update.sh', '''restart_counterexample identical a_to_b rejected health_delay
         socket_exists cli_exclusive unrelated_rr_state hash_weights memory_churn client_bounded socket_dir_untrusted
         rollback_cohorts held_retirement rollback_late identical_traffic rejected_traffic held_borrow'''),
@@ -275,15 +277,15 @@ SUITES = {
         inherit_control own_stray own_withdraw borrow_idle borrow_active borrow_refused borrow_fatal borrow_claimed
         borrow_late_failure borrow_mismatch borrow_udp borrow_unreadable_so_type borrow_unreadable_so_domain
         borrow_unreadable_so_protocol borrow_unreadable_so_acceptconn borrow_unreadable_ipv6_v6only
-        borrow_unreadable_tcp_nodelay'''),
+        borrow_unreadable_tcp_nodelay borrow_cloexec_refused'''),
     'runner_check': Suite('runner_check.sh plan_wire.py', 'pick pick-pinned reuse orphan', [
         (i, ['bash', 'test/wire/runner_check.sh', '@BIN@', 'test/wire/plan_wire.py', '@OUT@/run', i, case, *extra],
          {'WATCHDOG': '300'})
         for i, case, extra in (('pick', 'pick', []), ('pick-pinned', 'pick', ['--cpu', '@LASTCPU@']),
                                ('reuse', 'reuse', []), ('orphan', 'orphan', []))], ident='label', minutes=12),
 
-    'health_evidence': runner('run-health-evidence.sh', 'evidence-ABC evidence-CBA descriptors-AB sendres-AB', lists=False, labelled=False,
-                              own='scenario order'),
+    'health_evidence': runner('run-health-evidence.sh', 'evidence-ABC evidence-CBA descriptors-AB sendres-AB denied-AB',
+                              lists=False, labelled=False, own='scenario order'),
     'health_turns': runner('run-health-turns.sh', '''many-fwd-BQ many-rev-QB scarce-fwd-BQ scarce-rev-BQ stop-fwd-BQ
         stop-fwd-QB stop-rev-B late-fwd-BQ cutoff-fwd-BQ paused-fwd-BQ greeting-fwd-BQ''', lists=False, labelled=False,
                            own='scenario servers listeners'),

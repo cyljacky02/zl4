@@ -16,7 +16,7 @@ import sys
 # The documented series (README, "Health checking"), written out here and not
 # read from zl4, so an added or missing one is a finding.
 RESULTS = ('pass', 'fail', 'none')
-REASONS = ('descriptor', 'source_port', 'send_resource', 'local_other')
+REASONS = ('descriptor', 'source_port', 'send_resource', 'local_other', 'denied')
 OUTCOMES = ('pass', 'fail', 'unknown')
 PER_LISTENER = ('zl4_listener_fail_open', 'zl4_health_in_flight', 'zl4_health_waiting',
                 'zl4_health_oldest_wait_ms', 'zl4_health_turn_wait_max_ms')

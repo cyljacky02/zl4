@@ -64,6 +64,10 @@ Cases:
                       not per flow, and as not applied: no line says or
                       implies any part took effect; no `[error]` line is
                       written.
+  clamped_refused     `rcvbuf 3g` on a TCP listener, every SO_RCVBUF refused
+                      from exec (seccomp): flows relay, and the listener's
+                      and the upstream line each name 3221225472 and the
+                      2147483647 actually asked and refused, once.
 """
 import argparse, fcntl, hashlib, json, os, platform, re, select, signal, socket as s, subprocess as sp, sys, termios, struct, threading, time
 from pathlib import Path as P
@@ -76,7 +80,7 @@ T, A_PORT, B_PORT, STATS = 24991, 24992, 24993, 24995
 clock = time.monotonic
 CASES = ['stalled_activation', 'stalled_stop', 'stalled_update', 'stalled_then_read', 'log_err_receipts', 'log_err_refused', 'log_err_partial',
          'overflow_pipe', 'overflow_socket', 'control_pipe', 'control_socket', 'partial_init_stalled', 'statx_refused', 'reopen_refused',
-         'first_scrape_counts', 'upstream_tuning', 'upstream_refused']
+         'first_scrape_counts', 'upstream_tuning', 'upstream_refused', 'clamped_refused']
 U_PORT, UB_PORT = 24996, 24997
 
 
@@ -168,7 +172,7 @@ class Proxy:
     inherits: it fills a pipe through a description of its own and a socket
     with MSG_DONTWAIT, so `w_flags` reports zl4's doing alone."""
 
-    def __init__(self, exe, root, text, name, wrap=(), kind='pipe', limits=None):
+    def __init__(self, exe, root, text, name, wrap=(), kind='pipe', limits=None, preexec=None):
         self.exe, self.root, self.name, self.kind = exe, root, name, kind
         self.cfg = root / f'{name}.conf'
         self.cfg.write_text(text)
@@ -184,6 +188,7 @@ class Proxy:
         self.buf = bytearray()
         self.wrap = list(wrap)
         self.limits = limits
+        self.preexec = preexec
 
     def w_flags(self):
         """O_NONBLOCK on the inherited end: must stay as the driver set it."""
@@ -234,6 +239,8 @@ class Proxy:
             import resource
             lim = self.limits
             pre = lambda: resource.setrlimit(resource.RLIMIT_AS, (lim, lim))
+        if self.preexec:
+            pre = self.preexec
         self.p = sp.Popen(self.wrap + [str(self.exe), '-c', str(self.cfg)], stderr=self.w, stdout=sp.DEVNULL, cwd=self.root, preexec_fn=pre)
         self.pidfd = os.pidfd_open(self.p.pid)
         self.t0 = clock()
@@ -1071,6 +1078,58 @@ def case_upstream_refused(exe, root):
                   # Every option was refused, SO_KEEPALIVE included: no line
                   # may say or imply that any part of it took effect.
                   none_implies_success=all('not applied' in l and not re.search(r"partly|adjusted|kernel's default|is on|enabled", l) for l in upstream),
+                  no_errors=not obs['errors'],
+                  stops=stop['exited_in_window'] and stop['rc'] == 0)
+    return obs, checks
+
+
+def case_clamped_refused(exe, root):
+    """`rcvbuf 3g` on a TCP listener: more than setsockopt's int, so
+    2147483647 is asked, and a seccomp filter installed before exec answers
+    every setsockopt(SOL_SOCKET, SO_RCVBUF) with ENOPROTOOPT, the listener's
+    and each upstream socket's. Every flow relays; the listener's line and
+    the upstream line each name the configured value and the value actually
+    asked and refused, once; strace shows the kernel refused 2147483647."""
+    import aux_startup as ax  # its seccomp filter
+    buf_fp = ax.seccomp_program(1, 8, 92)  # SOL_SOCKET, SO_RCVBUF, ENOPROTOOPT
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    nr_seccomp = {'aarch64': 277, 'x86_64': 317}[platform.machine()]
+
+    def install():
+        if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.syscall(nr_seccomp, 1, 0, ctypes.byref(buf_fp[1])) != 0:
+            os._exit(98)
+    a = Backend('A', A_PORT)
+    text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
+            f'listen tcp {H}:{T} {{\n  rcvbuf 3g\n  server {H}:{A_PORT}\n}}\n')
+    log = root / 'trace-setsockopt.txt'
+    px = Proxy(exe, root, text, 'clamped_refused', wrap=['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt'],
+               preexec=install)
+    n = 4
+    try:
+        px.launch()
+        up = px.wait_text('] serving: ', 5)
+        tcp = [trip(f'cr{i}') for i in range(n)]
+        try:
+            stop = stop_observed(px)
+        except RuntimeError as e:
+            stop = dict(exited_in_window=False, rc=px.p.poll(), stop_error=str(e))
+        px.drain()
+        out = px.text()
+    finally:
+        px.close()
+    calls = [m.groups() for m in map(TUNED.search, log.read_text().splitlines()) if m]
+    rcv = [(v, r) for k, v, r in calls if k == 'SO_RCVBUF']
+    lines = [l for l in out.splitlines() if 'rcvbuf' in l]
+    listener = [l for l in lines if f'{H}:{T}' in l]
+    upstream = [l for l in lines if l.startswith('[warn ] upstream sockets:')]
+    obs = dict(up=up, tcp=tcp, rcvbuf_calls=rcv[:6], listener_lines=listener, upstream_lines=upstream,
+               errors=errors(out)[:5], **stop)
+    names = lambda l: '3221225472' in l and '2147483647' in l and 'NOPROTOOPT' in l and 'not applied' in l
+    checks = dict(served=up, relays=all(r == f'A:cr{i}' for i, r in enumerate(tcp)),
+                  kernel_refused_int_max=len(rcv) >= 1 + n and all(v == '2147483647' and r == '-1' for v, r in rcv),
+                  listener_named_once_with_value_asked=len(listener) == 1 and names(listener[0]),
+                  upstream_named_once_with_value_asked=len(upstream) == 1 and names(upstream[0]),
                   no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks

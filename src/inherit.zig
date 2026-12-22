@@ -109,9 +109,9 @@ pub fn passedCount(listen_pid: ?[]const u8, listen_fds: ?[]const u8, self_pid: i
 
 /// Match each of `fds` to the `listen tcp` block whose address it is bound
 /// to, or refuse, logging every reason. On success the run owns `fds` (each
-/// is marked close-on-exec) and `release` closes them; on refusal nothing of
-/// them has been changed or closed: the process's exit closes them, which
-/// leaves the holder's sockets listening.
+/// is marked close-on-exec, or the start is refused) and `release` closes
+/// them; on refusal no socket has been changed or closed: the process's exit
+/// closes the descriptors, which leaves the holder's sockets listening.
 pub fn adopt(cfg: *const config.Config, fds: []const sys.fd_t) Error!Inherited {
     var self = Inherited{ .nlisteners = cfg.listeners.len };
     var refused = false;
@@ -134,12 +134,18 @@ pub fn adopt(cfg: *const config.Config, fds: []const sys.fd_t) Error!Inherited {
         sys.err("reuseport_steer cpu attaches a program to the listeners' SO_REUSEPORT group, and an inherited socket's group is its holder's: refused rather than change it", .{});
         refused = true;
     }
+    // Last, once every socket is accepted. The flag is this process's own
+    // descriptor's: the holder's is not touched.
+    if (!refused) for (self.row()) |fd| {
+        if (fd < 0) continue;
+        const err = linux.errno(linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC));
+        if (err == .SUCCESS) continue;
+        sys.err("inherited descriptor {d} could not be marked close-on-exec: fcntl(F_SETFD, FD_CLOEXEC) was refused with {s} (errno {d})", .{ fd, std.enums.tagName(linux.E, err) orelse "an unnamed errno", @backingInt(err) });
+        refused = true;
+    };
     if (refused) {
         sys.err("the inherited sockets were left as they were: nothing was bound, shut down or changed", .{});
         return error.InheritedRefused;
-    }
-    for (self.row()) |fd| {
-        if (fd >= 0) _ = linux.fcntl(fd, linux.F.SETFD, linux.FD_CLOEXEC);
     }
     return self;
 }

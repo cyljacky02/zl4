@@ -392,9 +392,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- auxiliaries (#177) -------------------------------------------------
     // What the configuration asks for besides the workers and the stop
-    // signals is required: the health checker's allocations and the stats
-    // endpoint's socket and storage are had here, before any worker is
-    // staged, or the start is refused, naming which and why. The stats port
+    // signals is required: the health checker's allocations and a probe's
+    // socket and connect, and the stats endpoint's socket, storage, client
+    // I/O and accept are had or asked here, before any worker is staged, or
+    // the start is refused, naming which and why. The stats port
     // is bound before any check slot, with the plan's listeners, so a slot's
     // bind(0) cannot take it (#171).
     var aux = Auxiliaries{
@@ -512,6 +513,9 @@ const Auxiliaries = struct {
             sys.err("health checker: `health` asks for active checks of {d} server(s), and the checker could not be prepared ({s}), so the start is refused before anything is staged", .{ checked, @errorName(e) });
             return e;
         };
+        // A checker whose probes this host refuses would serve checks that
+        // can never be issued: asked once here, needing no backend.
+        if (checked > 0) try self.checker.verify();
         if (cfg.stats) |addr| {
             var b: [64]u8 = undefined;
             self.stats.open() catch |e| {
@@ -652,14 +656,36 @@ const StopSignals = struct {
         errdefer sys.closeFd(fd);
         // `wait` polls the descriptor. A policy that allows signalfd4 and
         // refuses the poll would leave the same process nobody can stop, so
-        // the poll is asked once here, where a refusal can still be one.
-        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
-        const polled = linux.errno(linux.poll(&pfd, 1, 0));
+        // the poll is asked once here, where a refusal can still be one: the
+        // very call `wait` makes (two descriptors and WAIT_MS), not a
+        // smaller one a filter could tell apart: seccomp sees a call's
+        // arguments, not the descriptors they point to. The second is
+        // `never_open`, which poll reports (POLLNVAL) without waiting, so a
+        // start does not sit out WAIT_MS. Nothing is read: a signal it sees
+        // stays queued for the activation decision.
+        var pfd = waitSet(fd, never_open);
+        const polled = linux.errno(linux.poll(&pfd, pfd.len, WAIT_MS));
         if (polled != .SUCCESS and polled != .INTR) {
             sys.err("poll on the signalfd was refused with {s} (errno {d}): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll", .{ errnoName(polled), @backingInt(polled) });
             return error.StopSignalsUnavailable;
         }
         return .{ .fd = fd };
+    }
+
+    /// The longest `wait` goes without looking at the stop flag, and its
+    /// poll's timeout.
+    const WAIT_MS = 200;
+
+    /// A number no descriptor can have: Linux keeps `fs.nr_open` below it.
+    const never_open: sys.fd_t = std.math.maxInt(sys.fd_t);
+
+    /// What `wait` polls: the signalfd first, then the policy socket (-1
+    /// when there is none, which poll skips).
+    fn waitSet(signal_fd: sys.fd_t, updates_fd: sys.fd_t) [2]linux.pollfd {
+        return .{
+            .{ .fd = signal_fd, .events = linux.POLL.IN, .revents = 0 },
+            .{ .fd = updates_fd, .events = linux.POLL.IN, .revents = 0 },
+        };
     }
 
     /// At the activation decision (#178): a stop signal already queued,
@@ -710,7 +736,12 @@ const StopSignals = struct {
 
     /// Returns when a stop signal arrives, or when `stop` is set: a worker
     /// whose ring became unusable sets it (worker.zig). The flag is looked at
-    /// every 200 ms.
+    /// every WAIT_MS.
+    /// A poll that fails is asked again every WAIT_MS, never spun on. While
+    /// it fails no stop signal is read: the log says so once, with the
+    /// errno, and once more when the poll works again. The stop flag still
+    /// ends the wait; whether a run whose signals cannot be read should end
+    /// is not decided here (#177).
     /// `updates`, when the configuration has a policy socket, is served
     /// between polls; the signal descriptor is always looked at first.
     /// Every wake also looks again at any listener's fail-open change left
@@ -718,25 +749,29 @@ const StopSignals = struct {
     /// later input arrives.
     fn wait(self: StopSignals, stop: *const std.atomic.Value(bool), updates: ?*policy.Control, groups: []upstream.Group) Cause {
         var info: [128]u8 = undefined; // one signalfd_siginfo
+        var failed: u64 = 0;
         while (!stop.load(.acquire)) {
             // Lines a slow reader left kept go out when it has room.
             sys.Stderr.pump();
             for (groups) |*g| g.recheckFailOpen();
-            var pfd = [_]linux.pollfd{
-                .{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 },
-                .{ .fd = if (updates) |u| u.fd else -1, .events = linux.POLL.IN, .revents = 0 },
-            };
-            const rc = linux.poll(&pfd, 2, 200);
+            var pfd = waitSet(self.fd, if (updates) |u| u.fd else -1);
+            const rc = linux.poll(&pfd, pfd.len, WAIT_MS);
             switch (linux.errno(rc)) {
-                .SUCCESS => if (rc == 0) continue,
-                .INTR => continue,
-                // `open` saw this poll work, so it is a shortage that
-                // passes. Waited out, never spun on.
-                else => {
-                    sys.sleepMs(200);
+                .SUCCESS => if (failed > 0) {
+                    sys.info("stop signals: poll on the signalfd works again after {d} failed polls; stop signals are read again", .{failed});
+                    failed = 0;
+                },
+                .INTR => {},
+                // `open` saw this very poll work. Waited out, never spun on.
+                else => |e| {
+                    if (failed == 0)
+                        sys.err("stop signals: poll on the signalfd failed with {s} (errno {d}); no stop signal is read while it fails; asked every {d} ms, and said once until it works", .{ errnoName(e), @backingInt(e), WAIT_MS });
+                    failed +|= 1;
+                    sys.sleepMs(WAIT_MS);
                     continue;
                 },
             }
+            if (linux.errno(rc) == .INTR or rc == 0) continue;
             if (pfd[0].revents == 0) {
                 if (updates) |u| u.serve();
                 continue;

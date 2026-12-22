@@ -370,8 +370,8 @@ tuning flags (see [Required facilities at startup](#required-facilities-at-start
 upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met.
 
-The one process-wide structure the data path touches is the kernel's fd
-table, and it is sized once, before the first thread exists: `presize_fds`
+Besides the shared state above, the process-wide structure the data path
+touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
 (default on) grows it to `2 × max_conns + 128` entries at startup. Left to
 grow on demand, each doubling is a `synchronize_rcu()` once the process is
 multi-threaded — 12–17 ms during which no worker can accept or connect
@@ -760,8 +760,11 @@ What an update does and does not do:
   thread already looking, so a line can follow the update's answer. It is
   not a record of every state: a change undone before any look is not
   logged. The looks are bounded; a change still unsettled after them is
-  looked at again by the main thread within about 200 ms once inputs hold
-  still, with or without a later input.
+  left marked and looked at again each time the main thread wakes, with
+  or without a later input. The main thread wakes at least every 200 ms
+  (its poll's timeout), more often on a signal or an update. That is how
+  often it looks, not a bound on when the change settles: a look that
+  overlaps another health transition leaves it marked for the next wake.
 * Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
   per server each) and one copy per worker. No earlier generation is
   retained. A candidate is parsed on its own pages, returned when it is
@@ -838,13 +841,23 @@ counted against the one it was meant for.
 A check has three outcomes. It passes when the TCP handshake completes in
 time, and fails when the backend refuses, the network reports it unreachable,
 or nothing answers within `health_timeout`. When this host cannot issue the
-check at all (no descriptor, no automatic source port, no socket memory) the
+check at all (no descriptor, no automatic source port, no socket memory, or
+this host's own policy refuses its socket or connect) the
 outcome is unknown: it moves neither the rise nor the fall count, leaves the
 backend UP or DOWN as it was, and does not refresh the time of the last real
 result. The log says once per episode which check was not issued and why.
 An issued check whose answer this host could not read (its socket error
 could not be read, or a late look could not date it) is an unknown of the
 same kind, counted as `local_other` and logged every time.
+A connect refused at once with EPERM or EACCES comes only from this host:
+a seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule that
+refuses the SYN or a `prohibit` route. It is an unknown, `denied`, and so is
+EPERM as a connect's completed error. Any other errno a connect returns at
+once that is not the network's answer (refused, network or host
+unreachable, timed out, reset, host or network down) is `local_other`. A
+connect that completes with EACCES stays a fail: that is also how an
+ICMPv6 "administratively prohibited" from any router on the way arrives,
+and the checker cannot tell the two apart.
 An unfunded check refused a descriptor or socket memory waits if another
 unfunded check is in flight; otherwise its turn is an unknown. A funded
 check returns its socket to its own pool, not to this queue. An unfunded
@@ -863,7 +876,7 @@ index in it:
 | `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
 | `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
 | `zl4_health_stale` | 1 once that result is older than the bound |
-| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`), or `none` |
+| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`, `denied`), or `none` |
 | `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
 | `zl4_health_unissued` | the unknowns by `reason` |
 | `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
@@ -1044,7 +1057,8 @@ listening TCP stream, matches no `listen tcp` block, or has `IPV6_V6ONLY`
 on for `[::]`. This wildcard must accept both IPv4 and IPv6; a specific
 IPv6 address such as `[::1]` need not.
 zl4 must be able to read the required options, including `SO_PROTOCOL` and
-`TCP_NODELAY`. `nodelay` must agree with the socket's `TCP_NODELAY`.
+`TCP_NODELAY`, and to mark each passed descriptor close-on-exec
+(`fcntl(F_SETFD)`). `nodelay` must agree with the socket's `TCP_NODELAY`.
 `defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker
@@ -1054,7 +1068,13 @@ descriptor, says so, and its ring's reference lasts until the process exits.
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
 could end the process, and that drains nothing. A seccomp profile written for
-zl4 must allow `signalfd4`.
+zl4 must allow `signalfd4`, and `poll` or `ppoll`: the start asks the very
+poll the wait makes (two descriptors, 200 ms), so a profile that refuses it
+refuses the start. That one poll answers at once, so it does not delay the
+start. If the poll fails later, while zl4 serves, no stop signal is read until
+it works again: the log says so once, with the errno, and once more when it
+works again. zl4 keeps serving meanwhile and asks again every 200 ms; it does
+not exit on its own for that.
 
 ### Exit status
 
@@ -1074,7 +1094,7 @@ What the configuration asks for must work before zl4 serves, or the start is
 refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
-- the stop signals (`signalfd`);
+- the stop signals (`signalfd`, and the poll that waits for them);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of
@@ -1082,13 +1102,26 @@ errno:
   socketpair (never the listener or its queue, and counted nowhere): the
   same wait, request read and answer writes a scrape uses must read back
   the whole test request and deliver the whole test answer within the
-  client bound, or the start is refused naming the call and errno, or the
-  bytes read. It proves those calls work in this process, not TCP: an
-  accept, or a refusal specific to TCP sockets, is first met by a real
-  scrape, and a failure after activation is logged once and outlived, not
-  a refusal;
-- `health`: the checker's memory, had before any worker is staged, and its
-  thread;
+  client bound, or the start is refused naming the call, its errno and the
+  bytes it moved. Then the listener itself: one poll of it and one
+  `accept4` with the flags a scrape's accept uses. Nothing queued (EAGAIN)
+  shows the accept works; a client already queued, one that connected
+  while the run was staged, is kept and answered once the run serves. An
+  accept refused (by a seccomp profile, say) refuses the start, and so
+  does one that meets a shortage (EMFILE, ENFILE, ENOBUFS, ENOMEM), said
+  as a shortage: an accept that did not work is not verified. These prove
+  the calls work when the start asks them, not on a TCP client's socket
+  and not later: a refusal first met by a real scrape after activation is
+  logged once and outlived, not a refusal;
+- `health`: the checker's memory and, for each address family the checks
+  use, a TCP socket, a connect on it and its socket error read back, had
+  before any worker is staged, and its thread. The connect is to
+  AF_UNSPEC: it reaches no address and sends nothing, so it needs no
+  backend, and a profile that refuses `socket` or `connect` refuses the
+  start, naming the call and errno. A policy that refuses only some
+  destinations (a netfilter rule, a cgroup connect hook, a `prohibit`
+  route) is not seen here; the checks meet it, each an unknown (`denied`),
+  never a fail;
 - the stats endpoint's thread;
 - the listening sockets' required options: `SO_REUSEADDR`, `SO_REUSEPORT`,
   dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs
@@ -1147,7 +1180,9 @@ said apart:
 These receipts are written at every `log` level, `log err` included, and so
 are `shutting down`, each `worker N: listeners withdrawn`, `partial start`
 and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
-larger than setsockopt's int is asked as 2147483647 and said so). Receipts
+larger than setsockopt's int is asked as 2147483647 and said so; if the
+kernel then refuses it, the line names both the configured value and the
+2147483647 refused). Receipts
 keep their `[info ]` tag and deviations their `[warn ]` tag.
 
 Which writes can wait for stderr's reader depends on what stderr is,
@@ -1173,11 +1208,15 @@ whoever started zl4 shares them. No thread waits for another thread
 writing a line either. A thread copies its line, then claims room with a
 strong compare-and-swap, at most 1024 attempts (a strong swap fails only
 when another thread's claim moved the store's tail first; past that its
-line is dropped and counted), and marks it written. It then writes kept
+line is dropped and counted), and marks it written. The same swap takes
+the count of lines dropped since the last claim, so that count is written
+in this line's record, ahead of it, even if a later line's writer
+finishes first. It then writes kept
 lines out only if no other thread is doing so, and otherwise leaves them
 to that thread and returns. The thread writing them out writes no further
-than the store's end as it was when it began, plus at most one count of
-dropped lines, and looks again at most eight times for lines marked
+than the store's end as it was when it began, plus at most one record of
+its own for a count no line took, which it adds only where the store's
+end still is, and looks again at most eight times for lines marked
 meanwhile; it stops at a line another thread has claimed but not yet
 marked, and when the reader has no room. So a thread
 stopped while it holds a claim or writes lines out (descheduled, traced)
@@ -1189,7 +1228,12 @@ kept, in order, and goes out with the next line written or the main
 thread's next periodic check while the run serves. What is kept is
 bounded by a fixed store (currently 256 KiB, not a promised size); past
 it, lines are dropped and counted, and a `[warn ] N log line(s) were
-dropped here` record takes their place in the order, written once. At
+dropped here` record takes their place in the order, once per gap: ahead
+of the first line kept after them, or on its own once the reader has
+taken everything kept. Drops past 65535 in one gap, or of a line whose
+writer lost every attempt, are counted aside and go with the next count
+written, which can then come after a line kept later than they were
+dropped. At
 exit zl4 writes only what the reader has room for at that moment and
 does not wait. So a stalled reader cannot hold the activation, the stop
 or an update's answer, but it does not get the lines it did not read: a
@@ -1597,9 +1641,9 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
-| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too) and `connect` (the backend's: also in `zl4_connect_failed`). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory` and `source` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too), `connect` (the backend's: also in `zl4_connect_failed`) and `cell_flows` (the flow's enforced cell already holds its `max_flows` bindings, retiring ones included; #182). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source` and `cell_flows` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
-| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park) and `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
+| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park), `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send) and `budget` (the triggering datagram would exceed an enforced cell's send budget; that datagram is counted in `zl4_udp_rejected{direction="up",reason="budget"}`, not under `move`; #182). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
@@ -1632,8 +1676,10 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 * `received` counts datagrams taken off a socket, even empty and oversized
   ones. `rejected{direction,reason}` partitions pre-queue losses into
   `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`,
-  `move`. `flows_refused` breaks down `admission`, and `moves_refused` breaks
-  down `move` (#172). `deferred` is a gauge of datagrams
+  `move`, `budget`. `flows_refused` breaks down `admission`, `moves_refused`
+  breaks down `move` (#172; with its own `budget` reason for a move's
+  trigger, whose datagram is in `budget`, not `move`), and `zl4_cell_shed`
+  breaks down `budget` by cell, scope and kind (#182). `deferred` is a gauge of datagrams
   retained before queueing, currently zero: a refused send is shed, never
   retried. A parked receive hasn't taken another datagram yet.
 * `packets_up` and `packets_down` keep their original **queue-time** meaning,

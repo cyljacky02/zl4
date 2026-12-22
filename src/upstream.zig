@@ -4,9 +4,12 @@
 //! per-worker private state (candidates, smooth-WRR credits, affinity table)
 //! looked at again lazily whenever the group's version counter or the policy
 //! generation moves, and rebuilt only when its effective input changed, so
-//! the data path never takes a lock and never touches another worker's cache
-//! lines except for the backend counters that genuinely must be global and
-//! the policy's reader counts (ADR-0002's recorded exception, #179).
+//! the data path never takes a lock. What workers share is atomics only:
+//! flows write the per-backend counters (`ServerState`); a failed connect
+//! that ejects a backend also writes `up`, the listener's `version` and its
+//! fail-open atomics (`setUp`, `noteFailOpen`); and a look at a new
+//! generation takes a policy loan (the reader counts). ADR-0002 and the
+//! README's "Shared-nothing workers" list each one and its writers (#179).
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -61,8 +64,12 @@ pub const Unissued = enum(u8) {
     /// Any other refusal by this host before the probe left it; also an
     /// issued probe whose answer this host could not read or date (#170).
     local_other,
+    /// Refused by this host's policy (EPERM, EACCES from socket or connect:
+    /// a seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule,
+    /// a `prohibit` route), never the backend's answer (#169).
+    denied,
 
-    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other };
+    pub const reasons = [_]Unissued{ .descriptor, .source_port, .send_resource, .local_other, .denied };
 
     pub fn text(self: Unissued) []const u8 {
         return switch (self) {
@@ -71,6 +78,7 @@ pub const Unissued = enum(u8) {
             .source_port => "no source port",
             .send_resource => "no send resources",
             .local_other => "a local error",
+            .denied => "denied by local policy",
         };
     }
 };
@@ -107,7 +115,8 @@ pub const Evidence = struct {
 
     pub fn unknowns(self: *const Evidence) u64 {
         var n: u64 = 0;
-        for (&self.unissued) |*c| n += c.load(.monotonic);
+        // Saturating: five reasons at a quarter of the range each sum past it.
+        for (&self.unissued) |*c| n +|= c.load(.monotonic);
         return n;
     }
 };
@@ -973,18 +982,30 @@ test "views stay one generation each and return while publications race them" {
     };
     var stop: std.atomic.Value(bool) = .init(false);
     const t = try std.Thread.spawn(.{}, Writer.run, .{ &pol, &stop });
+    // Stopped and joined on every path, a failed expectation included,
+    // before the slots it publishes into are freed.
+    defer {
+        stop.store(true, .release);
+        t.join();
+    }
+    // At least 20000 looks, and on until one view came from a publication
+    // (a generation past the first), within a deadline: a run whose views
+    // all predate the writer's first publication proves nothing.
     var seen: usize = 0;
-    for (0..20000) |_| {
+    var published: usize = 0;
+    var looks: usize = 0;
+    const deadline = sys.nowMs() + 10_000;
+    while ((looks < 20000 or published == 0) and sys.nowMs() < deadline) : (looks += 1) {
         const v = g.view() orelse continue;
         seen += 1;
+        if (v.generation > 1) published += 1;
         const want: [2]bool = if (v.generation == 1) .{ true, true } else if (v.generation % 2 == 0) .{ true, false } else .{ false, true };
         try std.testing.expectEqual(want[0], v.assignable.isSet(0));
         try std.testing.expectEqual(want[1], v.assignable.isSet(1));
     }
-    stop.store(true, .release);
-    t.join();
     try std.testing.expect(pol.generation() > 1);
     try std.testing.expect(seen > 0);
+    try std.testing.expect(published > 0);
 }
 
 test "pick avoids the failed backend on retry" {

@@ -35,7 +35,7 @@ out=$(realpath "$out")
 } > "$out/identity.txt"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 21 || exit 2
+  wire_cases "$driver" 22 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0 raw=$out/raw.now

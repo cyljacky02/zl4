@@ -1119,6 +1119,10 @@ pub const Server = struct {
     /// The exposition storage `open` mapped when the document outgrows
     /// `fixed_body` (#181's per-cell series); empty otherwise.
     mapped: []align(sys.page_size) u8 = &.{},
+    /// A client the start-up accept took off the listen queue (#177): it
+    /// connected while the run was staged, and is answered first once the
+    /// endpoint serves. -1 when that accept found the queue empty.
+    early: sys.fd_t = -1,
 
     /// Bytes `serve` keeps on its own stack for the document.
     const fixed_body = 64 * 1024;
@@ -1127,8 +1131,10 @@ pub const Server = struct {
     /// anything serves (#177): the listening socket, bound before the
     /// control check slots (#171), and the storage for the largest document
     /// `reg` can render. A configured endpoint that cannot have either is a
-    /// refused start, never a run without metrics. On error nothing is held,
-    /// and the log has said which and why.
+    /// refused start, never a run without metrics. Then the calls a scrape
+    /// makes are asked before anything serves: `preflight` (a client's I/O)
+    /// and `preflightAccept` (the listener's poll and accept). On error
+    /// nothing is held, and the log has said which and why.
     pub fn open(self: *Server) (sys.Error || error{OutOfMemory})!void {
         var b: [64]u8 = undefined;
         const want = self.reg.bodyBytes();
@@ -1153,18 +1159,63 @@ pub const Server = struct {
             return e;
         };
         try self.preflight();
+        try self.preflightAccept();
     }
 
-    /// What a scrape needs of this process besides the listener: the waits,
-    /// the request read and the answer's writes on a client's socket,
-    /// exercised by `receive` and `deliver` themselves on a private AF_UNIX
-    /// socketpair (two transient descriptors), before anything serves
-    /// (#177). It passes only when the request it sent was read back whole
-    /// and its answer arrived whole, within one `client_timeout_ms`, however
-    /// often a call is interrupted. The listener and its queue are not
-    /// touched and nothing is counted. It does not exercise TCP: an accept,
-    /// or a refusal specific to TCP sockets, is first met by a real scrape,
-    /// and a failure after this is `serve`'s to report and outlive.
+    /// The listener's side of a scrape, asked once on the listener itself
+    /// before anything serves (#177): the poll `serve` makes (one
+    /// descriptor, POLLIN; with no wait here, where `serve` waits up to
+    /// STOP_LOOK_MS), then, whatever the poll said, accept4 with the flags
+    /// `serve` uses. The kernel checks the caller's right to accept and
+    /// takes a descriptor before it looks at the queue, so EAGAIN (nothing
+    /// queued) shows the accept works. A client it returns connected while
+    /// the run was staged: it is kept in `early` and answered first once the
+    /// endpoint serves, not dropped. Anything else is not verified and
+    /// refuses the start: a shortage (EMFILE, ENFILE, ENOBUFS, ENOMEM) is
+    /// said as one, which may pass by a later start; any other errno is a
+    /// refusal by this host. This proves the calls work when asked, not that
+    /// a later accept cannot be refused: that is `serve`'s to report and
+    /// outlive.
+    fn preflightAccept(self: *Server) sys.Error!void {
+        var b: [64]u8 = undefined;
+        var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        const polled = for (0..intr_tries) |_| {
+            const e = linux.errno(linux.poll(&pfd, 1, 0));
+            if (e != .INTR) break e;
+        } else linux.E.INTR;
+        if (polled != .SUCCESS) {
+            sys.err("stats endpoint {s}: poll of its listener failed with {s} (errno {d}) before anything served; scrapes could not be waited for, so not opened", .{ self.addr.str(&b), sys.errnoName(polled), @backingInt(polled) });
+            return error.Sys;
+        }
+        const accepted = for (0..intr_tries) |_| {
+            const rc = linux.accept4(self.fd, null, null, accept_flags);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS) {
+                self.early = @intCast(rc);
+                return;
+            }
+            if (e != .INTR) break e;
+        } else linux.E.INTR;
+        switch (accepted) {
+            // Nothing queued, or a client that left again: the accept works.
+            .AGAIN, .CONNABORTED => return,
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => sys.err("stats endpoint {s}: its accept met a shortage before anything served: accept4 answered {s} (errno {d}); a shortage may pass, but an accept that did not work is not verified, so not opened", .{ self.addr.str(&b), sys.errnoName(accepted), @backingInt(accepted) }),
+            else => sys.err("stats endpoint {s}: its accept was refused before anything served: accept4 answered {s} (errno {d}), so no scrape could be accepted; under a seccomp profile, allow accept4; not opened", .{ self.addr.str(&b), sys.errnoName(accepted), @backingInt(accepted) }),
+        }
+        return error.Sys;
+    }
+
+    /// What a scrape needs of this process on a client's socket: the waits,
+    /// the request read and the answer's writes, exercised by `receive` and
+    /// `deliver` themselves on a private AF_UNIX socketpair (two transient
+    /// descriptors), before anything serves (#177). It passes only when the
+    /// request it sent was read back whole and its answer arrived whole,
+    /// within one `client_timeout_ms`, however often a call is interrupted.
+    /// The listener and its queue are not touched and nothing is counted. A
+    /// refusal names the call, its errno and the bytes it moved. It does not
+    /// exercise TCP client sockets: a refusal specific to them is first met
+    /// by a real scrape, and a failure after this is `serve`'s to report and
+    /// outlive.
     fn preflight(self: *Server) sys.Error!void {
         var b: [64]u8 = undefined;
         var pair: [2]i32 = undefined;
@@ -1179,46 +1230,83 @@ pub const Server = struct {
         const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
         var private_stop = std.atomic.Value(bool).init(false);
         const end = sys.nowMs() + self.client_timeout_ms;
+        const head = "stats endpoint {s}: a test of a scrape's client I/O on a private socket";
+        const tail = "; a scrape's client I/O is not verified, so not opened";
         const sent = linux.write(pair[1], request, request.len);
+        if (linux.errno(sent) != .SUCCESS) {
+            const e = linux.errno(sent);
+            sys.err(head ++ ": the write of its {d}-byte test request failed with {s} (errno {d})" ++ tail, .{ self.addr.str(&b), request.len, sys.errnoName(e), @backingInt(e) });
+            return error.Sys;
+        }
+        if (sent != request.len) {
+            sys.err(head ++ ": the write of its test request took {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), sent, request.len });
+            return error.Sys;
+        }
         var drained: usize = 0;
-        const outcome: Answer = if (linux.errno(sent) != .SUCCESS or sent != request.len)
-            .{ .failed = .{ .what = "write of the test request", .errno = linux.errno(sent) } }
-        else if (receive(&private_stop, pair[0], end, &drained)) |a|
-            a
-        else if (drained != request.len) {
+        if (receive(&private_stop, pair[0], end, &drained)) |a| {
+            switch (a) {
+                .failed => |f| sys.err(head ++ ": {s} failed with {s} (errno {d}) after {d} of the {d} request bytes" ++ tail, .{ self.addr.str(&b), f.what, sys.errnoName(f.errno), @backingInt(f.errno), drained, request.len }),
+                else => sys.err(head ++ ": reading the request ended ({s}) after {d} of its {d} bytes" ++ tail, .{ self.addr.str(&b), endedWhy(a), drained, request.len }),
+            }
+            return error.Sys;
+        }
+        if (drained != request.len) {
             // A silent client still gets the document; this one was not
             // silent, so anything short of its request is a read that
             // does not work (end of file, nothing, or interrupted until
             // the deadline).
-            sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket read {d} of the {d} request bytes it sent within {d} ms; no scrape could be answered with certainty, so not opened", .{ self.addr.str(&b), drained, request.len, self.client_timeout_ms });
+            sys.err(head ++ " read {d} of the {d} request bytes it sent within {d} ms" ++ tail, .{ self.addr.str(&b), drained, request.len, self.client_timeout_ms });
             return error.Sys;
-        } else deliver(&private_stop, pair[0], &.{reply}, end);
+        }
+        var written: usize = 0;
+        const outcome = deliver(&private_stop, pair[0], &.{reply}, end, &written);
+        if (outcome != .answered) {
+            switch (outcome) {
+                .failed => |f| sys.err(head ++ ": the answer's {s} failed with {s} (errno {d}) after {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), f.what, sys.errnoName(f.errno), @backingInt(f.errno), written, reply.len }),
+                else => sys.err(head ++ ": the answer's write ended ({s}) after {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), endedWhy(outcome), written, reply.len }),
+            }
+            return error.Sys;
+        }
         var got: [reply.len + 1]u8 = undefined;
         var n: usize = 0;
-        while (outcome == .answered and n < got.len and sys.nowMs() < end) {
+        var why: []const u8 = "the client bound passed";
+        var errno: linux.E = .SUCCESS;
+        while (n < got.len and sys.nowMs() < end) {
             const rc = linux.read(pair[1], got[n..].ptr, got.len - n);
             switch (linux.errno(rc)) {
-                .SUCCESS => if (rc == 0) break else {
+                .SUCCESS => if (rc == 0) {
+                    why = "end of file";
+                    break;
+                } else {
                     n += rc;
                 },
                 .INTR => {},
-                else => break,
+                // All the answer was written before this read: nothing more
+                // to read is the end of it.
+                .AGAIN => {
+                    why = "nothing more to read";
+                    break;
+                },
+                else => |e| {
+                    errno = e;
+                    break;
+                },
             }
         }
-        switch (outcome) {
-            .answered => if (std.mem.eql(u8, got[0..n], reply)) return,
-            .failed => |f| {
-                sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket failed: {s} failed ({s}); no scrape could be answered, so not opened", .{ self.addr.str(&b), f.what, @tagName(f.errno) });
-                return error.Sys;
-            },
-            .client, .stopped => {},
-        }
-        sys.err("stats endpoint {s}: a test of a scrape's client I/O on a private socket did not return its answer ({s}); not opened", .{ self.addr.str(&b), @tagName(outcome) });
+        if (errno == .SUCCESS and std.mem.eql(u8, got[0..n], reply)) return;
+        if (errno != .SUCCESS)
+            sys.err(head ++ ": it read back {d} of the {d} answer bytes it sent, then read failed with {s} (errno {d})" ++ tail, .{ self.addr.str(&b), n, reply.len, sys.errnoName(errno), @backingInt(errno) })
+        else if (n >= reply.len)
+            sys.err(head ++ ": it read back {d} bytes for the {d} answer bytes it sent, and they differ" ++ tail, .{ self.addr.str(&b), n, reply.len })
+        else
+            sys.err(head ++ ": it read back {d} of the {d} answer bytes it sent ({s})" ++ tail, .{ self.addr.str(&b), n, reply.len, why });
         return error.Sys;
     }
 
     /// Release what `open` acquired, once nothing serves on it. Repeatable.
     pub fn close(self: *Server) void {
+        if (self.early >= 0) sys.closeFd(self.early);
+        self.early = -1;
         if (self.fd >= 0) sys.closeFd(self.fd);
         self.fd = -1;
         if (self.mapped.len > 0) sys.unmap(self.mapped);
@@ -1232,7 +1320,8 @@ pub const Server = struct {
         self.serve();
     }
 
-    /// Answers clients on the bound `fd` until `stop` is set.
+    /// Answers clients on the bound `fd` until `stop` is set, first the one
+    /// the start-up accept kept, if any.
     ///
     /// An accept refused for a reason that persists (no descriptor, no
     /// kernel memory) leaves the client in the listen queue, so the listener
@@ -1261,36 +1350,40 @@ pub const Server = struct {
         var unanswered: u64 = 0;
 
         while (!self.stop.load(.acquire)) {
-            if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
-            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, STOP_LOOK_MS);
-            var what: []const u8 = "accept";
-            const rc = switch (linux.errno(ready)) {
-                .SUCCESS => if (ready == 0) continue else linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK),
-                .INTR => continue,
-                else => failed: {
-                    what = "poll";
-                    break :failed ready;
-                },
-            };
-            switch (linux.errno(rc)) {
-                .SUCCESS => {},
-                // Gone or interrupted: nothing is left in the queue for it.
-                .AGAIN, .INTR, .CONNABORTED => continue,
-                else => |e| {
-                    if (refused == 0)
-                        sys.warn("stats endpoint: {s} refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ what, @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
-                    refused += 1;
-                    pause_ms = nextAcceptPause(pause_ms);
-                    continue;
-                },
+            var cfd: sys.fd_t = self.early;
+            self.early = -1;
+            if (cfd < 0) {
+                if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
+                var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+                const ready = linux.poll(&pfd, 1, STOP_LOOK_MS);
+                var what: []const u8 = "accept";
+                const rc = switch (linux.errno(ready)) {
+                    .SUCCESS => if (ready == 0) continue else linux.accept4(self.fd, null, null, accept_flags),
+                    .INTR => continue,
+                    else => failed: {
+                        what = "poll";
+                        break :failed ready;
+                    },
+                };
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    // Gone or interrupted: nothing is left in the queue for it.
+                    .AGAIN, .INTR, .CONNABORTED => continue,
+                    else => |e| {
+                        if (refused == 0)
+                            sys.warn("stats endpoint: {s} refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ what, @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
+                        refused += 1;
+                        pause_ms = nextAcceptPause(pause_ms);
+                        continue;
+                    },
+                }
+                if (refused > 0) {
+                    sys.info("stats endpoint: accepting again after {d} refused accepts", .{refused});
+                    refused = 0;
+                    pause_ms = 0;
+                }
+                cfd = @intCast(rc);
             }
-            if (refused > 0) {
-                sys.info("stats endpoint: accepting again after {d} refused accepts", .{refused});
-                refused = 0;
-                pause_ms = 0;
-            }
-            const cfd: sys.fd_t = @intCast(rc);
             defer sys.closeFd(cfd);
             switch (self.answer(cfd, body, &head)) {
                 .answered => if (unanswered > 0) {
@@ -1309,12 +1402,31 @@ pub const Server = struct {
         }
     }
 
+    /// The flags of every accept on the listener: `serve`'s and the
+    /// start-up one's.
+    const accept_flags = linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK;
+    /// An interrupted start-up call is asked again this many times.
+    const intr_tries = 4;
+
     const Answer = union(enum) {
         answered,
-        client,
+        /// The client's doing: gone (the errno that said so) or silent
+        /// past the bound, or a write that moved nothing (null).
+        client: ?linux.E,
         stopped,
         failed: struct { what: []const u8, errno: linux.E },
     };
+
+    /// Words for an outcome that is not a failed call, for the start-up
+    /// test's refusal.
+    fn endedWhy(a: Answer) []const u8 {
+        return switch (a) {
+            .client => |e| if (e) |x| sys.errnoName(x) else "no progress within the client bound",
+            .stopped => "stopped",
+            .answered => "answered",
+            .failed => |f| sys.errnoName(f.errno),
+        };
+    }
 
     /// One scrape on the accepted, nonblocking `cfd`: the request read (or
     /// `client_timeout_ms` waited for it; a client that sends nothing still
@@ -1328,7 +1440,8 @@ pub const Server = struct {
         const payload = render(self.reg, body);
         // About 110 bytes and the length's digits: it always fits `head`.
         const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
-        return deliver(self.stop, cfd, &.{ hdr, payload }, sys.nowMs() + self.client_timeout_ms);
+        var written: usize = 0;
+        return deliver(self.stop, cfd, &.{ hdr, payload }, sys.nowMs() + self.client_timeout_ms, &written);
     }
 
     /// Waits for the request until `end` and drains (and ignores) it: we
@@ -1355,7 +1468,7 @@ pub const Server = struct {
                     if (sys.nowMs() >= end) break;
                     continue;
                 },
-                .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => return .client,
+                .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => |e| return .{ .client = e },
                 else => |e| return .{ .failed = .{ .what = "read", .errno = e } },
             }
         }
@@ -1363,27 +1476,29 @@ pub const Server = struct {
     }
 
     /// Writes `parts` in order by `end`, waiting for the client between
-    /// partial writes; `stop` is checked before every write.
-    fn deliver(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, parts: []const []const u8, end: u64) Answer {
+    /// partial writes; `stop` is checked before every write. `written`
+    /// counts the bytes the client took, across the parts.
+    fn deliver(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, parts: []const []const u8, end: u64, written: *usize) Answer {
         for (parts) |part| {
             var off: usize = 0;
             while (off < part.len) {
                 if (stop.load(.acquire)) return .stopped;
-                if (sys.nowMs() >= end) return .client;
+                if (sys.nowMs() >= end) return .{ .client = null };
                 const rc = linux.write(cfd, part.ptr + off, part.len - off);
                 switch (linux.errno(rc)) {
                     .SUCCESS => {
-                        if (rc == 0) return .client;
+                        if (rc == 0) return .{ .client = null };
                         off += rc;
+                        written.* += rc;
                     },
                     .INTR => {},
                     .AGAIN => switch (awaitClient(stop, cfd, linux.POLL.OUT, end)) {
                         .ready => {},
-                        .timed_out => return .client,
+                        .timed_out => return .{ .client = null },
                         .stopped => return .stopped,
                         .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
                     },
-                    .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => return .client,
+                    .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => |e| return .{ .client = e },
                     else => |e| return .{ .failed = .{ .what = "write", .errno = e } },
                 }
             }
@@ -1772,10 +1887,24 @@ const TestPair = struct {
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     }
 
+    /// What `trickle` read: how many bytes, and the first of them.
+    const Read = struct {
+        total: usize = 0,
+        first: [1024]u8 = undefined,
+
+        /// Bytes read after the end of the answer's headers: none until
+        /// they ended within the first bytes read.
+        fn body(self: *const Read) usize {
+            const seen = self.first[0..@min(self.total, self.first.len)];
+            const end = std.mem.find(u8, seen, "\r\n\r\n") orelse return 0;
+            return self.total - (end + 4);
+        }
+    };
+
     /// Sends a request, then reads `chunk` bytes every `every_ms` until EOF
     /// or `for_ms`, so each wait of the writer sees progress well within any
-    /// bound above `every_ms`. Returns the bytes read.
-    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, total: *usize) void {
+    /// bound above `every_ms`. Records the bytes read.
+    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, read: *Read) void {
         sys.writeAll(fd, "GET /metrics HTTP/1.1\r\n\r\n");
         var buf: [4096]u8 = undefined;
         const end = sys.nowMs() + for_ms;
@@ -1783,7 +1912,11 @@ const TestPair = struct {
             const rc = linux.read(fd, &buf, @min(chunk, buf.len));
             switch (linux.errno(rc)) {
                 .SUCCESS => if (rc == 0) return else {
-                    total.* += rc;
+                    if (read.total < read.first.len) {
+                        const n = @min(rc, read.first.len - read.total);
+                        @memcpy(read.first[read.total..][0..n], buf[0..n]);
+                    }
+                    read.total += rc;
                 },
                 .INTR => continue,
                 else => return,
@@ -1818,7 +1951,7 @@ test "stats endpoint: an answer has one write budget in all, however the client 
     const pair = try TestPair.open();
     defer sys.closeFd(pair.client);
     defer sys.closeFd(pair.server);
-    var got: usize = 0;
+    var got: TestPair.Read = .{};
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
     const t0 = sys.nowMs();
     const outcome = server.answer(pair.server, body, &head);
@@ -1829,9 +1962,10 @@ test "stats endpoint: an answer has one write budget in all, however the client 
     reader.join();
     try std.testing.expect(outcome == .client);
     try std.testing.expect(took <= 500 + STOP_LOOK_MS);
-    // The budget ended a delivery in progress: part of the document, not
-    // none of it and not all of it, reached the client.
-    try std.testing.expect(got > 0 and got < render(&reg, body).len);
+    // The budget ended a delivery in progress: part of the document's
+    // body, not none of it (the headers alone) and not all of it, reached
+    // the client.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
 }
 
 test "stats endpoint: a stop ends an answer being written, between its partial writes" {
@@ -1850,7 +1984,7 @@ test "stats endpoint: a stop ends an answer being written, between its partial w
     const pair = try TestPair.open();
     defer sys.closeFd(pair.client);
     defer sys.closeFd(pair.server);
-    var got: usize = 0;
+    var got: TestPair.Read = .{};
     const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
     const stopper = std.Thread.spawn(.{}, struct {
         fn run(s: *std.atomic.Value(bool)) void {
@@ -1870,9 +2004,9 @@ test "stats endpoint: a stop ends an answer being written, between its partial w
     reader.join();
     try std.testing.expect(outcome == .stopped);
     try std.testing.expect(took <= 150 + STOP_LOOK_MS + 100);
-    // The stop came between partial writes: part of the document reached
-    // the client first.
-    try std.testing.expect(got > 0 and got < render(&reg, body).len);
+    // The stop came between partial writes: part of the document's body,
+    // not the headers alone, reached the client first.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
 }
 
 test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {

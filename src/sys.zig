@@ -934,9 +934,14 @@ const Opening = struct {
                 });
             return;
         }
-        deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
-            self.name, self.addr.str(&b), value, errnoName(e), @backingInt(e),
-        });
+        if (value > std.math.maxInt(i32))
+            deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked, and it was refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+                self.name, self.addr.str(&b), value, v, errnoName(e), @backingInt(e),
+            })
+        else
+            deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+                self.name, self.addr.str(&b), value, errnoName(e), @backingInt(e),
+            });
     }
 };
 
@@ -980,15 +985,22 @@ fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: Upstrea
     const said = &upstream_said[@backingInt(knob)];
     if (e != .SUCCESS) {
         if (firstTime(&said.refused)) switch (knob) {
-            .sndbuf, .rcvbuf, .notsent_lowat => deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
-                value, errnoName(e), @backingInt(e),
-            }),
+            .sndbuf, .rcvbuf, .notsent_lowat => if (value > std.math.maxInt(i32))
+                deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked, and it was refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                    value, v, errnoName(e), @backingInt(e),
+                })
+            else
+                deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                    value, errnoName(e), @backingInt(e),
+                }),
             .nodelay, .keepalive => deviation("upstream sockets: `" ++ @tagName(knob) ++ " on` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
                 errnoName(e), @backingInt(e),
             }),
             // About this timer alone: SO_KEEPALIVE has its own line if refused.
+            // The value asked, which is the configured one unless it was
+            // more than an int holds.
             .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` timer not applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows go on without this timer setting (best-effort tuning; named once per run)", .{
-                value, errnoName(e), @backingInt(e),
+                v, errnoName(e), @backingInt(e),
             }),
         };
         return;

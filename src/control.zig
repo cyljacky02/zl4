@@ -299,7 +299,7 @@ pub fn familiesOf(cfg: *const config.Config, cell: u16) u2 {
 }
 
 /// Why a slot could not be acquired; the names are `Unissued`'s.
-const Refusal = error{ descriptor, source_port, send_resource, local_other };
+const Refusal = error{ descriptor, source_port, send_resource, local_other, denied };
 
 fn reason(e: Refusal) Unissued {
     return switch (e) {
@@ -307,6 +307,7 @@ fn reason(e: Refusal) Unissued {
         error.source_port => .source_port,
         error.send_resource => .send_resource,
         error.local_other => .local_other,
+        error.denied => .denied,
     };
 }
 
@@ -345,6 +346,7 @@ fn open(family: Family) Refusal!sys.fd_t {
         .SUCCESS => {},
         .MFILE, .NFILE => return error.descriptor,
         .NOBUFS, .NOMEM => return error.send_resource,
+        .PERM, .ACCES => return error.denied,
         else => return error.local_other,
     }
     const fd: sys.fd_t = @intCast(rc);
@@ -369,6 +371,7 @@ fn bindPort(fd: sys.fd_t, family: Family, port: u16) Refusal!u16 {
         .SUCCESS => {},
         .ADDRINUSE, .ADDRNOTAVAIL => return error.source_port,
         .NOBUFS, .NOMEM => return error.send_resource,
+        .PERM, .ACCES => return error.denied,
         else => return error.local_other,
     }
     a = sys.localAddr(fd) catch return error.local_other;

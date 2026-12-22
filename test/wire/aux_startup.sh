@@ -43,7 +43,7 @@ mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
   # How many cases each of the two drivers has; another one's must be named.
-  case ${driver##*/} in aux_startup.py) n=12 ;; stats_endpoint.py) n=8 ;; *) n=unknown ;; esac
+  case ${driver##*/} in aux_startup.py) n=17 ;; stats_endpoint.py) n=13 ;; *) n=unknown ;; esac
   wire_cases "$driver" "$n" || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }

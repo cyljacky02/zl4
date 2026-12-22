@@ -241,7 +241,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         .udp_recv_up => onUpstreamRecv(w, si, cqe),
         .udp_send_up, .udp_send_cli => onSendDone(w, si, ud, cqe),
         // A close changes no state: its completion only ends its reference.
-        .udp_close => {},
+        .udp_close => {}, // whatever it answered, the descriptor is gone (ADR-0006)
         else => unreachable,
     }
     // As in tcp.dispatch: the handlers change state only, and a final

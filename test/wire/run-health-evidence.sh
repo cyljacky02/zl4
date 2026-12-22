@@ -17,7 +17,7 @@ exe=$(readlink -f "${1:?zl4 binary}")
 out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
 shift 2
 scenarios=("$@")
-[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(evidence:ABC evidence:CBA descriptors:AB sendres:AB)
+[[ ${#scenarios[@]} -gt 0 ]] || scenarios=(evidence:ABC evidence:CBA descriptors:AB sendres:AB denied:AB)
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not

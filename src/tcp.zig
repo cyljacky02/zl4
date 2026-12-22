@@ -231,7 +231,7 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         .tcp_recv => onRecv(w, ci, ud.dir, cqe),
         .tcp_send => onSend(w, ci, ud.dir, ud.aux, cqe),
         // A close changes no state: its completion only ends its reference.
-        .tcp_close => {},
+        .tcp_close => {}, // whatever it answered, the descriptor is gone (ADR-0006)
         else => unreachable,
     }
     // ADR-0006 in one place: the handlers above change state only. A final
@@ -931,6 +931,9 @@ fn expectClose(t: *TestWorker, r: TestRelay, fd: sys.fd_t) !Sqe {
     const s = try t.expectSqe(.CLOSE);
     try std.testing.expectEqual(fd, s.fd);
     try std.testing.expectEqual(r.close(), s.user_data);
+    // Linked or forced async, a close could be cancelled and leave its
+    // descriptor open (ADR-0006).
+    try std.testing.expectEqual(@as(u8, 0), s.flags);
     return s;
 }
 
