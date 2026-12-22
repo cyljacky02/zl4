@@ -33,8 +33,10 @@ jobs:
         # runner: whatever ubuntu-24.04 boots (7.0.0-1017-azure on
         # 2026-11-01). The others are kernel.org versions booted in a guest:
         # the kernel floor at the 6.12 line's latest stable sublevel, and the
-        # recommended kernel. A bump is a one-line change here; the per-line
-        # skip allowances are in .github/expected-skips.tsv.
+        # recommended kernel. A bump changes the lanes here, in
+        # .github/release-evidence.tsv and in the release self-tests' fixtures,
+        # or the gate fails; keep the list on one line, which the gate reads.
+        # The per-line skip allowances are in .github/expected-skips.tsv.
         kernel: [runner, 6.12.115, 6.18.60]
         optimize: [debug, fast]
         include:
@@ -49,9 +51,10 @@ jobs:
 
       # The complete accounting protocol's check, on synthetic fixtures and on
       # one lane captured from real Zig 0.17 output: what it must accept and
-      # reject (.github/account-lane-test.sh). The second run adds a case it
-      # must fail, and must fail on that case alone: a self-test that cannot
-      # fail would otherwise pass unnoticed (#113).
+      # reject (.github/account-lane-test.sh); and the release gate's. A
+      # second run of each adds a case it must fail, and must fail on that
+      # case alone: a self-test that cannot fail would otherwise pass
+      # unnoticed (#113).
       - name: Lane accounting self-test
         if: matrix.kernel == 'runner'
         shell: bash
@@ -60,18 +63,24 @@ jobs:
           bash .github/wire-lane-test.sh
           bash .github/archive-release-test.sh
           bash .github/account-lane-test.sh
-          canary="$RUNNER_TEMP/account-lane-canary.txt"
-          if ACCOUNT_LANE_TEST_CANARY=1 bash .github/account-lane-test.sh > "$canary" 2>&1; then
-            sed 's/::error::/error: /' "$canary"
-            echo '::error::account-lane-test.sh passed with a case it must fail'
-            exit 1
-          fi
-          if ! grep -Fxq '::error::account-lane.sh self-test: 1 case(s) failed: canary' "$canary"; then
-            sed 's/::error::/error: /' "$canary"
-            echo '::error::the canary run failed, but not on the canary alone'
-            exit 1
-          fi
-          echo 'canary: a wrong expectation fails the self-test, as it must'
+          canary() { # self-test, the variable that adds its canary, its last line then
+            local log="$RUNNER_TEMP/$1.canary.txt"
+            if env "$2=1" bash ".github/$1" > "$log" 2>&1; then
+              sed 's/::error::/error: /' "$log"
+              echo "::error::$1 passed with a case it must fail"
+              exit 1
+            fi
+            if ! grep -Fxq "$3" "$log"; then
+              sed 's/::error::/error: /' "$log"
+              echo "::error::the canary run of $1 failed, but not on the canary alone"
+              exit 1
+            fi
+            echo "canary: a wrong expectation fails $1, as it must"
+          }
+          canary account-lane-test.sh ACCOUNT_LANE_TEST_CANARY \
+            '::error::account-lane.sh self-test: 1 case(s) failed: canary'
+          canary release-gate-test.sh RELEASE_GATE_TEST_CANARY \
+            '::error::release-gate-test.sh: 1 case(s) failed: canary'
 
       - uses: mlugg/setup-zig@v2
         with:

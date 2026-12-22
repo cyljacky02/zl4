@@ -559,6 +559,8 @@ def main(argv):
     if argv[:1] == ['ledger'] and len(argv) == 4:
         label, rc, phases = argv[1:4]
         row = judge_ledger(sys.stdin.read(), label, rc, phases.split(','))
+        checks = row.pop('checks', None) or []
+        row.update(checks_total=len(checks), checks_not_ok=[c['check'] for c in checks if c.get('ok') is not True][:20])
         print(json.dumps(row, default=str))
         return 0 if row['verdict'] == 'pass' else 1
     print(__doc__, file=sys.stderr)
