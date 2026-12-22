@@ -163,7 +163,7 @@ copying fallback: an eligible chain with every slot owed goes out copying and
 is counted in `zc_no_slot`. `ZC_SLOTS` (`src/send_pipeline.zig:72`) comes from
 `build.zig`'s `experimental-zc-slots` option, which defaults to 4 (lines
 6-10). The mask bit is set at `src/send_pipeline.zig:530`, and only for a positive
-data completion that still owes a notification. `src/metrics.zig:211` defines
+data completion that still owes a notification. `src/metrics.zig:212` defines
 the per-worker `SlotUseMask`, which `/metrics` ORs across workers. *(Line
 reference corrected 2026-12-22: `:51` had drifted onto a doc comment of the UDP
 refusal reasons. Only this reference was re-anchored.)*
