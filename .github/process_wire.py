@@ -250,7 +250,7 @@ SUITES = {
         deadline_default health_rise health_rise_default rr_weights'''),
     'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
         alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
-        simultaneous withdrawal residual_socket limit_after_start'''),
+        simultaneous withdrawal residual_socket residual_transparent limit_after_start'''),
     'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
         steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
         degraded_init''',

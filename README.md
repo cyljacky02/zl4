@@ -76,7 +76,7 @@ is refused too, with exit status 1, a line naming its endpoint, the port and
 the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
 port, is another claim. A freed claim does not prove the old sockets have
 left the kernel, so a start also checks that a plain bind of each endpoint is
-not refused with `ADDRINUSE`. The kernel can release a run's sockets some
+not refused with `ADDRINUSE` (with `transparent`, where the listener has it). The kernel can release a run's sockets some
 milliseconds after the run has exited, because an io_uring is torn down
 asynchronously. A start that finds one still bound therefore holds its claims
 and asks again until `start_wait` is spent (1 s by default, at most 10 s, 0 for

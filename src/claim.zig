@@ -120,7 +120,8 @@ pub const Claims = struct {
             // Endpoints are the listeners in file order, then stats.
             if (!e.stats and i < borrowed.len and borrowed[i] >= 0) continue;
             if (e.addr.port == 0) continue;
-            const left = while (stillBound(e)) {
+            const transparent = !e.stats and p.cfg.listeners[i].transparent;
+            const left = while (stillBound(e, transparent)) {
                 if (sys.nowMs() - began >= p.cfg.start_wait_ms) break false;
                 waited = waited orelse e;
                 sys.sleepMs(1);
@@ -196,13 +197,17 @@ fn take(k: Key, held: usize, eps: []const plan.Endpoint) Error!sys.fd_t {
 /// Whether a plain bind of `e` (no `SO_REUSEPORT`) is refused because a
 /// socket is still bound there. TCP keeps `SO_REUSEADDR`, as the listeners
 /// do, so connections lingering in TIME_WAIT do not count; a listening
-/// socket does. Any other refusal is left to the real bind to report.
-fn stillBound(e: plan.Endpoint) bool {
+/// socket does. A listener that may bind an address no interface has
+/// (`transparent`) asks with that option too: without it the kernel answers
+/// EADDRNOTAVAIL before it looks at the port, and its predecessor's socket
+/// would go unseen. Any other refusal is left to the real bind to report.
+fn stillBound(e: plan.Endpoint, transparent: bool) bool {
     const base: u32 = if (e.proto == .tcp) linux.SOCK.STREAM else linux.SOCK.DGRAM;
     const stype: u32 = base | linux.SOCK.CLOEXEC;
     const fd = sys.socket(e.addr.family, stype, 0) catch return false;
     defer sys.closeFd(fd);
     if (e.proto == .tcp) sys.setOptSoft(fd, sys.SOL_SOCKET, sys.SO_REUSEADDR, 1);
+    if (transparent) sys.setOptSoft(fd, sys.IPPROTO_IP, sys.IP_TRANSPARENT, 1);
     // As the listeners bind: `[::]` covers IPv4 too.
     if (e.addr.family == sys.Addr.AF_INET6) sys.setOptSoft(fd, sys.IPPROTO_IPV6, sys.IPV6_V6ONLY, 0);
     var ss: posix.sockaddr.storage = undefined;
