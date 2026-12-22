@@ -93,6 +93,19 @@ good() { # root
   done
 }
 
+# For a mutation: the first lane's records become the archive's own, as the
+# proxy's peers wrote them in the guest. Only what names the build is
+# relabelled, because the binary is not in the repository.
+archived() { # evidence directory under $live/live
+  local record
+  for record in $records; do
+    sed -e "s/^revision .*/revision $rev/" -e "s/^binary-sha256 .*/binary-sha256 $sha/" \
+      -e "s/^version zl4 [^ ]* ([0-9a-f]*)/version zl4 $version (${rev:0:12})/" \
+      "$live/live/$1/6.12.115/$record.1.log" > "$lane/$record.1.log"
+  done
+  seal "$lane"
+}
+
 # For a mutation: these cases leave the manifest and every lane's evidence
 # together, resealed, so that what remains is consistent and passes.
 drop() { # <suite>.<case>...
@@ -186,6 +199,22 @@ case_ false-control 1 \
 case_ wrong-recipient-outcome 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: FAIL wrong-recipient, expected PASS' \
   'attempt "$lane/udp.exact-recipient.1.log" udp exact-recipient "FAIL wrong-recipient" "$sha"; seal "$lane"'
+
+# Genuine process-level outcomes, filed under one build: a sound proxy's
+# records pass; those of a proxy built with a one-byte relay defect fail for
+# what its peers received, and those of a harness that ran out of descriptors
+# fail too. wire-lane.sh had exited 0 over all three. Archived aarch64
+# evidence, relabelled: it checks the gate and authorizes nothing.
+case_ archived-sound-proxy 0 '' 'archived evidence'
+case_ archived-defective-proxy 1 \
+  '::error::6.12.115 control/planted-missing-pressure attempt 1: observations do not establish FAIL missing-pressure
+::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient
+::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS
+::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS' \
+  'archived neg-mutant'
+case_ archived-failed-harness 1 \
+  '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL harness-error, expected PASS' \
+  'archived neg-nofile'
 
 # Correct aggregate counts, wrong identities: as many attempts as the manifest
 # has cases, but one names a case the manifest does not.
@@ -287,7 +316,23 @@ case_ skipped-case 1 '::error::6.12.115 tcp/bytes-and-eof attempt 1: skipped a r
   'attempt "$lane/tcp.bytes-and-eof.1.log" tcp bytes-and-eof SKIP "$sha"; seal "$lane"'
 case_ unknown-outcome 1 '::error::6.12.115 tcp/bytes-and-eof attempt 1: unknown outcome: FAIL flaky' \
   'attempt "$lane/tcp.bytes-and-eof.1.log" tcp bytes-and-eof "FAIL flaky" "$sha"; seal "$lane"'
-# A writer that died: a record cut off mid-row, sealed as it was.
+# A LEAK is no outcome of a wire attempt, alone or after a PASS; and a FAIL
+# fails here though its proxy exited 0 and its lane was sealed.
+case_ leak-outcome 1 '::error::6.12.115 tcp/bytes-and-eof attempt 1: unknown outcome: LEAK' \
+  'attempt "$lane/tcp.bytes-and-eof.1.log" tcp bytes-and-eof LEAK "$sha"; seal "$lane"'
+case_ leak-after-pass 1 '::error::6.12.115 tcp/bytes-and-eof attempt 1: malformed attempt: unexpected line: outcome LEAK' \
+  'sed -i "/^outcome PASS/a outcome LEAK" "$lane/tcp.bytes-and-eof.1.log"; seal "$lane"'
+case_ zero-exit-fail 1 '::error::6.12.115 tcp/bytes-and-eof attempt 1: FAIL missing-reply, expected PASS' \
+  'attempt "$lane/tcp.bytes-and-eof.1.log" tcp bytes-and-eof "FAIL missing-reply" "$sha"
+   grep -qx "observe proxy-exit 0" "$lane/tcp.bytes-and-eof.1.log"; seal "$lane"'
+# A writer that died: what wire_case.py had written by then, or a record cut
+# off mid-row, sealed as it was; or its last write never renamed into place.
+case_ failed-writer 1 \
+  '::error::6.12.115 udp/exact-recipient attempt 1: the attempt is incomplete: it does not end with its end line' \
+  '{ echo "incomplete udp/exact-recipient attempt 1 revision $rev"; grep "^observe " "$lane/udp.exact-recipient.1.log"; } > t
+   mv t "$lane/udp.exact-recipient.1.log"; seal "$lane"'
+case_ failed-writer-leftover 1 '::error::6.12.115: udp.exact-recipient.1.log.tmp is not in SHA256SUMS' \
+  'head -c 300 "$lane/udp.exact-recipient.1.log" > "$lane/udp.exact-recipient.1.log.tmp"'
 case_ truncated-attempt 1 \
   '::error::6.12.115 udp/exact-recipient attempt 1: the attempt is incomplete: it does not end with its end line' \
   'head -c 300 "$lane/udp.exact-recipient.1.log" > t && mv t "$lane/udp.exact-recipient.1.log"; seal "$lane"'
@@ -295,6 +340,20 @@ case_ truncated-attempt 1 \
 case_ unsealed-lane 1 \
   "::error::6.12.115: the lane's SHA256SUMS could not be read: {lane}/SHA256SUMS: No such file or directory" \
   'rm "$lane/SHA256SUMS"'
+# A seal cut off mid-row; at a row boundary, with and without the record it
+# lost; and before its first row.
+case_ truncated-seal 1 '::error::6.12.115: SHA256SUMS is cut off' \
+  'head -c -10 "$lane/SHA256SUMS" > t; mv t "$lane/SHA256SUMS"'
+case_ truncated-seal-whole-rows 1 \
+  '::error::6.12.115: udp.exact-recipient.1.log is not in SHA256SUMS
+::error::6.12.115 udp/exact-recipient: no attempt' \
+  'sed -i "\$d" "$lane/SHA256SUMS"'
+case_ truncated-lane 1 '::error::6.12.115 udp/exact-recipient: no attempt' \
+  'sed -i "\$d" "$lane/SHA256SUMS"; rm "$lane/udp.exact-recipient.1.log"'
+case_ empty-seal 1 \
+  "$(for r in $records; do echo "::error::6.12.115: $r.1.log is not in SHA256SUMS"; done
+     manifest | sed -n 's/^case	\([^	]*\)	\([^	]*\)	.*/::error::6.12.115 \1\/\2: no attempt/p')" \
+  ': > "$lane/SHA256SUMS"'
 case_ unsealed-attempt 1 '::error::6.12.115: tcp.bytes-and-eof.2.log is not in SHA256SUMS' \
   'attempt "$lane/tcp.bytes-and-eof.2.log" tcp bytes-and-eof PASS "$sha"'
 case_ altered-after-seal 1 '::error::6.12.115 udp.exact-recipient.1.log: does not match SHA256SUMS' \
@@ -350,8 +409,11 @@ historical
 
 # The live receipt of #192, captured from a guest, is historical here: the
 # binary that made it is not in the repository. However it is recounted, it
-# cannot qualify another binary, even of its own revision; and the genuine
-# negative outcome captured with it stays a failure of its product cases.
+# cannot qualify another binary, even of its own revision. These records are
+# byte for byte what the guest wrote, so both receipts fail for their binary
+# and their missing lane whatever their outcomes: captured-defective-binary
+# shows only that the defective proxy's outcomes are reported besides. That
+# those outcomes alone fail the gate is archived-defective-proxy, above.
 live_rev=ad7362ad4833714fa026d8434e8de3ffe1858e09
 live_sha=31e3a39d5b4699f8ef536cb57a37d6a679d16632afff369959bd97521d459b4c
 captured() { # name, evidence, then the lines the output must hold exactly
