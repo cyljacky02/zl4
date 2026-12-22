@@ -323,7 +323,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
-    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed untrusted cell stop'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed untrusted untrusted_wait cell stop'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),

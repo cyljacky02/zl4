@@ -30,6 +30,9 @@ the automatic port range the case needs, no root.
              end, so their ports rest from their discovery
   untrusted  a table that other users could have written: no new flow for the
              distance after the start, which the log says, and then all
+  untrusted_wait  the same, and another socket holds the listener's port for
+             0.7 s of the start's `start_wait`: the distance counts from the
+             end of that wait, not from the launch
   cell       one cell's backend is gone, so its flows end as fast as they are
              asked for. Limited to 8 resting ports it leaves the others to the
              other cell, whose new clients are all served
@@ -54,9 +57,10 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
+import threading
 import time
 
-CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'untrusted', 'cell', 'stop')
+CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'untrusted', 'untrusted_wait', 'cell', 'stop')
 H = '127.0.0.1'
 VIP, OTHER, STATS, BACK, GONE = (H, 2801), (H, 2802), (H, 2803), (H, 2804), (H, 2805)
 now = time.monotonic
@@ -399,19 +403,27 @@ def successor(a, td, row, check, kill):
     check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
 
 
-def untrusted(a, td, row, check):
+def untrusted(a, td, row, check, held_s=0.0):
     q = 2.0
     shm = Path('/dev/shm') / f'zl4-reuse-test-{os.getpid()}'
     shm.mkdir(mode=0o700)
     try:
-        conf = f'workers 1\nudp_reuse_after 2s\nudp_reuse_dir {shm}\n' + listener('300ms')
+        conf = f'workers 1\nudp_reuse_after 2s\nstart_wait 5s\nudp_reuse_dir {shm}\n' + listener('300ms')
         z = Zl4(a, td, conf)
         z.stop()
         made = list(shm.iterdir())
         require(len(made) == 1 and made[0].stat().st_mode & 0o7777 == 0o600, f'the table is this user\'s alone: {made}')
         made[0].chmod(0o666)
+        if held_s:
+            foreign = udp(*VIP)
+            threading.Timer(held_s, foreign.close).start()
         z = Zl4(a, td, conf)
         up = now()
+        waited = re.search(r'start waited (\d+) ms', z.text())
+        if held_s:
+            check('the start waits for the socket that holds its port', waited and int(waited[1]) >= 500, waited_ms=waited and int(waited[1]))
+        else:
+            require(not waited, 'nobody holds the port')
         said = [ln for ln in z.text().splitlines() if 'which ports an earlier run used' in ln]
         check('the start says that it cannot trust the table, and what follows', len(said) == 1 and '[warn ]' in said[0] and
               'reuse_distance' in said[0] and str(made[0]) in said[0], said=said)
@@ -526,6 +538,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='zl4-reuse-') as td:
             try:
                 dict(late=late, silent=silent, distance=distance, untrusted=untrusted, cell=cell, stop=stop,
+                     untrusted_wait=lambda *x: untrusted(*x, held_s=0.7),
                      restart=lambda *x: successor(*x, kill=False), killed=lambda *x: successor(*x, kill=True))[a.case](a, td, row, check)
             finally:
                 sp.run(['pkill', '-KILL', '-P', str(os.getpid())])

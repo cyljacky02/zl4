@@ -2566,3 +2566,67 @@ fn drainReturnsReservations(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), recovery.slotsHeld(r.w.recovery.pools));
     try std.testing.expectEqual(@as(u64, 0), recovery.portsHeld(r.w.recovery.pools));
 }
+
+// The stop, with everything in its way at once: a reply in the ring that the
+// kernel stops short of at each submit, so the listener's descriptor has to
+// wait (ADR-0006); a port at rest (#187); and a reservation that waits for
+// that port (#173). None of them holds the drain, and the port is nobody's
+// until the process has gone.
+test "a stop ends at once with a reply still queued, a port at rest and a reservation waiting for it" {
+    try Relay.inChild(60_000, stopWithPortAtRest);
+}
+
+fn stopWithPortAtRest(r: *Relay) !void {
+    const w = &r.w;
+    r.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&r.shared.ports);
+    const p = try fundRecovery(r, 2);
+    const left = sys.Addr.fromSockaddr(&(try r.open()).sa).port;
+    const key = try sys.localAddr(r.client);
+    _ = try replaceSession(w, (try Binding.of(r, key)).si, 0);
+    try r.settle(); // the old binding retires; its port rests, and is waited for
+    try std.testing.expectEqual(@as(u32, 1), w.ports.count());
+    try std.testing.expectEqual(@as(u32, 1), w.recovery.owed);
+    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
+
+    try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "next", 4));
+    try r.settle();
+    var buf: [16]u8 = undefined;
+    const next = try peerOf(r.backend2, &buf);
+    const moved = sys.Addr.fromSockaddr(&next.peer.sa).port;
+    try std.testing.expectEqual(@as(usize, 4), linux.sendto(r.backend2, "back", 4, 0, @ptrCast(&next.peer.sa), next.peer.len));
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    const got = try r.collect(50, &cqes);
+    try std.testing.expectEqual(@as(usize, 1), got.len);
+    // The kernel takes entries up to the first it cannot start: one of these
+    // a submit, and the reply behind them.
+    for (0..4) |_| {
+        const bad = w.sqe().?;
+        bad.prep_nop();
+        bad.opcode = @fromBackingInt(255);
+        bad.user_data = (UD{ .op = .ignore }).pack();
+    }
+    w.dispatch(got[0]);
+    try std.testing.expectEqual(@as(u32, 5), w.ring.sq_ready());
+
+    r.stop.store(true, .release);
+    const began = sys.nowMs();
+    try std.testing.expectEqual(Worker.RunEnd.drained, w.run());
+    try std.testing.expect(sys.nowMs() - began < 2_000);
+    try std.testing.expectEqual(@as(sys.fd_t, -1), r.listeners[0].fd);
+    // The reply met the shutdown, not another socket under the same number.
+    try std.testing.expectEqual(@as(?usize, null), try Relay.receiveOne(r.client, 20, &buf));
+    try std.testing.expectEqual(@as(i64, 0), r.stats.udp(.down).pending.get());
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 0), w.recovery.owed);
+    try std.testing.expectEqual(@as(u32, 0), p.outstanding.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), recovery.portsHeld(w.recovery.pools));
+    try std.testing.expectEqual(@as(u32, 0), w.br.held);
+    // Both generations' ports rest on; the next run is told since when.
+    try std.testing.expectEqual(@as(u32, 2), w.ports.count());
+    for ([_]u16{ left, moved }) |port| {
+        const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+        defer sys.closeFd(other);
+        try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port }));
+    }
+}

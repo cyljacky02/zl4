@@ -22,13 +22,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 wire_shape=(--fields 'kernel machine boot_id netns range sha driver_sha version exit log idle_ended_after_s offered opened
     could least_gap_s ports_reused first_ms start_ms turned_down resting descriptors'
   --details 'held strays at refused ledger silent_s port early wrong offered opened could served first_ms taken said asked
-    resting active allocatable descriptors stop_ms exit')
+    resting active allocatable descriptors stop_ms exit waited_ms')
 driver="$here/udp_port_reuse.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 8 || exit 2
+  wire_cases "$driver" 9 || exit 2
 fi
 fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do

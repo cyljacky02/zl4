@@ -3729,6 +3729,35 @@ fn udpFailedLook(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_opened.get());
 }
 
+// #171's look and #187's rest: the look says nothing about the port. The flow
+// it ended may still send its request, and the port rests from that.
+test "a flow ended by a look that failed rests its port from its request, however late the kernel sent it" {
+    try Fixture.inChild(.{ .proto = .udp }, failedLookRestsPort);
+}
+
+fn failedLookRestsPort(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports);
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
+    w.dispatch(posted(look, negErrno(.NOMEM), 0));
+    try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
+    w.now += 50_000;
+    w.dispatch(posted(request, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
+    const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    w.now += 59_900;
+    udp.freePorts(w, 2);
+    try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port }));
+    w.now += 200;
+    udp.freePorts(w, 2);
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
+    try sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port });
+}
+
 test "a first request the kernel did not send leaves the flow unasked: the next one looks again" {
     try Fixture.inChild(.{ .proto = .udp }, udpUnsentFirstRequest);
 }
