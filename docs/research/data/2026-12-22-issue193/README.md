@@ -12,7 +12,7 @@ directory has the tools it needs and will have the record of the counted run.
 | --- | --- | --- | --- |
 | 1 | `build.sh ZIG SOURCE.tar $C OUT`, and again with `../2026-12-22-issue172-tip/movement-test-adapter.diff` | one arm64 guest | 2 |
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
-| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 1 + `cell_sustain` (#185) |
+| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 7 + at most 45 (`cell_sustain`, #185) |
 | 4 | #184's lane, by its [contract v4](../../2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
 | 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison` | the comparison guest, host otherwise idle | 95 |
 | 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C` | 1 |

@@ -2920,9 +2920,10 @@ class Together:
         for s in self.held:
             s.close()
         # A worker that found no port may refuse a little longer without
-        # asking again: recovered is when eight new flows in a row serve.
+        # asking again, and which worker a flow meets is the kernel's choice:
+        # new flows for all of the bound, then until eight in a row serve.
         m0, t0, since, row, tries, lost = metrics(), time.monotonic(), None, 0, 0, 0
-        while row < 8 and time.monotonic() - t0 < 5:
+        while (row < 8 or time.monotonic() - t0 < RECOVER_S) and time.monotonic() - t0 < 5:
             tries, at = tries + 1, round(time.monotonic() - t0, 3)
             s = self.client()
             LEDGER.udp_send(s, U, f'recover-{tries}'.encode(), want='b1')
@@ -2930,8 +2931,9 @@ class Together:
                 row, since = row + 1, at if since is None else since
             else:
                 row, since, lost = 0, None, lost + 1
+            time.sleep(0.03)
         why = changed('zl4_udp_flows_refused', m0, metrics())
-        self.check('admission.recovered', row == 8 and sum(why.values()) == lost, seen=why, count=lost, tries=tries)
+        self.check('admission.recovered', row >= 8 and sum(why.values()) == lost, seen=why, count=lost, tries=tries)
         self.bound('admission.recovered_in_time', since, since <= RECOVER_S)
         seen = []
         for k in range(6):
