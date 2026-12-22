@@ -318,13 +318,15 @@ fn inodeOnLine(line: []const u8, name: []const u8) ?u64 {
 // ---------------------------------------------------------------------------
 // tests: the Plan / Admission seam, through `config.parse` and `plan.compile`
 // as main calls them. Ports are derived from the pid, so test binaries run
-// side by side in one network namespace do not meet.
+// side by side in one network namespace do not meet, and lie below the
+// automatic range (32768 up), so the kernel gives none of them to a socket of
+// another test or program.
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
 
 fn basePort() u16 {
-    return @intCast(40000 + @as(u32, @intCast(linux.getpid())) % 1000 * 16);
+    return @intCast(16000 + @as(u32, @intCast(linux.getpid())) % 1000 * 16);
 }
 
 const Planned = struct {
