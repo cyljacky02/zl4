@@ -4,9 +4,12 @@
 //! per-worker private state (candidates, smooth-WRR credits, affinity table)
 //! looked at again lazily whenever the group's version counter or the policy
 //! generation moves, and rebuilt only when its effective input changed, so
-//! the data path never takes a lock and never touches another worker's cache
-//! lines except for the backend counters that genuinely must be global and
-//! the policy's reader counts (ADR-0002's recorded exception, #179).
+//! the data path never takes a lock. What workers share is atomics only:
+//! flows write the per-backend counters (`ServerState`); a failed connect
+//! that ejects a backend also writes `up`, the listener's `version` and its
+//! fail-open atomics (`setUp`, `noteFailOpen`); and a look at a new
+//! generation takes a policy loan (the reader counts). ADR-0002 and the
+//! README's "Shared-nothing workers" list each one and its writers (#179).
 
 const std = @import("std");
 const sys = @import("sys.zig");

@@ -370,8 +370,8 @@ tuning flags (see [Required facilities at startup](#required-facilities-at-start
 upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met.
 
-The one process-wide structure the data path touches is the kernel's fd
-table, and it is sized once, before the first thread exists: `presize_fds`
+Besides the shared state above, the process-wide structure the data path
+touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
 (default on) grows it to `2 × max_conns + 128` entries at startup. Left to
 grow on demand, each doubling is a `synchronize_rcu()` once the process is
 multi-threaded — 12–17 ms during which no worker can accept or connect
@@ -760,8 +760,11 @@ What an update does and does not do:
   thread already looking, so a line can follow the update's answer. It is
   not a record of every state: a change undone before any look is not
   logged. The looks are bounded; a change still unsettled after them is
-  looked at again by the main thread within about 200 ms once inputs hold
-  still, with or without a later input.
+  left marked and looked at again each time the main thread wakes, with
+  or without a later input. The main thread wakes at least every 200 ms
+  (its poll's timeout), more often on a signal or an update. That is how
+  often it looks, not a bound on when the change settles: a look that
+  overlaps another health transition leaves it marked for the next wake.
 * Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
   per server each) and one copy per worker. No earlier generation is
   retained. A candidate is parsed on its own pages, returned when it is
