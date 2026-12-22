@@ -528,8 +528,10 @@ def case_signals_refused(root):
 # first calibrates: an unmodified run of the same configuration with the
 # poll traced gives the decision poll's ordinal among the main thread's
 # polls (`decision_ordinal`). The faulted run injects at that ordinal and
-# requires the trace to show that very call injected: an absent or
-# mis-targeted injection fails the row.
+# requires the trace to show that very call injected. The number of polls
+# before it is not quite fixed: now and then a run has one more or less.
+# Such a run injected something else and says nothing, so it is made again,
+# calibration included, twice at most (`missed`). A third miss fails the row.
 POLL_BY_ARCH = {'aarch64': 'ppoll', 'x86_64': 'poll'}
 POLL = POLL_BY_ARCH.get(os.uname().machine, '')
 NEVER_OPEN = 2**31 - 1  # the probe's second descriptor (main.zig `never_open`)
@@ -715,6 +717,22 @@ def calibrate(root, name):
 
 
 def decision_case(root, name, inject, scenario, words=None):
+    missed = []
+    while True:
+        out, checks, d, k = decision_run(root, name + (f'-again{len(missed)}' if missed else ''), inject, words)
+        hit = d['injected_ordinals'] == [k] and d['decision_ordinal'] == k
+        if hit or len(missed) == 2:
+            break
+        missed.append(dict(calibrated=k, injected=d['injected_ordinals'], decision=d['decision_ordinal']))
+    out['missed'] = missed
+    checks['decision_poll_injected'] = decision_injected(d, scenario)
+    checks['injected_at_calibrated_ordinal'] = hit
+    return out, checks
+
+
+def decision_run(root, name, inject, words):
+    """A calibration and the faulted run at its ordinal: what was seen, its
+    checks, the faulted run's trace, and the ordinal."""
     cal, k, checks = calibrate(root, name)
     args = ['-e', f'inject={POLL}:{inject}:when={k}']
     if words is None:  # the run serves (eintr)
@@ -726,9 +744,7 @@ def decision_case(root, name, inject, scenario, words=None):
         checks.update(more)
         d = out['refused']['decision']
         out.update(calibration=cal['decision'], when=k)
-    checks['decision_poll_injected'] = decision_injected(d, scenario)
-    checks['injected_at_calibrated_ordinal'] = d['injected_ordinals'] == [k] and d['decision_ordinal'] == k
-    return out, checks
+    return out, checks, d, k
 
 
 def case_decision_poll_fault(root):
