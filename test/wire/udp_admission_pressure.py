@@ -46,6 +46,8 @@ the churn cases at every rate that refuses flows.
 Recovery: while new flows are still offered and refused, the holder closes 64
 ports (16 in the small range); the first flow must open within 250 ms of that
 and the ports must be used, and used again as flows end.
+Stop: SIGTERM comes while new flows are still offered and refused; the drain
+must end with drain_timeout, 1 s, and at most 1 s more, with status 0.
 
 Prints one JSON row. Exit 0 pass, 1 a product check failed, 2 the row says
 nothing about zl4 (a precondition or the harness failed).
@@ -80,6 +82,7 @@ B_NEW_UDP, B_NEW_TCP, B_SIX = (H, 2203), (H, 2204), ('::1', 2206)
 B_OTHER_TCP = (H, 2207)
 FLOOR = 0.5          # the declared share
 FIRST_OPEN_MS = 250  # the declared recovery bound
+DRAIN_MS, STOP_SLACK_MS = 1000, 1000  # drain_timeout, and half the workers' grace after it
 RATES = (400, 1600, 6400)
 STEP_S = 2.0
 now = time.monotonic
@@ -428,7 +431,7 @@ buffers 4096
 buffer_size 2048
 max_conns {2 * width + 8192}
 tick 20ms
-drain_timeout 1s
+drain_timeout {DRAIN_MS}ms
 listen udp {H}:{EST_UDP[1]} {{ idle_timeout 0
  server {H}:{B_EST_UDP[1]} }}
 listen tcp {H}:{EST_TCP[1]} {{ idle_timeout 0
@@ -634,9 +637,19 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                           d['udp_sessions_opened'] == n['back00'], opened=d['udp_sessions_opened'], freed=k)
             for h in hogs:
                 h.proc.kill()
+            # The stop comes while new flows are still offered and refused:
+            # neither the worker's rests nor its retries may hold the drain.
+            # The pinger's relay is never finished, so drain_timeout ends it.
+            if not free_case and not half:
+                peers['offer'].send((kind, 'stop00', rates[1], 4.0, NEW_TCP if tcp else NEW_UDP))
+                time.sleep(0.5)
             z.send_signal(signal.SIGTERM)
+            t0 = now()
             rc = z.wait(15)
+            took = round((now() - t0) * 1e3)
             check('zl4 stops cleanly', rc == 0, exit=rc)
+            check('its drain ends within the bound, offers or not', took <= DRAIN_MS + STOP_SLACK_MS, stop_ms=took,
+                  bound_ms=DRAIN_MS + STOP_SLACK_MS)
         finally:
             if z.poll() is None:
                 z.kill()
