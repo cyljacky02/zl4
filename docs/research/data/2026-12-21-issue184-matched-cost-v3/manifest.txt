@@ -1,0 +1,16 @@
+# #184 matched-cost DRIVER v3 manifest (= v2 with prober v3): frozen inputs for the counted lane (one guest)
+kernel 6.18.68-061868-generic
+boot ee87f85e-cbb3-4693-b763-9cfcd5366afc
+driver udp_matched_cost_v3.py c65fcddadce731e31d2700c6fb655d04c5290f18da49e25b4ad55f88a5991055
+driver udp_matched_cost_lib.py 7a84da4e6423b256d469b85e4dd64228f1408cd9bd8233a1bb9c109ec02a174e
+driver udp_matched_cost_host.py 093585af8e1283db9ddf0eb2f81f2acb2068c6e0db35e05fef30ce9aeda73078
+driver udp_matched_cost_probe_v3.py 69e60af3a85440f9f60e86cd6ad951088593553be460a657047a89d747974153
+driver udp_matched_cost_observer.py a5adb9cd3283785982e7c9c94f7891947419f9372a58faf20f1375c3244cded8
+script udp_matched_cost.sh 4bca23f96f37e3569598aae092c882c11fb071214efff7e5e26d120bd23a9dff
+script udp_matched_cost_lane_v3.sh 12b9b835f5a7f94f8dafbff652576c5410dcc88544fd90b33c83333c4c953fa2
+script udp_matched_cost_calibrate.py 26161eb2e176c7be5dfc9152ff0f7aea3f0c67fd90546b085666e79e152e69e6
+script udp_matched_cost_probe.py 4352961d050755ee2b5a6c7ac71725f211b1f512b999f701a0c91602226bacab
+build zl4-product 2d727284d9e4eacbe0aec1bfe38a9c610c14d234b86146495b16930a5d5e8426 zl4 1.0.0-beta.1 (0b4d138) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+build zl4-detach 7631dea28d57bf1946b070c1aa0883e811bcfcd531cc4a77d712cf0261e10ccd zl4 1.0.0-beta.1 (0b4d138-detach-detach) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+build zl4-mutant 93d728f730cacfa4b4320a579fb7ebd4a4c42ec20fd24ec0e658894a740f904f zl4 1.0.0-beta.1 (0b4d138-detach-mutant) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+source 0b4d138 zl4-0b4d138.tar.gz 6f8f355861523c65ac635ade9ed6859d8a0cb2c7acfeafef98df463ff7339f71

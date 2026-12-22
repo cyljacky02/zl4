@@ -1,0 +1,39 @@
+2026-12-21T01:12:25Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+0.17.0
+ss utility, iproute2-6.19.0
+tc utility, iproute2-6.19.0, libbpf 1.6.3
+systemd 259 (259.5-0ubuntu3.4)
+/dev/vda1        19G   16G  3.0G  84% /
+Mem:            2892         590        1167           2        1349        2302
+4
+0.00 0.00 0.00 1/216 483213
+4194304
+212992
+212992
+6f8f355861523c65ac635ade9ed6859d8a0cb2c7acfeafef98df463ff7339f71  /home/bread.guest/z167-lab/184m-1797815132-83942/zl4-0b4d138.tar.gz
+a65afed340cce6af73801efbf08d189c0665f032191cac924810a64e0b1850be  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost.py
+4bca23f96f37e3569598aae092c882c11fb071214efff7e5e26d120bd23a9dff  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost.sh
+26161eb2e176c7be5dfc9152ff0f7aea3f0c67fd90546b085666e79e152e69e6  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_calibrate.py
+093585af8e1283db9ddf0eb2f81f2acb2068c6e0db35e05fef30ce9aeda73078  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_host.py
+568c4ea0cb0cfba06c80b6ee2c79e5609b057ee196b0a0cc2f4c1e085e420fab  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_lane.sh
+7a84da4e6423b256d469b85e4dd64228f1408cd9bd8233a1bb9c109ec02a174e  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_lib.py
+4352961d050755ee2b5a6c7ac71725f211b1f512b999f701a0c91602226bacab  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_probe.py
+edf130879b6f4157676b008bcb84ee63b43b6e0956f74743e7d2be74cf251291  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_selftest.py
+7f17d90195cb418f7efb97c2a470a86e4a558604b2be49b29c4207989ecb80ec  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_matched_cost_summary.py
+6376498591c2707980c72503bfc1927cfcb5c7ddc7d7dcbc9676cf68318e4ace  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_retention_detach.patch
+c934aaa08d7d44ef173065dfad8bbbb8037e57d8a5b503fbe802574e7543e5de  /home/bread.guest/z167-lab/184m-1797815132-83942/lane-in-ab9672d/test/wire/udp_retention_mutant.patch
+cd947702fe625c1ca0ab8040e9733ab35976316337875ff484feb9274ce20c33  src-product/src/udp.zig
+2d727284d9e4eacbe0aec1bfe38a9c610c14d234b86146495b16930a5d5e8426  zl4-product.tmp
+zl4 1.0.0-beta.1 (0b4d138) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+8a1d5e2f4f77d9d25c81cf4a0eba4f42243d52fb447de7371f8d33ace2557a95  src-detach/src/udp.zig
+7631dea28d57bf1946b070c1aa0883e811bcfcd531cc4a77d712cf0261e10ccd  zl4-detach.tmp
+zl4 1.0.0-beta.1 (0b4d138-detach-detach) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+f436cd5bd9c4b6190c469b5e65088795ea4e4a525580d69529b5b045e4b66d99  src-mutant/src/udp.zig
+93d728f730cacfa4b4320a579fb7ebd4a4c42ec20fd24ec0e658894a740f904f  zl4-mutant.tmp
+zl4 1.0.0-beta.1 (0b4d138-detach-mutant) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+2d727284d9e4eacbe0aec1bfe38a9c610c14d234b86146495b16930a5d5e8426  zl4-product
+7631dea28d57bf1946b070c1aa0883e811bcfcd531cc4a77d712cf0261e10ccd  zl4-detach
+93d728f730cacfa4b4320a579fb7ebd4a4c42ec20fd24ec0e658894a740f904f  zl4-mutant
