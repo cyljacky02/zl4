@@ -28,6 +28,10 @@ Run it through udp_admission_pressure.sh: a fresh network namespace with only
   churn_block_actual         the 300 are neighbours, and flows end after
                              100 ms: the kernel searches in port order, so
                              finding one takes far longer, and more often
+  tcp_half_actual            14,500 connections to one backend, just over half
+                             the range: the kernel tries every port of one
+                             parity before the other, and connections that
+                             all get a port are offered
   tcp_held_actual            another program's TCP sockets hold every port
   tcp_conns_actual           connections to one backend hold every port
                              towards it; another backend stays reachable
@@ -66,7 +70,7 @@ import tempfile
 import time
 
 CASES = ('held_small', 'held_actual', 'own_actual', 'split_actual', 'workers2_actual', 'churn_small',
-         'churn_actual', 'churn_block_actual', 'tcp_held_actual', 'tcp_conns_actual', 'control', 'contended')
+         'churn_actual', 'churn_block_actual', 'tcp_half_actual', 'tcp_held_actual', 'tcp_conns_actual', 'control', 'contended')
 H = '127.0.0.1'
 EST_UDP, EST_TCP = (H, 2101), (H, 2102)      # listeners of the established pair
 NEW_UDP, NEW_TCP, NEW_SIX = (H, 2103), (H, 2104), (H, 2106)
@@ -399,6 +403,7 @@ def run(a, row, check):
     lo, hi = ports()
     small, case = a.case.endswith('_small'), a.case
     tcp, churn = case.startswith('tcp_'), case.startswith('churn_')
+    half = case == 'tcp_half_actual'
     free_case = case in ('control', 'contended')
     workers = 2 if case.startswith('workers2') else 1
     width = hi - lo + 1
@@ -478,9 +483,9 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                     held.insert(0, s)
                     s = sock(V4, ST)
                 s.close()
-            elif case == 'tcp_conns_actual':
+            elif case in ('tcp_conns_actual', 'tcp_half_actual'):
                 ask(peers['new'], 'hold', True)
-                for _ in range(width):
+                for _ in range(14500 if half else width):
                     s = sock(V4, ST)
                     if s.connect_ex(B_NEW_TCP) != 0:
                         s.close()
@@ -497,12 +502,13 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                         break
             row['held_by_another'] = len(held)
 
-            if not free_case and not churn:
+            require(not half or width / 2 < len(held) < width, f'just over half the ports are in use: {len(held)}')
+            if not free_case and not churn and not half:
                 require(full(ST if tcp else DG, B_NEW_TCP if tcp else B_NEW_UDP), 'no automatic port is left')
 
             before = settled(60)
             steps, kind = [], 'tcp' if tcp else 'udp'
-            rates = RATES if not tcp else (100, 400, 1600)
+            rates = RATES if not tcp else (400, 1000, 3000) if half else (100, 400, 1600)
             for i, rate in enumerate((0, *rates, 0)):
                 tag, tag6 = f'step{i:02}', f'six_{i:02}'
                 s0, n0, d0 = settled(60), ask(peers['new'], 'counts')[0], udp_drops(NEW_UDP[1])
@@ -587,8 +593,13 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 check('the backend with ports left serves every connection', got == [s['offered'] for s in offers],
                       got=got, offered=[s['offered'] for s in offers])
 
+            if half:
+                got = [s['reached'].get('tcp', 0) for s in offers]
+                check('every connection reaches the backend', got == [s['offered'] for s in offers] and
+                      all(z4(s, 'connect_failed') == 0 for s in offers), got=got, offered=[s['offered'] for s in offers])
+
             # Ports return.
-            if held and not churn:
+            if held and not churn and not half:
                 k = 16 if small else 64
                 gone = held[-k:]
                 del held[-k:]
