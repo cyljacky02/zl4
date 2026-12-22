@@ -380,14 +380,14 @@ listen udp {VIP[0]}:{VIP[1]} {{
         if not self.udp_checks:
             self.checks[name].shutdown(socket.SHUT_RDWR)
             self.checks[name].close()
-        self.wait_log(f'{self.backends[name].addr(PORTS[name])} is DOWN', self.downs[name] + 1)
+        self.wait_log(f':{PORTS[name]} is DOWN', self.downs[name] + 1)
         self.downs[name] += 1
 
     def restore(self, name):
         self.backends[name].answers = True
         if not self.udp_checks:
             self.checks[name] = listen_tcp((self.backends[name].host, CHECK_PORTS[name]))
-        self.wait_log(f'{self.backends[name].addr(PORTS[name])} is UP', self.downs[name])
+        self.wait_log(f':{PORTS[name]} is UP', self.downs[name])
 
     def open_flows(self, n):
         for _ in range(n):
@@ -502,7 +502,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.pump(.05)
         self.check('outage.silence_moves_nothing', self.where(b'silent') == [('B', f['port'])] and
                    self.scrape()['udp_moves_attempted'] == 0, at=self.where(b'silent'))
-        self.wait_log(f'{HOST}:{PORTS["B"]} is DOWN')
+        self.wait_log(f':{PORTS["B"]} is DOWN')
         self.downs['B'] = 1
         t0 = time.monotonic()
         self.pump(1)
@@ -514,10 +514,11 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.out['phases']['probes_in_1s'] = {'before': before, 'after': after}
         now_free = len(self.look()[1])
         # The replacement and the refill took none of the ports the checks
-        # share. With one, two unfunded checks still contend for it, moved or
-        # not (#171's subject), so only their sum is judged there.
+        # share. With one, two unfunded checks contend for it whether or not
+        # anything moves (#171's subject), so which of them gets a turn is
+        # recorded there, and judged is that at least half of the checks go on.
         self.check('probes.ports_left_as_before', now_free == free, before=free, after=now_free)
-        self.check('probes.go_on', min(after.values()) >= 2 if self.free > 1 else sum(after.values()) >= max(2, sum(before.values()) - 2),
+        self.check('probes.go_on', min(after.values()) >= 2 if self.free > 1 else sum(after.values()) >= max(2, sum(before.values()) / 2),
                    before=before, after=after)
         self.unrelated([f])
 

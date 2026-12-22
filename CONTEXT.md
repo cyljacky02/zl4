@@ -44,6 +44,10 @@ _Avoid_: retiring binding (which still owes a completion), closed port, idle ses
 What a start actually acquired, as distinct from what the configuration requested and what the plan estimated.
 _Avoid_: capacity, entitlement
 
+**Recovery reservation**:
+What one worker holds so that one UDP binding replacement can be made whatever else is short: a session slot, a guarded socket with its own source port per address family, submission entries and any flow credit. Only a build that moves flows has any.
+_Avoid_: spare, standby session, failover slot
+
 **Endpoint claim**:
 A run's right, held before its first public bind, to a transport and port across every address in its network namespace; it coordinates zl4 runs only and fences nothing else.
 _Avoid_: lock, lease, port ownership (for exclusion of other programs)
