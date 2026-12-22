@@ -22,7 +22,11 @@ Contract (#176):
   reaches either backend and no client is answered, the proxy exits nonzero
   by itself naming the reason, it never logs `workers running`, every
   listening socket it bound is closed before it exits, and the port is free
-  afterwards.
+  afterwards. Each worker's listening sockets and its ring are closed by the
+  thread that owns them (the worker's, which created the ring; the main
+  thread for a worker whose thread was never created), and every worker
+  thread has ended before the process exits: `releases`, from strace's
+  thread ids.
 - valid: no backend receipt precedes the serving line (`N/N workers running`)
   by more than SLACK; arrivals queued during the hold are relayed after it;
   every planned endpoint then answers exactly; SIGTERM ends the proxy 0.
@@ -30,6 +34,13 @@ Contract (#176):
   fewer workers than configured outside evidence builds) is kept, and said:
   the serving line counts serving workers against the configured ones, never
   `1/1` for a two-worker configuration.
+- degraded_init: the same policy where the three worker counts all differ.
+  Worker 1's thread starts and its `init` fails on a real descriptor
+  shortage: /metrics says 2 configured, 2 started, 1 serving, and so do the
+  configuration, the threads strace saw created and the sockets the kernel
+  still has bound to the port. The control is the same start without the
+  shortage: 2, 2, 2. FAULT=unstarved leaves the shortage out where it is
+  expected: a negative control that must fail.
 - incumbent: a real incumbent on another port keeps answering every tagged
   request, unchanged, across three rejected candidates in a row; none of them
   leaves a listener behind; then a valid successor on the candidate's port
@@ -73,8 +84,12 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wire_verdict as wv  # noqa: E402  strict /metrics
+
 P = 21000  # the candidate's VIP, TCP and UDP; every case has its own namespace
 Q = 21100  # the incumbent's VIP, a different port
+STATS = P + 50
 A, B, I = 22001, 22002, 22003  # candidate TCP backend, UDP backend, incumbent's
 L4 = '127.0.0.1'
 HOLD = 1.5  # seconds strace holds worker 1's spawn
@@ -337,8 +352,114 @@ def seccomp_exec(name, errno, args, argv):
 # The proxy under strace
 # ---------------------------------------------------------------------------
 
-TRACE = 'trace=clone,clone3,bind,listen,close,setsockopt,sched_setaffinity,exit_group'
+TRACE = 'trace=clone,clone3,bind,listen,close,setsockopt,sched_setaffinity,io_uring_setup,exit,exit_group'
 MARKS = ('workers running', '[error]', 'shutting down')
+
+
+def trace_calls(text):
+    """The syscalls of an `strace -f -tt` log: dicts of tid, name, args, ret
+    (an int, or None for `?` or never returned), errno (its name or None),
+    begun and done (line numbers; done is None if it never returned). An
+    interrupted call's `<unfinished ...>` and `resumed` lines are joined."""
+    calls, open_ = [], {}
+    for i, line in enumerate(text.splitlines()):
+        m = re.match(r'(\d+)\s+[\d:.]+\s+(.*)$', line)
+        if not m:
+            continue
+        tid, rest = int(m.group(1)), m.group(2)
+        resumed = re.match(r'<\.\.\. (\w+) resumed>(.*)$', rest)
+        begun = re.match(r'(\w+)\((.*)$', rest)
+        if resumed:
+            c = open_.pop(tid, None)
+            if c is None or c['name'] != resumed.group(1):
+                raise ValueError(f'line {i + 1} resumes nothing: {line[:80]}')
+            tail = resumed.group(2)
+        elif begun:
+            c, tail = dict(tid=tid, name=begun.group(1), args='', ret=None, errno=None, begun=i, done=None), begun.group(2)
+            calls.append(c)
+            if tail.rstrip().endswith('<unfinished ...>'):
+                c['args'] = tail.rsplit('<unfinished', 1)[0]
+                open_[tid] = c
+                continue
+        else:
+            continue
+        r = re.match(r'(.*)\)\s+= (\S+)(?: ([A-Z]+))?', tail)
+        c['args'] += r.group(1) if r else tail
+        if r:
+            c['done'], c['errno'] = i, r.group(3)
+            c['ret'] = None if r.group(2) == '?' else int(r.group(2), 0)
+    return calls
+
+
+def ownership(text, port):
+    """Who made and who closed each worker's listening sockets on `port` and
+    its ring, by strace's thread ids.
+
+    The main thread binds a worker's sockets, then creates its thread: the
+    sockets bound to `port` and still open when a thread is created are that
+    worker's, and stay the main thread's when the creation is refused. (The
+    claim's own probe sockets on the port are closed before that.) A ring is
+    a worker's when a thread other than the main one set it up; the main
+    thread's are the kernel check's probes. A descriptor number is followed
+    to its next close, so a reused one is not confused."""
+    calls = trace_calls(text)
+    main = calls[0]['tid'] if calls else None
+    # A close frees the number as it begins; anything that makes a
+    # descriptor owns it once it returned; a thread creation takes the row
+    # bound before it began.
+    at = lambda c: c['begun'] if c['name'] in ('close', 'clone', 'clone3', 'exit', 'exit_group') else c['done']
+    order = sorted((c for c in calls if at(c) is not None), key=at)
+    live, listeners, rings, refused, workers, ended, exited = {}, [], [], [], [], {}, None
+    for c in order:
+        if c['name'] == 'bind' and c['ret'] == 0:
+            m = re.match(rf'(\d+), \{{sa_family=AF_INET, sin_port=htons\({port}\)', c['args'])
+            if m:
+                live[int(m.group(1))] = dict(kind='listener', fd=int(m.group(1)), owner=None, closed_by=None)
+        elif c['name'] in ('clone', 'clone3') and c['tid'] == main:
+            row = [x for x in live.values() if x['kind'] == 'listener' and x['owner'] is None]
+            if row:
+                owner = c['ret'] if c['ret'] and c['ret'] > 0 else main
+                if owner != main:
+                    workers.append(owner)
+                for x in row:
+                    x['owner'] = owner
+                listeners += row
+        elif c['name'] == 'io_uring_setup' and c['tid'] != main:
+            if c['ret'] is not None and c['ret'] >= 0:
+                live[c['ret']] = x = dict(kind='ring', fd=c['ret'], owner=c['tid'], closed_by=None)
+                rings.append(x)
+            else:
+                refused.append(dict(tid=c['tid'], errno=c['errno']))
+        elif c['name'] == 'close' and re.fullmatch(r'\d+', c['args'].strip()):
+            x = live.pop(int(c['args']), None)
+            if x is not None and exited is None:
+                x['closed_by'] = c['tid']
+        elif c['name'] == 'exit' and exited is None:
+            ended[c['tid']] = True
+        elif c['name'] == 'exit_group':
+            exited = c['tid']
+    return dict(main=main, workers=workers, listeners=listeners, rings=rings, rings_refused=refused,
+                outlived=[t for t in workers if t not in ended], exit_group=exited is not None)
+
+
+def release_problems(own, listeners, rings):
+    """Every listening socket and ring closed by its owner before the
+    process exits, and every worker thread ended before it. `listeners`,
+    `rings`: how many the case must have made, so nothing unseen passes."""
+    out = []
+    for kind, have, want in (('listener', own['listeners'], listeners), ('ring', own['rings'], rings)):
+        if len(have) != want:
+            out.append(f'{len(have)} {kind}s seen, want {want}')
+        for x in have:
+            if x['closed_by'] is None:
+                out.append(f"{kind} {x['fd']} of thread {x['owner']} not closed before the exit")
+            elif x['closed_by'] != x['owner']:
+                out.append(f"{kind} {x['fd']} of thread {x['owner']} closed by thread {x['closed_by']}")
+    if own['outlived']:
+        out.append(f"worker threads {own['outlived']} not ended before the exit")
+    if not own['exit_group']:
+        out.append('no exit_group seen')
+    return out
 
 
 class Proxy:
@@ -421,6 +542,9 @@ class Proxy:
 
     def text(self):
         return self.log.read_text()
+
+    def ownership(self, port):
+        return ownership(self.trace.read_text(), port)
 
     def listeners_closed_before_exit(self, port):
         """Every socket the proxy bound to `port` closed before exit_group:
@@ -507,6 +631,9 @@ REJECT = {
     'fixed_partial_init': (FIXED_HEAD, [HOLD_SPAWN], [], ['every worker'], starve_descriptors),
 }
 LISTENERS = {'fixed_partial_spawn': FIXED, 'fixed_partial_init': FIXED}
+# Rings a refused two-worker start makes: one where worker 1 got no thread or
+# failed `init`. Both workers' sockets, TCP and UDP each, are always bound.
+RINGS = {'steer_worker_init_failed': 1, 'fixed_partial_spawn': 1, 'fixed_partial_init': 1}
 
 
 def identity(exe, driver):
@@ -546,7 +673,10 @@ def reject_once(exe, root, name, tag_prefix, a, b):
     text = px.text()
     err = errors(text)
     queued = [r for r in tagger.tcp if r['connected'] and r['connected'] < t_exit - 0.5]
-    obs = dict(rc=rc, alive_after_deadline=alive, seconds=round(t_exit - px.t0, 3), errors=err[-4:], fault=fault,
+    own = px.ownership(P)
+    unreleased = release_problems(own, listeners=4, rings=RINGS.get(name, 2))
+    obs = dict(rc=rc, alive_after_deadline=alive, seconds=round(t_exit - px.t0, 3), errors=err[-4:], pressure=fault,
+               ownership=own, unreleased=unreleased,
                closed=px.listeners_closed_before_exit(P), stale=listening_sockets(P), **summary(tagger, a, b))
     checks = dict(
         # Preconditions: the hold produced a window in which the kernel
@@ -559,6 +689,7 @@ def reject_once(exe, root, name, tag_prefix, a, b):
         no_backend_receipt=obs['backend_tcp'] == 0 and obs['backend_udp'] == 0,
         no_client_answered=obs['tcp_answered'] == 0 and obs['udp_answered'] == 0,
         listeners_closed=obs['closed']['bound'] >= 2 and obs['closed']['bound'] == obs['closed']['closed'],
+        released_by_owner=not unreleased,
         port_free_after=port_free(P) and not obs['stale'],
     )
     return obs, checks
@@ -570,13 +701,16 @@ def run_reject(exe, root, name):
     return dict(kind='reject', **obs, checks=checks), checks
 
 
-def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE):
-    """A valid start held at worker 1's spawn, under tagged traffic."""
+def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE, during=None, serving=None):
+    """A valid start held at worker 1's spawn, under tagged traffic.
+    `during(px)` runs once the proxy is launched, `serving(px)` once it has
+    served the exact exchanges, before it is stopped; both go to the row."""
     tagger = Tagger(name, P)
     tagger.start()
     time.sleep(0.1)
     px = Proxy(exe, root, conf(head, listeners), name)
     px.launch(inject)
+    pressure = during(px) if during else None
     end = time.monotonic() + HOLD + 6
     while 'workers running' not in px.seen and time.monotonic() < end and px.p.poll() is None:
         time.sleep(0.01)
@@ -592,6 +726,7 @@ def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE):
                 exact += 1
             else:
                 wrong.append((tag, reply))
+    seen = serving(px) if serving else None
     rc, stop_s = px.stop()
     text = px.text()
     receipts = sorted([t for t, tag in a.receipts() if tag] + [t for t, _ in b.receipts()])
@@ -605,6 +740,10 @@ def serve_staged(exe, root, name, head, inject, a, b, listeners=CANDIDATE):
                queued_udp=len(udp_q), queued_udp_relayed=sum(1 for r in udp_q if r['reply'] == f'B:{r["tag"]}'),
                exact=exact, wrong=wrong[:4], warns=warns(text)[-4:], errors=errors(text)[-4:],
                **summary(tagger, a, b))
+    if during:
+        obs['pressure'] = pressure
+    if serving:
+        obs['seen'] = dict(seen, ownership=px.ownership(P))
     return obs, text
 
 
@@ -638,6 +777,85 @@ def run_partial_spawn(exe, root):
         clean_exit=obs['rc'] == 0,
     )
     return dict(kind='partial', **obs, checks=checks), checks
+
+
+def starve_worker_init(px):
+    """`starve_descriptors`, lifted as soon as worker 1's `init` has failed:
+    what serves after it is short of nothing."""
+    before = resource.prlimit(px.pid, resource.RLIMIT_NOFILE)
+    fault = starve_descriptors(px)
+    end = time.monotonic() + HOLD + 3
+    failed = None
+    while failed is None and time.monotonic() < end and px.p.poll() is None:
+        failed = next((ln for ln in errors(px.text()) if ln.startswith('[error] worker 1: ')), None)
+        time.sleep(0.001)
+    resource.prlimit(px.pid, resource.RLIMIT_NOFILE, before)
+    return dict(fault, init_failed=failed, lifted_after=round(time.monotonic() - px.t0, 3))
+
+
+def worker_counts(px):
+    """Configured, started and serving as /metrics says, read strictly, and
+    the sockets the kernel has bound to the port, per protocol."""
+    with socket.create_connection((L4, STATS), timeout=2) as c:
+        c.settimeout(2)
+        c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+        raw = b''
+        while got := c.recv(65536):
+            raw += got
+    m = wv.samples(wv.document(raw))
+    bound = listening_sockets(P)
+    return dict(metrics=[int(wv.value(m, f'zl4_workers_{k}')) for k in ('configured', 'started', 'serving')],
+                sockets={k: sum(1 for x in bound if x.startswith(k + ':')) for k in ('tcp', 'udp')})
+
+
+def counts_problems(seen, configured, started, serving):
+    """The three worker counts, each by zl4 and by a witness of its own: the
+    threads strace saw created with a worker's sockets, and the sockets the
+    kernel still has bound (a TCP and a UDP one per serving worker)."""
+    own, want = seen['ownership'], [configured, started, serving]
+    out = [] if seen['metrics'] == want else [f"/metrics says {seen['metrics']}, want {want}"]
+    if len(own['workers']) != started:
+        out.append(f"{len(own['workers'])} worker threads created, want {started}")
+    if seen['sockets'] != dict(tcp=serving, udp=serving):
+        out.append(f"{seen['sockets']} sockets bound, want {serving} each")
+    if len(own['rings']) != serving:
+        out.append(f"{len(own['rings'])} worker rings, want {serving}")
+    return out
+
+
+def run_degraded_init(exe, root):
+    """Worker 1 starts and cannot initialize: 2 configured, 2 started, 1
+    serving. Then the control without the shortage: 2, 2, 2."""
+    a, b = TcpBackend('A', A), UdpBackend('B', B)
+    head = VALID_HEAD + f'stats {L4}:{STATS}\n'
+    fault = os.environ.get('FAULT') or None
+    obs, text = serve_staged(exe, root, 'degraded', head, [HOLD_SPAWN], a, b,
+                             during=starve_worker_init if fault is None else None, serving=worker_counts)
+    full, full_text = serve_staged(exe, root, 'degraded-control', head, [HOLD_SPAWN], a, b, serving=worker_counts)
+    own, pressure = obs['seen']['ownership'], obs.get('pressure') or {}
+    problems = counts_problems(obs['seen'], 2, 2, 1)
+    control = counts_problems(full['seen'], 2, 2, 2)
+    checks = dict(
+        # The pressure: worker 1's own thread was refused its ring for want
+        # of a descriptor at every attempt (zl4 tries twice, with fewer flags
+        # the second time), in a table with none free; no other thread was.
+        held_window=obs['serving_after'] is not None and obs['serving_after'] >= HOLD,
+        ring_refused_to_worker_1=pressure.get('init_failed') is not None and len(own['workers']) == 2
+        and {(x['tid'], x['errno']) for x in own['rings_refused']} == {(own['workers'][1], 'EMFILE')},
+        counts_differ_2_2_1=not problems,
+        serving_line_partial=obs['serving_line'] == '1/2 workers running',
+        names_partial=any('partial start: 1 of 2 configured workers serve (2 started)' in ln for ln in warns(text)),
+        no_receipt_before_serving=obs['early_receipts'] == 0,
+        serves_every_endpoint=obs['exact'] == 16,
+        clean_exit=obs['rc'] == 0,
+        control_counts_2_2_2=not control,
+        control_serving_line=full['serving_line'] == '2/2 workers running',
+        control_not_partial='partial start' not in full_text and not full['seen']['ownership']['rings_refused'],
+        control_serves=full['exact'] == 16 and full['rc'] == 0,
+    )
+    return dict(kind='degraded', problems=problems, control_problems=control, **obs,
+                control={k: full[k] for k in ('rc', 'serving_line', 'exact', 'wrong', 'seen', 'warns', 'errors')},
+                checks=checks), checks
 
 
 def run_incumbent(exe, root):
@@ -699,7 +917,9 @@ def signal_staged(exe, root, tag_prefix, a, b, port=P):
     tagger.finish()
     text = px.text()
     queued = [r for r in tagger.tcp if r['connected'] and r['connected'] < t_signal]
-    obs = dict(rc=rc, alive_after_deadline=alive, signalled_after=round(t_signal - px.t0, 3),
+    own = px.ownership(P)
+    unreleased = release_problems(own, listeners=4, rings=2)
+    obs = dict(rc=rc, ownership=own, unreleased=unreleased, alive_after_deadline=alive, signalled_after=round(t_signal - px.t0, 3),
                seconds=round(t_exit - px.t0, 3), errors=errors(text)[-4:],
                lines=[ln for ln in text.splitlines() if 'serving' in ln or 'stop' in ln][-4:],
                closed=px.listeners_closed_before_exit(P), stale=listening_sockets(P), **summary(tagger, a, b))
@@ -712,6 +932,7 @@ def signal_staged(exe, root, tag_prefix, a, b, port=P):
         no_backend_receipt=obs['backend_tcp'] == 0 and obs['backend_udp'] == 0,
         no_client_answered=obs['tcp_answered'] == 0 and obs['udp_answered'] == 0,
         listeners_closed=obs['closed']['bound'] >= 2 and obs['closed']['bound'] == obs['closed']['closed'],
+        released_by_owner=not unreleased,
         port_free_after=port_free(P) and not obs['stale'],
     )
     return obs, checks
@@ -740,7 +961,7 @@ def run_fixed_full(exe, root):
 def run_receipt(exe, root):
     """One coherent serving receipt, with health and stats configured."""
     a, b = TcpBackend('A', A), UdpBackend('B', B)
-    stats = P + 50
+    stats = STATS
     head = VALID_HEAD + f'stats {L4}:{stats}\n'
     listeners = [CANDIDATE[0] + ('health_interval 200ms',), CANDIDATE[1]]
     # A real scraper throughout: (when, answered with 200).
@@ -838,9 +1059,98 @@ def run_incumbent_signal(exe, root):
                 checks=checks), checks
 
 
+RUN176 = dict(degraded_init=run_degraded_init)
 RUN178 = dict(signal_staging=run_signal_staging, fixed_full=run_fixed_full, receipt=run_receipt,
               incumbent_signal=run_incumbent_signal)
-CASES = sorted(REJECT) + ['valid', 'partial_spawn', 'incumbent'] + sorted(RUN178)
+CASES = sorted(REJECT) + ['valid', 'partial_spawn', 'incumbent'] + sorted(RUN176) + sorted(RUN178)
+
+
+# A refused two-worker start as strace writes it: threads 11 and 12 of
+# process 10, a claim probe and a kernel-check ring on the main thread, an
+# interrupted close, and descriptor 7 reused after its owner closed it.
+GOOD_TRACE = """\
+10 01:00:00.000001 io_uring_setup(2, {flags=0}) = 3
+10 01:00:00.000002 close(3) = 0
+10 01:00:00.000003 bind(5, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+10 01:00:00.000004 close(5) = 0
+10 01:00:00.000005 bind(7, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+10 01:00:00.000006 bind(8, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+10 01:00:00.000007 clone(child_stack=0x1, flags=CLONE_VM|CLONE_THREAD <unfinished ...>
+11 01:00:00.000008 io_uring_setup(256, {flags=0} <unfinished ...>
+10 01:00:00.000009 <... clone resumed>, parent_tid=[11]) = 11
+11 01:00:00.000010 <... io_uring_setup resumed>) = 9
+10 01:00:00.000011 bind(10, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+10 01:00:00.000012 bind(12, {sa_family=AF_INET, sin_port=htons(21000), sin_addr=inet_addr("127.0.0.1")}, 16) = 0
+10 01:00:01.500000 clone(child_stack=0x2, flags=CLONE_VM|CLONE_THREAD, parent_tid=[12]) = 12 (DELAYED)
+12 01:00:01.500001 io_uring_setup(256, {flags=0}) = 13
+11 01:00:01.500002 close(7 <unfinished ...>
+12 01:00:01.500003 close(10) = 0
+11 01:00:01.500004 <... close resumed>) = 0
+11 01:00:01.500005 close(8) = 0
+11 01:00:01.500006 close(9) = 0
+11 01:00:01.500007 exit(0) = ?
+12 01:00:01.500008 close(12) = 0
+12 01:00:01.500009 close(13) = 0
+12 01:00:01.500010 exit(0) = ?
+10 01:00:01.500011 close(7) = 0
+10 01:00:01.500012 exit_group(1) = ?
+"""
+
+
+def selftest():
+    """Offline controls of the release and worker-count rules: a good
+    observation passes and each mutation of it fails."""
+    bad = []
+
+    def expect(name, problems, want_ok):
+        ok = not problems
+        print(f"{'ok  ' if ok == want_ok else 'FAIL'} {name}: {problems or 'no problem'}")
+        if ok != want_ok:
+            bad.append(name)
+
+    def judged(text, listeners=4, rings=2):
+        return release_problems(ownership(text, P), listeners, rings)
+    g = GOOD_TRACE
+    expect('released by owner', judged(g), True)
+    expect('worker 1 refused its thread, main closes its sockets',
+           judged(g.replace('= 12 (DELAYED)', '= -1 EAGAIN (Resource temporarily unavailable) (INJECTED)')
+                  .replace('12 01:00:01.500001 io_uring_setup(256, {flags=0}) = 13\n', '')
+                  .replace('12 01:00:01.500009 close(13) = 0\n', '').replace('12 01:00:01.500010 exit(0) = ?\n', '')
+                  .replace('\n12 01:', '\n10 01:'), rings=1), True)
+    expect('worker 1 refused its ring', judged(g.replace('12 01:00:01.500001 io_uring_setup(256, {flags=0}) = 13',
+                                                        '12 01:00:01.500001 io_uring_setup(256, {flags=0}) = -1 EMFILE (Too many open files)')
+                                              .replace('12 01:00:01.500009 close(13) = 0\n', ''), rings=1), True)
+    for name, text in (
+            ('a ring closed by the main thread', g.replace('11 01:00:01.500006 close(9)', '10 01:00:01.500006 close(9)')),
+            ('a ring closed by the other worker', g.replace('11 01:00:01.500006 close(9)', '12 01:00:01.500006 close(9)')),
+            ('a ring left to the exit', g.replace('12 01:00:01.500009 close(13) = 0\n', '')),
+            ('a listener closed by the main thread', g.replace('12 01:00:01.500003 close(10)', '10 01:00:01.500003 close(10)')),
+            ('a listener closed by the other worker', g.replace('11 01:00:01.500005 close(8)', '12 01:00:01.500005 close(8)')),
+            ('a listener left to the exit', g.replace('12 01:00:01.500008 close(12) = 0\n', '')),
+            ('a listener closed only after exit_group began',
+             g.replace('12 01:00:01.500008 close(12) = 0\n', '') + '12 01:00:01.600000 close(12) = 0\n'),
+            ('a worker thread not joined', g.replace('11 01:00:01.500007 exit(0) = ?\n', '')),
+            ('a worker ring never made', g.replace('12 01:00:01.500001 io_uring_setup(256, {flags=0}) = 13\n', '')
+             .replace('12 01:00:01.500009 close(13) = 0\n', '')),
+            ('a worker thread ended only after exit_group began',
+             g.replace('11 01:00:01.500007 exit(0) = ?\n', '') + '11 01:00:01.600000 exit(0) = ?\n'),
+            ('killed: no exit_group', g.replace('10 01:00:01.500012 exit_group(1) = ?\n', '')),
+            ('an empty trace', '')):
+        expect(f'release: {name}', judged(text), False)
+
+    def seen(metrics, workers=2, tcp=1, udp=1, rings=1):
+        return dict(metrics=metrics, sockets=dict(tcp=tcp, udp=udp),
+                    ownership=dict(workers=list(range(workers)), rings=[{}] * rings))
+    expect('counts 2 2 1', counts_problems(seen([2, 2, 1]), 2, 2, 1), True)
+    for name, s in (
+            ('serving reported as started', seen([2, 2, 2])), ('started reported as serving', seen([2, 1, 1])),
+            ('configured reported as serving', seen([1, 2, 1])),
+            ('the worker never started', seen([2, 2, 1], workers=1)),
+            ('the failed worker still holds its sockets', seen([2, 2, 1], tcp=2, udp=2)),
+            ('one UDP socket left', seen([2, 2, 1], udp=2)), ('both workers have rings', seen([2, 2, 1], rings=2))):
+        expect(f'counts: {name}', counts_problems(s, 2, 2, 1), False)
+    print('selftest', 'FAIL ' + ' | '.join(bad) if bad else 'ok')
+    return 1 if bad else 0
 
 
 def main():
@@ -848,6 +1158,8 @@ def main():
         cut = sys.argv.index('--')
         name, errno, *args = sys.argv[2:cut]
         seccomp_exec(name, int(errno), dict((int(k), int(v)) for k, v in (a.split('=') for a in args)), sys.argv[cut + 1:])
+    if sys.argv[1:] == ['--selftest']:
+        return selftest()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
         return 0
@@ -867,9 +1179,16 @@ def main():
     row = dict(identity(exe, __file__), label=args.label, case=args.case,
                netns=os.environ.get('ISOLATED_NET'), started=time.time())
     keep = os.environ.get('KEEP_DIR')
+    fault = os.environ.get('FAULT') or None
+    if fault:
+        row['fault'] = fault
+        if (fault, args.case) != ('unstarved', 'degraded_init'):
+            raise SystemExit(f'fault {fault} does not apply to {args.case}')
     with tempfile.TemporaryDirectory() as root:
         try:
-            if args.case in RUN178:
+            if args.case in RUN176:
+                obs, checks = RUN176[args.case](exe, root)
+            elif args.case in RUN178:
                 obs, checks = RUN178[args.case](exe, root)
             elif args.case in REJECT:
                 obs, checks = run_reject(exe, root, args.case)
