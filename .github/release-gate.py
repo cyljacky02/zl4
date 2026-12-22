@@ -9,6 +9,14 @@ holds one raw attempt record per run of a case, `<suite>.<case>.<n>.log`, as
 .github/wire_case.py writes it, and `SHA256SUMS` over every attempt, which
 .github/wire-lane.sh writes last.
 
+The manifest states the release's lanes and cases; it does not decide what a
+release requires. Its lanes must be exactly the kernels test.yml boots, its
+cases exactly those wire_case.py runs, and these must include the suites and
+planted controls named below. So no edit to one of the files can drop a
+kernel, a suite or a control: the gate fails until the others agree. A lab
+manifest, for other kernels, therefore never passes; its evidence is still
+accounted, and its problems reported.
+
 The gate passes only when every lane the manifest names holds an attempt of
 every case it names, and nothing else; when every attempt is complete and
 well formed, ran the candidate (the sha256 of the proxy's running executable
@@ -26,11 +34,17 @@ historical receipt, which names another revision or another binary.
 Exits 0 with one verdict line, or 1 after one ::error:: line per problem.
 Usage errors exit 2.
 """
+import ast
 import hashlib
 import os
 import re
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+# Required whatever the manifest and wire_case.py both say.
+REQUIRED_SUITES = ("udp", "tcp")
+REQUIRED_CONTROLS = ("planted-wrong-recipient", "planted-altered-payload",
+                     "planted-missing-pressure", "planted-absent-workload")
 ARCH_OF_ELF_MACHINE = {0x3E: "x86_64", 0xB7: "aarch64"}
 # Header fields, in order, each exactly once.
 HEADER = ["suite", "case", "attempt", "revision", "binary-sha256", "version", "arch",
@@ -105,6 +119,58 @@ def parse_manifest(path):
     if target is None:
         return None
     return target[0], target[1], lanes, cases
+
+
+def supported_lanes():
+    """The kernels test.yml boots: its matrix without `runner`, whose kernel is not pinned."""
+    path = os.path.join(HERE, "workflows", "test.yml")
+    text = read_text(path, "test.yml")
+    if text is None:
+        return None
+    rows = re.findall(r"^ +kernel: \[(.*)\]$", text, re.MULTILINE)
+    lanes = [k for k in rows[0].split(", ") if k != "runner"] if len(rows) == 1 else []
+    if not lanes or not all(re.fullmatch(r"\d+\.\d+\.\d+", k) for k in lanes):
+        error(f"test.yml's kernel matrix could not be read: {path}")
+        return None
+    return lanes
+
+
+def producer_cases():
+    """The cases wire_case.py runs: its CASES, read and not executed."""
+    path = os.path.join(HERE, "wire_case.py")
+    text = read_text(path, "wire_case.py")
+    if text is None:
+        return None
+    try:
+        values = [ast.literal_eval(s.value) for s in ast.parse(text).body
+                  if isinstance(s, ast.Assign) and ast.unparse(s.targets[0]) == "CASES"]
+        (names,) = values
+        cases = {(suite, case) for suite, case in (name.split("/") for name in names)}
+    except (SyntaxError, ValueError, TypeError, AttributeError):
+        error(f"wire_case.py's cases could not be read: {path}")
+        return None
+    return cases
+
+
+def check_coverage(lanes, cases):
+    """The manifest against what a release requires, both ways."""
+    supported, runs = supported_lanes(), producer_cases()
+    if supported is not None:
+        for lane in supported:
+            if lane not in lanes:
+                error(f"the manifest does not name the required kernel lane {lane}")
+        for lane in lanes:
+            if lane not in supported:
+                error(f"the manifest names lane {lane}, which test.yml does not boot")
+    for suite in REQUIRED_SUITES:
+        if not any(s == suite for s, _ in cases):
+            error(f"the manifest names no case of the required suite {suite}")
+    required = {("control", c) for c in REQUIRED_CONTROLS} | (runs or set())
+    for suite, case in sorted(required - cases.keys()):
+        error(f"the manifest does not name the required case {suite}/{case}")
+    if runs is not None:
+        for suite, case in sorted(cases.keys() - runs):
+            error(f"the manifest names {suite}/{case}, which wire_case.py does not run")
 
 
 def candidate_identity(path):
@@ -355,7 +421,11 @@ def main(argv):
     if manifest and cand and cand[1] != manifest[0]:
         error(f"the candidate is built for {cand[1]}, not the manifest's {manifest[0]}")
     attempts = 0
-    if manifest and cand and not errors:
+    usable = manifest and cand and not errors
+    if usable:
+        check_coverage(manifest[2], manifest[3])
+        # Incomplete coverage has failed the gate already. Account for the
+        # evidence there is all the same, to report its own problems.
         try:
             present = sorted(os.listdir(evidence))
         except OSError as e:
