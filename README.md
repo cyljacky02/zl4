@@ -1057,7 +1057,8 @@ listening TCP stream, matches no `listen tcp` block, or has `IPV6_V6ONLY`
 on for `[::]`. This wildcard must accept both IPv4 and IPv6; a specific
 IPv6 address such as `[::1]` need not.
 zl4 must be able to read the required options, including `SO_PROTOCOL` and
-`TCP_NODELAY`. `nodelay` must agree with the socket's `TCP_NODELAY`.
+`TCP_NODELAY`, and to mark each passed descriptor close-on-exec
+(`fcntl(F_SETFD)`). `nodelay` must agree with the socket's `TCP_NODELAY`.
 `defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker

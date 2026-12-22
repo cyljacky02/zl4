@@ -66,6 +66,8 @@ Cases:
   borrow_v6_bound      [::1] needs only IPv6 coverage
   borrow_mptcp         a listening INET stream is not necessarily TCP
   borrow_unreadable_*  deny one option read in the child, not the holder
+  borrow_cloexec_refused  deny fcntl(F_SETFD) on the second inherited
+                       descriptor in the child: refused, naming it
 """
 import argparse
 import ctypes
@@ -378,8 +380,12 @@ OPTIONS = {
 }
 
 
+SETFD = 'F_SETFD'
+
+
 def deny_option(fd, name):
-    """Child only: deny one descriptor's option read and verify the fault."""
+    """Child only: deny one descriptor's option read, or its F_SETFD, and
+    verify the fault."""
     class Arg(ctypes.Structure):  # libseccomp scmp_arg_cmp
         _fields_ = [('arg', ctypes.c_uint), ('op', ctypes.c_int),
                     ('a', ctypes.c_uint64), ('b', ctypes.c_uint64)]
@@ -387,17 +393,20 @@ def deny_option(fd, name):
     lib = ctypes.CDLL('libseccomp.so.2')
     lib.seccomp_init.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(lib.seccomp_init(0x7fff0000))  # SCMP_ACT_ALLOW
-    nr = lib.seccomp_syscall_resolve_name(b'getsockopt')
-    args = (fd, *OPTIONS[name])
-    match = (Arg * 3)(*(Arg(i, 4, v, 0) for i, v in enumerate(args)))  # SCMP_CMP_EQ
-    if not ctx or nr < 0 or lib.seccomp_rule_add_array(ctx, 0x50000 | errno.EPERM, nr, 3, match) != 0:
+    call, args = (b'fcntl', (fd, fcntl.F_SETFD)) if name == SETFD else (b'getsockopt', (fd, *OPTIONS[name]))
+    nr = lib.seccomp_syscall_resolve_name(call)
+    match = (Arg * len(args))(*(Arg(i, 4, v, 0) for i, v in enumerate(args)))  # SCMP_CMP_EQ
+    if not ctx or nr < 0 or lib.seccomp_rule_add_array(ctx, 0x50000 | errno.EPERM, nr, len(args), match) != 0:
         raise RuntimeError('seccomp rule failed')
     if lib.seccomp_load(ctx) != 0:
         raise RuntimeError('seccomp load failed')
     lib.seccomp_release(ctx)
     value = ctypes.c_int()
     length = ctypes.c_uint(ctypes.sizeof(value))
-    if libc.getsockopt(*args, ctypes.byref(value), ctypes.byref(length)) != -1 or ctypes.get_errno() != errno.EPERM:
+    # The denied F_SETFD asks for the flags the descriptor already has (none).
+    denied = (libc.fcntl(*args, 0) if name == SETFD
+              else libc.getsockopt(*args, ctypes.byref(value), ctypes.byref(length)))
+    if denied != -1 or ctypes.get_errno() != errno.EPERM:
         raise RuntimeError('expected EPERM')
     os.write(2, f'launcher: denied {name} on fd {fd}: EPERM\n'.encode())
 
@@ -915,6 +924,10 @@ def borrow_coverage(exe, root, addr='::', only=False, protocol=socket.IPPROTO_TC
                     if deny:
                         pre['fault_verified'] = f'launcher: denied {deny} on fd 4: EPERM' in run.log()
                     checks['named_refusal'] = obs['exit'] == 2 and reason in '\n'.join(obs['errors'])
+                    if deny == SETFD:
+                        named = [e for e in obs['errors'] if reason in e]
+                        checks['names_descriptor_and_errno'] = (len(named) == 1 and 'descriptor 4 ' in named[0]
+                                                                and 'PERM (errno 1)' in named[0])
                     if obs['exit'] is not None:
                         for listener in (sibling, h):
                             with listener.accept()[0] as peer:
@@ -961,6 +974,7 @@ CASES = {
     'borrow_udp': lambda e, r: borrow_failed_start(e, r, 'udp'),
     **{f'borrow_unreadable_{name.lower()}': lambda e, r, n=name: borrow_coverage(e, r, deny=n)
        for name in OPTIONS},
+    'borrow_cloexec_refused': lambda e, r: borrow_coverage(e, r, deny=SETFD),
 }
 
 
