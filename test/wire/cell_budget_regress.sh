@@ -47,13 +47,14 @@ echo "== udp_source_exhaustion (#168)"; bash $w/udp_source_exhaustion.sh "$bin" 
 # applies to the pinned cc64c05 tree only (merge-checkpoint README).
 echo "== udp_move_transactional (#172, pinned)"; bash $w/udp_move_transactional.sh "$bin" "$reg/pin.jsonl" --wildcard --pinned > "$reg/pin.out" 2>&1; echo "exit=$?"
 echo "== credit (#183)"
-# strand's rows end with `refuse_long`, whose requirement 1f48e6f does not meet
-# (a refusal over several laps spends every waiter's turn, and the tick is then
-# what recovers them); it is run and reported like the others.
+# 1f48e6f fails the refusals under a 2 s tick: each lap of one spent a waiter's
+# turn, and the tick was what brought it back.
 for a in "credit --burst stop" "fair --waiters 8 --first short" "zero --window 1.1" \
     "strand --cause none" "strand --cause retire" "strand --cause retire --pressure off" \
     "strand --cause reset" "strand --cause reset --pressure off" "strand --cause reuse" "strand --cause reuse --pressure off" \
-    "strand --cause refuse" "strand --cause refuse --pressure off" "strand --cause refuse_long"; do
+    "strand --cause refuse" "strand --cause refuse --pressure off" "strand --cause refuse_long" \
+    "strand --cause refuse_long --refuse-ms 20" "strand --cause refuse_long --refuse-ms 300 --tick 250ms --bound 100" \
+    "strand --cause refuse_long --refusal submit --refuse-ms 2500"; do
   # shellcheck disable=SC2086
   bash src/bench/wire/credit.sh "$reg/credit.jsonl" "$bin" $a 2>> "$reg/credit.err"; echo "credit $a exit=$?"
 done

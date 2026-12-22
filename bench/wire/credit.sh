@@ -20,8 +20,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--fields 'role after_held after_relief ages_by_next_tick_ms ages_ms aggregate_before_relief at_ms
     backlog batch before_held before_relief binary boot_id bound_ms burst cause complete_ms control
-    count delta driver_sha256 exit final first free geometry kernel offered oldest_age_ms_by_listener
-    oldest_eligible_age_ms paced pid plant pressure pressure_sent rate recovery_ms relief_start_ms
+    connections count delta driver_sha256 exit final first free geometry kernel offered oldest_age_ms_by_listener
+    oldest_eligible_age_ms paced pid plant pressure pressure_sent rate recovery_ms refusal refuse_ms relief_start_ms
     sha256 stream tick version violations:empty waiters waiting_at_handoff window_s witness')
 scenario=${2:-} label= prev=
 for a in "$@"; do

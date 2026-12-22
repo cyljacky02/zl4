@@ -121,7 +121,7 @@ CASES = {
         'plan_wire: dual_tcp: error: a pass contradicted: undeclared field failures = ["x"]']),
     'pass with a stated failure': (lambda d: edit_rows(d, 'credit', first(violations=['late'])), [
         'credit: credit-stop: error: a pass contradicted: field violations = ["late"], not empty']),
-    # What the lane says until the product meets #183's long refusal.
+    # What the lane says of a product that does not meet #183's long refusal.
     'the row that is red on 1f48e6f': (lambda d: (edit_rows(d, 'credit', lambda rows: [
         x | dict(verdict='fail', driver_rc=1, violations=['B1 late']) if x['label'] == 'strand-refuse_long' else x for x in rows]),
         status(d, 'credit', rcs={'strand-refuse_long': 1})),

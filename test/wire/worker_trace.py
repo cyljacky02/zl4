@@ -22,9 +22,13 @@ Modes (`mode`), read at each entry stop:
   short          an enter offering 2 entries or more takes 1 and does not wait
   starve         an enter offering any entry takes none and does not wait
                  (a planted fault, not a kernel behaviour)
-  refuse_submit  an enter that only submits (min_complete 0) is not run and
-                 answers EAGAIN; one that also waits runs. With
-                 `refuse_next` set, only that many are, then `pass`
+  refuse_all     an enter offering any entry is not run and answers EAGAIN,
+                 whether it waits or not: what the kernel answers when it
+                 cannot allocate a request (`io_submit_sqes`; the enter then
+                 returns before it would wait). One that offers none runs
+  refuse_submit  the same, only for an enter that does not wait
+                 (min_complete 0); one that also waits runs. With
+                 `refuse_next` set, either refuses only that many, then `pass`
   refuse_connect connect(2) is not run and answers ENOMEM
 
 `hold('entry')` stops the worker before its next enter runs, `hold('exit')`
@@ -260,7 +264,7 @@ class WorkerTracer(threading.Thread):
         self.enters += 1
         asked, wait, flags = (args[i] & 0xFFFFFFFF for i in (1, 2, 3))
         take = asked
-        if self.mode == 'refuse_submit' and asked and not wait:
+        if asked and (self.mode == 'refuse_all' or self.mode == 'refuse_submit' and not wait):
             if self.refuse_next is not None:
                 self.refuse_next -= 1
                 if self.refuse_next == 0:

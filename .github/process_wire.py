@@ -160,11 +160,12 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183
     **{f'strand-{c}{suffix}': f'strand --cause {c}{args}' for c, controls in (
         ('none', 1), ('retire', 1), ('reset', 1), ('reuse', 1), ('refuse', 1), ('refuse_long', 0))
        for suffix, args in (('', ''), ('-control', ' --pressure off'))[:1 + controls]},
+    'strand-refuse_long-20ms': 'strand --cause refuse_long --refuse-ms 20',
+    'strand-refuse_long-300ms': 'strand --cause refuse_long --refuse-ms 300 --tick 250ms --bound 100',
+    'strand-refuse_long-submit': 'strand --cause refuse_long --refusal submit --refuse-ms 2500',
 }
-# strand-refuse_long is red on 1f48e6f: a refusal over several laps spends
-# every waiter's turn, and only the tick then recovers them (#183). It is a
-# required row like the others, so this suite and the lane fail, naming it,
-# until the product meets it.
+# The refusals under a 2 s tick are red on 1f48e6f: each lap of one spent a
+# waiter's turn, and only the tick brought it back (#183).
 # cell_budget_lane.sh's `all` rows and #182's stream rows. Without the budget
 # a busy bulk cell starves the protected listener: those rows are
 # counterexamples, which must violate the requirement (BUDGET_NEGATIVES).
