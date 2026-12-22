@@ -536,7 +536,8 @@ listen udp {VIP[0]}:{VIP[1]} {{
                    'recovery: cell rec worker 0 holds 0 of 1' in self.log.read_text(), why=self.why)
         # Data takes exactly the ports given back: zl4 is stopped just after
         # Recovery's own attempt, whose next is a tick of 1 s away.
-        self.wait_for('an attempt from the tick', 3, lambda: self.scrape()['recovery.port_refused'] > m['recovery.port_refused'])
+        self.check('start.asked_again_from_the_tick', self.pump(
+            3, lambda: self.scrape()['recovery.port_refused'] > m['recovery.port_refused']))
         os.kill(self.pid, signal.SIGSTOP)
         self.holder.give(6)
         for _ in range(6):
