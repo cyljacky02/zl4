@@ -59,7 +59,7 @@ EOF
 chmod 0755 "$lane/bin/sudo"
 
 here=$(cd "$(dirname "$0")/.." && pwd)
-cp -r "$here/.github" "$here/test" "$here/build.zig.zon" "$lane/tmp/zl4/"
+cp -r "$here/.github" "$here/test" "$here/build.zig.zon" "$here/README.md" "$lane/tmp/zl4/"
 cp -r "$here/bench/wire" "$lane/tmp/zl4/bench/"
 install -m 0755 "$binary" "$lane/tmp/zl4/zl4"
 chown -R "$uid:$gid" "$lane/tmp/zl4"

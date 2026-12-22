@@ -170,7 +170,7 @@ POLICY_FAULTS = {
 }
 SELFTESTS = 'aux_startup endpoint_claim policy_update selector_state stats_endpoint wire_verdict'
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint
-    policy_update lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
+    policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_move_transactional udp_reply_identity cell_budget udp_retention'''
 
@@ -287,7 +287,7 @@ EXCLUDED = {
     'cell_budget_regress.sh': 'a lab wrapper of suites already here',
     'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
-    'udp_move_refusals.sh': "needs #172's movement adapter, which no product build has",
+    'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, never on the product',
 }
 
 

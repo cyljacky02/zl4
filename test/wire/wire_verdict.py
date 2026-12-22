@@ -39,6 +39,7 @@ CLI (the runners use these through wire_verdict.sh):
   wire_verdict.py --selftest
 """
 import json
+import math
 import re
 import sys
 
@@ -352,8 +353,8 @@ def samples(body):
             value = float(m.group(3))
         except ValueError:
             raise MetricsError(f'line {n} value {m.group(3)!r}') from None
-        if value != value:
-            raise MetricsError(f'line {n} value NaN')
+        if not math.isfinite(value):
+            raise MetricsError(f'line {n} value {m.group(3)}')
         key = (m.group(1), tuple(sorted(labels.items())))
         if key in out:
             raise MetricsError(f'duplicate series {m.group(1)}{dict(key[1]) or ""}')
@@ -457,6 +458,9 @@ SAMPLES_TABLE = [
     ('label named twice', 'zl4_x{a="1",a="2"} 1\n', 'error'),
     ('malformed line', BODY + 'zl4_conns_accepted\n', 'error'),
     ('malformed labels', 'zl4_x{a=1} 1\n', 'error'),
+    ('NaN', 'zl4_x NaN\n', 'error'),
+    ('infinite', 'zl4_x +Inf\n', 'error'),
+    ('infinite label only', 'zl4_x_bucket{le="+Inf"} 1\n', 'ok'),
 ]
 
 
@@ -559,6 +563,8 @@ def main(argv):
     if argv[:1] == ['ledger'] and len(argv) == 4:
         label, rc, phases = argv[1:4]
         row = judge_ledger(sys.stdin.read(), label, rc, phases.split(','))
+        checks = row.pop('checks', None) or []
+        row.update(checks_total=len(checks), checks_not_ok=[c['check'] for c in checks if c.get('ok') is not True][:20])
         print(json.dumps(row, default=str))
         return 0 if row['verdict'] == 'pass' else 1
     print(__doc__, file=sys.stderr)
