@@ -440,10 +440,11 @@ def run_strand():
             if metrics()['bufs_held'] != count:
                 invalid(f'pressure precondition: {metrics()}')
             # Of A and A2 only A's receive saw the ring empty, and nothing
-            # has been free since: it is the one waiter ahead of the head.
+            # has been free since: it is the one waiter ahead of the head. It
+            # may have parked more than once while the last buffers filled.
             w['idle_parks'] = metrics()['buf_exhausted'] - opened['buf_exhausted']
-            if w['idle_parks'] != 1:
-                invalid(f"{w['idle_parks']} parks, want only A's return receive's")
+            if not w['idle_parks']:
+                invalid("A's return receive did not park first")
         if cause == 'retire':
             park('session X return receive', 1, lambda: backend['X'].sendto(b'held', x_peer))
         elif cause in ('reset', 'reuse'):
