@@ -302,7 +302,9 @@ by_backend = {backend[n]: n for n in names}
 for n in names:
     backend[n].setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
 
-config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\n'
+# A session that idled out after 1 s has rested by then, so its socket goes with
+# it (#187): the scenarios that end sessions look for exactly that.
+config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\nudp_reuse_after 1s\n'
 if not large:
     # strand: 16 is the smallest pool a worker takes; `reuse` fills it.
     pool = {'reuse': 16, 'refuse': 128, 'refuse_long': 128}.get(args.cause, 64)
@@ -685,11 +687,13 @@ def run_strand():
         # --- the retired receive delivers nothing, its successor works -----------------
         if cause == 'retire':
             if pressed:
+                # Its replies are still in flight, so its socket is still
+                # there (#187). What reaches it stays unread.
                 backend['X'].sendto(b'late', x_peer)
-            left = [r for r in Path('/proc/net/udp').read_text().splitlines()[1:]
-                    if r.split()[1].endswith(':%04X' % x_peer[1])]
-            rule('strand.retired_session_socket_closed', not left, f'the expired session still has its socket: {left}')
-            if not pressed:
+                waits = queued(x_peer[1])
+                rule('strand.retired_session_reads_nothing', waits and waits[0] > 0, f'the late reply was read: {waits}')
+            else:
+                rule('strand.retired_session_socket_closed', udp_closes(x_peer[1], tick_s + .5), 'the expired session still has its socket')
                 heard = select.select([client['X']], [], [], .1)[0] and client['X'].recv(64)
                 rule('strand.control_reply_relayed', heard == b'held', f'control: the reply was {heard}, not relayed')
         elif cause == 'reset' and not args.plant:
@@ -727,6 +731,8 @@ def run_strand():
             w['retired_session_relayed'] = len(told)
             rule('strand.retired_receive_delivers_nothing', told and all(len(x) == 1200 for x in told),
                  f'the expired session relayed {[len(x) for x in told]} bytes')
+            # The late reply started its port's rest: 1 s, and up to a tick.
+            rule('strand.retired_session_socket_closed', udp_closes(x_peer[1], 1.5 + tick_s), 'the expired session still has its socket')
         w['parks'] = final['buf_exhausted'] - opened['buf_exhausted']
         if not pressed:
             rule('strand.control_nothing_parked', w['parks'] == 0 and final['sq_full'] == 0, f'control parked: {w}')
@@ -751,6 +757,14 @@ def on_time(age_ms, early=0):
 def udp_open(port_no):
     """Whether a UDP socket in this namespace is bound to `port_no`."""
     return any(r.split()[1].endswith(':%04X' % port_no) for r in Path('/proc/net/udp').read_text().splitlines()[1:])
+
+
+def udp_closes(port_no, timeout):
+    """Whether the last socket bound to `port_no` goes within `timeout` s."""
+    end = time.monotonic() + timeout
+    while udp_open(port_no) and time.monotonic() < end:
+        time.sleep(.01)
+    return not udp_open(port_no)
 
 
 def unread(local_port, peer_port):
