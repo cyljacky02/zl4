@@ -384,10 +384,12 @@ const TestPipe = struct {
         while (linux.errno(linux.write(self.w, &tilde, 1)) == .SUCCESS) {}
     }
 
-    /// Takes what the pipe holds now.
+    /// Takes what the pipe holds now, while `got` has room for a whole
+    /// read: a test that reads more than `got` holds fails on what it did
+    /// not read, never writes past it.
     fn read(self: *TestPipe) void {
         var buf: [4096]u8 = undefined;
-        while (true) {
+        while (self.n + buf.len <= self.got.len) {
             const rc = linux.read(self.r, &buf, buf.len);
             if (linux.errno(rc) != .SUCCESS or rc == 0) return;
             for (buf[0..rc]) |c| if (c != '~') {
@@ -411,6 +413,13 @@ const TestPipe = struct {
 
     fn text(self: *const TestPipe) []const u8 {
         return self.got[0..self.n];
+    }
+
+    /// Forgets the first `n` bytes read, keeping the rest in order: for a
+    /// reader that has parsed them and reads on for longer than `got` holds.
+    fn consume(self: *TestPipe, n: usize) void {
+        std.mem.copyForwards(u8, self.got[0 .. self.n - n], self.got[n..self.n]);
+        self.n -= n;
     }
 };
 
@@ -516,65 +525,107 @@ test "a writer stopped while it holds the drain flag holds up no other writer; p
     try testing.expect(finish());
 }
 
-test "concurrent writers, the store wrapped many times: each line whole, each writer's in order, kept + counted = written" {
-    for (0..3) |_| {
-        var p = try TestPipe.init();
-        defer p.deinit();
-        // A larger pipe: the reader keeps up enough for the store to wrap.
-        _ = linux.fcntl(p.w, linux.F.SETPIPE_SZ, 1 << 20);
-        const writers = 4;
-        const per = 12_000;
-        var finished: std.atomic.Value(usize) = .init(0);
-        var ts: [writers]std.Thread = undefined;
-        var spawned: usize = 0;
-        defer for (ts[0..spawned]) |t| t.join();
-        for (&ts, 0..) |*t, i| {
-            t.* = try std.Thread.spawn(.{}, struct {
-                fn run(w: usize, f: *std.atomic.Value(usize)) void {
-                    var buf: [128]u8 = undefined;
-                    const pad: [64]u8 = @splat('p');
-                    for (0..per) |j| put(std.fmt.bufPrint(&buf, "[info ] w{d} n={d} {s}\n", .{ w, j, pad[0 .. j % 41] }) catch unreachable);
-                    _ = f.fetchAdd(1, .release);
-                }
-            }.run, .{ i, &finished });
-            spawned += 1;
-        }
-        // This thread is the only reader.
-        const end = sys.nowMs() + 20_000;
-        var seen: usize = 0;
-        var notes: usize = 0;
-        var next: [writers]usize = @splat(0);
-        var written_bytes: usize = 0;
-        var at: usize = 0;
-        while (sys.nowMs() < end) {
-            p.read();
-            pump();
-            while (std.mem.indexOfScalarPos(u8, p.text(), at, '\n')) |nl| {
-                const l = p.text()[at..nl];
-                at = nl + 1;
-                if (std.mem.indexOf(u8, l, " log line(s) were dropped here")) |k| {
-                    notes += try std.fmt.parseInt(usize, l["[warn ] ".len..k], 10);
-                    continue;
-                }
-                written_bytes += sizeOf(l.len + 1);
-                const at_w = std.mem.indexOf(u8, l, "] w").? + 3;
-                const at_n = std.mem.indexOf(u8, l, " n=").?;
-                const sp = std.mem.lastIndexOfScalar(u8, l, ' ').?;
-                const w = try std.fmt.parseInt(usize, l[at_w..at_n], 10);
-                const j = try std.fmt.parseInt(usize, l[at_n + 3 .. sp], 10);
-                try testing.expect(j >= next[w]);
-                try testing.expectEqual(j % 41, l.len - sp - 1);
-                for (l[sp + 1 ..]) |c| try testing.expectEqual(@as(u8, 'p'), c);
-                next[w] = j + 1;
-                seen += 1;
-            }
-            if (finished.load(.acquire) == writers and seen + notes == writers * per) break;
-        }
-        try testing.expectEqual(@as(usize, writers * per), seen + notes);
-        // The kept records filled the store, wrapping, more than twice.
-        std.debug.print("concurrent: kept {d} counted {d} record bytes {d}\n", .{ seen, notes, written_bytes });
-        try testing.expect(written_bytes > 2 * ring_size);
+/// How the reader of `concurrentWriters` takes what is written: the pipe's
+/// size (0 leaves the one page `TestPipe.init` sets), and a pause after
+/// each look, which makes it a slow reader.
+const Pace = struct { pipe_bytes: i32, pause_ms: u64 };
+
+/// Four writers write lines of their own numbering and length until the
+/// reader has itself read more than twice the store in kept records, so
+/// the store has wrapped more than twice however slow the reader is: then
+/// each stops and reports how many it wrote. A run that reaches no such
+/// point by `deadline_ms` is its own failure, `error.WorkloadDeadline`, not
+/// a pass. Every line read must be whole, each writer's in order and each
+/// once, and the lines read plus the dropped ones counted must be exactly
+/// the lines the writers report.
+fn concurrentWriters(pace: Pace) !void {
+    var p = try TestPipe.init();
+    defer p.deinit();
+    if (pace.pipe_bytes > 0) _ = linux.fcntl(p.w, linux.F.SETPIPE_SZ, @intCast(pace.pipe_bytes));
+    const writers = 4;
+    const deadline_ms = 30_000;
+    const deadline = sys.nowMs() + deadline_ms;
+    var enough: std.atomic.Value(bool) = .init(false);
+    var counts: [writers]std.atomic.Value(usize) = @splat(.init(0));
+    var finished: std.atomic.Value(usize) = .init(0);
+    var ts: [writers]std.Thread = undefined;
+    var spawned: usize = 0;
+    // Joined on every path: a failure below first lets the writers stop.
+    defer {
+        enough.store(true, .release);
+        for (ts[0..spawned]) |t| t.join();
     }
+    for (&ts, 0..) |*t, i| {
+        t.* = try std.Thread.spawn(.{}, struct {
+            fn run(w: usize, stop: *std.atomic.Value(bool), count: *std.atomic.Value(usize), f: *std.atomic.Value(usize), until: u64) void {
+                var buf: [128]u8 = undefined;
+                const pad: [64]u8 = @splat('p');
+                var j: usize = 0;
+                while (!stop.load(.acquire) and sys.nowMs() < until) : (j += 1)
+                    put(std.fmt.bufPrint(&buf, "[info ] w{d} n={d} {s}\n", .{ w, j, pad[0 .. j % 41] }) catch unreachable);
+                count.store(j, .release);
+                _ = f.fetchAdd(1, .release);
+            }
+        }.run, .{ i, &enough, &counts[i], &finished, deadline });
+        spawned += 1;
+    }
+    // This thread is the only reader.
+    var seen: usize = 0;
+    var notes: usize = 0;
+    var next: [writers]usize = @splat(0);
+    var written_bytes: usize = 0;
+    var total: ?usize = null;
+    var at: usize = 0;
+    // The writers stop by `deadline`; what they kept is read within 10 s more.
+    while (sys.nowMs() < deadline + 10_000) {
+        p.read();
+        pump();
+        while (std.mem.indexOfScalarPos(u8, p.text(), at, '\n')) |nl| {
+            const l = p.text()[at..nl];
+            at = nl + 1;
+            if (std.mem.indexOf(u8, l, " log line(s) were dropped here")) |k| {
+                notes += try std.fmt.parseInt(usize, l["[warn ] ".len..k], 10);
+                continue;
+            }
+            written_bytes += sizeOf(l.len + 1);
+            const at_w = std.mem.indexOf(u8, l, "] w").? + 3;
+            const at_n = std.mem.indexOf(u8, l, " n=").?;
+            const sp = std.mem.lastIndexOfScalar(u8, l, ' ').?;
+            const w = try std.fmt.parseInt(usize, l[at_w..at_n], 10);
+            const j = try std.fmt.parseInt(usize, l[at_n + 3 .. sp], 10);
+            try testing.expect(j >= next[w]);
+            try testing.expectEqual(j % 41, l.len - sp - 1);
+            for (l[sp + 1 ..]) |c| try testing.expectEqual(@as(u8, 'p'), c);
+            next[w] = j + 1;
+            seen += 1;
+        }
+        // Parsed: forgotten, so an open-ended run never outgrows `got`.
+        p.consume(at);
+        at = 0;
+        if (written_bytes > 2 * ring_size) enough.store(true, .release);
+        if (total == null and finished.load(.acquire) == writers) {
+            var sum: usize = 0;
+            for (&counts) |*c| sum += c.load(.acquire);
+            total = sum;
+        }
+        if (total) |t| if (seen + notes >= t) break;
+        if (pace.pause_ms > 0) sys.sleepMs(pace.pause_ms);
+    }
+    std.debug.print("concurrent: pipe {d} pause {d} ms: kept {d} counted {d} of {?d} written, record bytes {d}\n", .{ pace.pipe_bytes, pace.pause_ms, seen, notes, total, written_bytes });
+    // The writers stopped at the deadline, not because the reader had read
+    // enough: the workload never reached what this test is about.
+    if (!enough.load(.acquire) or written_bytes <= 2 * ring_size) return error.WorkloadDeadline;
+    try testing.expect(total != null);
+    try testing.expectEqual(total.?, seen + notes);
+    try testing.expect(written_bytes > 2 * ring_size);
+}
+
+test "concurrent writers, the store wrapped many times: each line whole, each writer's in order, kept + counted = written" {
+    for (0..3) |_| try concurrentWriters(.{ .pipe_bytes = 1 << 20, .pause_ms = 0 });
+}
+
+test "concurrent writers and a slow reader on a one-page pipe: the store still wraps more than twice, every line accounted" {
+    try concurrentWriters(.{ .pipe_bytes = 0, .pause_ms = 5 });
 }
 
 test "a stalled reader: lines are kept in order, then dropped and counted once, kept + dropped = written" {
