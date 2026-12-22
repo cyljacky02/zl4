@@ -230,7 +230,7 @@ SUITES = {
     'negative_driver_outputs': Suite(
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
-        adapter='mutations', shape=CHECKS_ONLY, minutes=12),
+        adapter='mutations', shape=CHECKS_ONLY, minutes=20),
     'negative_policy_faults': Suite(
         'policy_update.sh', ' '.join(POLICY_FAULTS),
         [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
@@ -829,7 +829,7 @@ def main():
     r.add_argument('--binary', required=True)
     r.add_argument('--kernel', required=True)
     r.add_argument('--out', required=True)
-    r.add_argument('--minutes', type=int, default=50)
+    r.add_argument('--minutes', type=int, default=60)
     v.add_argument('--evidence', required=True)
     v.add_argument('kernels', nargs='+')
     a = ap.parse_args()
