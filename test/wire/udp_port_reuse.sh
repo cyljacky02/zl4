@@ -28,7 +28,7 @@ lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 8 || exit 2
+  wire_cases "$driver" 9 || exit 2
 fi
 fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do
@@ -41,7 +41,7 @@ for c in "${cases[@]}"; do
       ip link set lo up
       case $4 in
         late|silent) sysctl -q -w net.ipv4.ip_local_port_range="40000 40000" ;;
-        distance|restart|killed|cell) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
+        distance|restart|killed|beside|cell) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
       esac
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"

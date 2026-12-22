@@ -28,6 +28,8 @@ the automatic port range the case needs, no root.
              clients at once, and on none of the ports used too recently
   killed     the same after SIGKILL with flows open: nobody recorded their
              end, so their ports rest from their discovery
+  beside     the same with no successor: two runs serve side by side, and one
+             is killed; the other takes none of its ports before they rested
   untrusted  a table that other users could have written: no new flow for the
              distance after the start, which the log says, and then all
   cell       one cell's backend is gone, so its flows end as fast as they are
@@ -56,9 +58,9 @@ import sys
 import tempfile
 import time
 
-CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'untrusted', 'cell', 'stop')
+CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'beside', 'untrusted', 'cell', 'stop')
 H = '127.0.0.1'
-VIP, OTHER, STATS, BACK, GONE = (H, 2801), (H, 2802), (H, 2803), (H, 2804), (H, 2805)
+VIP, OTHER, STATS, BACK, GONE, STATS2 = ((H, 2801 + i) for i in range(6))
 now = time.monotonic
 REFUSED = 'udp_flows_refused{reason="reuse_distance"}'
 
@@ -120,10 +122,10 @@ def fds(pid):
 
 
 class Zl4:
-    def __init__(self, a, td, conf):
+    def __init__(self, a, td, conf, stats=STATS):
         self.log = Path(td) / f'log{len(list(Path(td).iterdir()))}'
         cfg = Path(td) / 'c'
-        cfg.write_text(f'affinity off\nstats {H}:{STATS[1]}\nbuffers 1024\nbuffer_size 2048\ntick 20ms\ndrain_timeout 2s\n' + conf)
+        cfg.write_text(f'affinity off\nstats {H}:{stats[1]}\nbuffers 1024\nbuffer_size 2048\ntick 20ms\ndrain_timeout 2s\n' + conf)
         t0 = now()
         with self.log.open('w') as f:
             self.p = sp.Popen([a.bin, '-c', str(cfg)], stdout=f, stderr=f)
@@ -351,15 +353,24 @@ def distance(a, td, row, check):
     check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
 
 
-def successor(a, td, row, check, kill):
-    q = 3.0
+def successor(a, td, row, check, kill, beside=False):
+    q, who = 3.0, 'the other run' if beside else 'the successor'
     conf = 'workers 2\nudp_reuse_after 3s\n' + listener('400ms' if not kill else '0')
-    z = Zl4(a, td, conf)
-    require('last uses are kept in' in z.text(), 'the run keeps a table: ' + z.text()[-600:])
+    vip = VIP
+    if beside:
+        other, vip = Zl4(a, td, conf), OTHER
+        z = Zl4(a, td, conf.replace(f':{VIP[1]}', f':{OTHER[1]}'), STATS2)
+        kept = [zl4.text().count('last uses are kept in') for zl4 in (other, z)]
+        check('both runs have the table', kept == [1, 1], held=kept)
+        if kept != [1, 1]:
+            return
+    else:
+        z = Zl4(a, td, conf)
+        require('last uses are kept in' in z.text(), 'the run keeps a table: ' + z.text()[-600:])
     p = Peers()
     olds = [p.client() for _ in range(40)]
     for k in olds:
-        p.ask(k)
+        p.ask(k, vip)
     require(all(p.answered(k, 1) for k in olds), 'the first run serves its clients')
     used = {p.port_of(k): p.last_use(p.port_of(k)) for k in olds}
     require(len(used) == 40, 'on 40 ports')
@@ -369,9 +380,9 @@ def successor(a, td, row, check, kill):
     dead = now()
     require(rc == (-9 if kill else 0), f'the first run ended as asked: {rc}')
     until(lambda: not any(bound(port) for port in used), 2, 'its ports are nobody\'s')
-    z = Zl4(a, td, conf)
+    z = other if beside else Zl4(a, td, conf)
     up = now()
-    # 24 of the 64 ports were never used: the successor's to give at once.
+    # 24 of the 64 ports were never used: the next flows' to have at once.
     news = [p.client() for _ in range(12)]
     first = None
     for k in news:
@@ -382,7 +393,7 @@ def successor(a, td, row, check, kill):
     got = {p.port_of(k) for k in news} - {None}
     row.update(first_ms=first, start_ms=z.start_ms, turned_down=scrape()['udp_ports_resting'])
     require(now() < min(used.values()) + q, 'all of that within the distance')
-    check('the successor serves new clients at once', n == 12 and first is not None and first <= 100, served=n, first_ms=first)
+    check(f'{who} serves new clients at once', n == 12 and first is not None and first <= 100, served=n, first_ms=first)
     check('on no port the run before used too recently', not got & set(used), taken=sorted(got & set(used)))
     # Later every port serves again, each after its rest.
     time.sleep(max(0, (dead if kill else max(used.values())) + q + 0.3 - now()))
@@ -526,7 +537,8 @@ def main():
         with tempfile.TemporaryDirectory(prefix='zl4-reuse-') as td:
             try:
                 dict(late=late, silent=silent, distance=distance, untrusted=untrusted, cell=cell, stop=stop,
-                     restart=lambda *x: successor(*x, kill=False), killed=lambda *x: successor(*x, kill=True))[a.case](a, td, row, check)
+                     restart=lambda *x: successor(*x, kill=False), killed=lambda *x: successor(*x, kill=True),
+                     beside=lambda *x: successor(*x, kill=True, beside=True))[a.case](a, td, row, check)
             finally:
                 sp.run(['pkill', '-KILL', '-P', str(os.getpid())])
                 row['log'] = [ln for f in sorted(Path(td).glob('log*')) for ln in f.read_text(errors='replace').splitlines()

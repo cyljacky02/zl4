@@ -116,11 +116,11 @@ pub fn begin(cfg: *const config.Config, nofile: u64) Rule {
     var path: [config.max_reuse_dir + 64]u8 = undefined;
     const got = Table.open(cfg.udp_reuse_dir, &path);
     rule.table = got.table;
-    const wait: u64 = if (got.table) |t| t.closedFor(rule.after_ms, got.why != null) else rule.after_ms;
+    const wait: u64 = if (got.table) |t| t.closedFor(rule.after_ms) else rule.after_ms;
     if (wait > 0) rule.opens_at_ms = freshMs() + wait;
     if (got.why) |why| {
         sys.deviation("udp source ports: which ports an earlier run used, and when, is unknown: {s}: {s}. No new UDP flow is opened for {d} ms (udp_reuse_after); each one asked for is refused and counted in zl4_udp_flows_refused reason reuse_distance{s}", .{
-            got.path, why, wait, if (got.table == null) ". The next run of this configuration will wait as well" else "",
+            got.path, why, wait, if (got.table == null) ". This run records none either: what it uses is unknown to the next one, which does not wait for that if it has a table" else "",
         });
     } else if (wait > 0) {
         sys.deviation("udp source ports: an earlier run ended while it was still waiting out udp_reuse_after ({s}); no new UDP flow is opened for {d} ms", .{ got.path, wait });
@@ -395,9 +395,8 @@ pub const Table = extern struct {
     }
 
     /// How long no flow may be opened, because an earlier run's uses are
-    /// unknown: from now if this start found that out, else what is left.
-    fn closedFor(t: *Table, after_ms: u32, unknown: bool) u64 {
-        if (unknown) t.unknown_until = stampAt(bootMs());
+    /// unknown: what is left since the start that found that out.
+    fn closedFor(t: *const Table, after_ms: u32) u64 {
         if (t.unknown_until == 0) return 0;
         return @min(@as(u64, t.unknown_until) * unit_ms + after_ms -| bootMs(), after_ms);
     }
@@ -425,11 +424,18 @@ pub const Table = extern struct {
         var boot: [40]u8 = @splat(0);
         if (!bootId(&boot)) return no(name, "the boot could not be identified");
 
-        const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600);
+        // Made by this run, or there already: only the first can be new.
+        var how: linux.O = .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true };
+        var rc = linux.openat(linux.AT.FDCWD, name.ptr, how, 0o600);
+        const made = linux.errno(rc) == .SUCCESS;
+        if (linux.errno(rc) == .EXIST) {
+            how.CREAT = false;
+            how.EXCL = false;
+            rc = linux.openat(linux.AT.FDCWD, name.ptr, how, 0);
+        }
         if (linux.errno(rc) != .SUCCESS) return no(name, sys.errnoName(linux.errno(rc)));
         const fd: sys.fd_t = @intCast(rc);
-        // The mapping needs no descriptor, and the lock goes with it.
-        defer sys.closeFd(fd);
+        defer sys.closeFd(fd); // the mapping needs none
         if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true, .SIZE = true }, &st)) != .SUCCESS)
             return no(name, "the file could not be examined");
         if (st.mode & linux.S.IFMT != linux.S.IFREG or st.uid != linux.geteuid() or st.mode & 0o7777 != 0o600 or st.nlink != 1)
@@ -438,23 +444,34 @@ pub const Table = extern struct {
         var fs: [16]u64 = undefined;
         if (linux.errno(linux.syscall2(.fstatfs, @as(u32, @bitCast(fd)), @intFromPtr(&fs))) != .SUCCESS or fs[0] != TMPFS_MAGIC)
             return no(name, "not on tmpfs; set udp_reuse_dir to a directory that is");
-        return adopt(fd, name, cookie, boot);
+        return adopt(fd, name, cookie, boot, made);
     }
 
-    /// Map the file and make it this namespace's, one run at a time.
-    fn adopt(fd: sys.fd_t, path: []const u8, cookie: u64, boot: [40]u8) Opened {
-        var waited: u32 = 0;
+    /// Map the file, which this run has just `made` or found, and make it this
+    /// namespace's, one run at a time.
+    fn adopt(fd: sys.fd_t, path: []const u8, cookie: u64, boot: [40]u8, made: bool) Opened {
         const LOCK_EX_NB = 2 | 4;
-        while (linux.errno(linux.flock(fd, LOCK_EX_NB)) != .SUCCESS) : (waited += 10) {
-            if (waited >= 1000) return no(path, "another program holds its lock");
+        const LOCK_UN = 8;
+        // Not left to the close: the mapping keeps the open file, and with it
+        // the lock, for as long as this run lives.
+        defer _ = linux.flock(fd, LOCK_UN);
+        var st: linux.Statx = undefined;
+        var waited: u32 = 0;
+        while (true) : (waited += 10) {
+            if (linux.errno(linux.flock(fd, LOCK_EX_NB)) == .SUCCESS) {
+                if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS)
+                    return no(path, "the file could not be examined");
+                // The run that made an empty one may be about to fill it.
+                if (made or st.size != 0 or waited >= 100) break;
+                _ = linux.flock(fd, LOCK_UN);
+            } else if (waited >= 1000) return no(path, "another program holds its lock");
             sys.sleepMs(10);
         }
-        var st: linux.Statx = undefined;
-        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS)
-            return no(path, "the file could not be examined");
-        const fresh = st.size == 0;
+        // An empty file that this run did not make was left by one that then
+        // ran without a table: no less unknown than a half-written one.
+        const fresh = made and st.size == 0;
         // All of it now: a store that tmpfs has no page for kills the process.
-        if (fresh) {
+        if (st.size == 0) {
             const e = linux.errno(linux.fallocate(fd, 0, 0, @sizeOf(Table)));
             if (e != .SUCCESS) return no(path, sys.errnoName(e));
         } else if (st.size != @sizeOf(Table)) return no(path, "not of the size this version writes; remove it");
@@ -466,16 +483,18 @@ pub const Table = extern struct {
             return no(path, "not written by this version; remove it");
         }
         if (!fresh and t.magic == the_magic and t.netns == cookie and std.mem.eql(u8, &t.boot, &boot)) return .{ .path = path, .table = t };
-        // Another namespace had the name, and is gone. Or a run died while it
-        // made the file: that run opened no flow, but one before may have.
+        // Another namespace had the name, and is gone. Or the file was left
+        // half written, or empty: ports may have been used that it does not
+        // name.
         const broken = !fresh and t.magic == 0;
         t.magic = 0;
         for (&t.ports) |*p| p.store(0, .monotonic);
         t.netns = cookie;
         t.boot = boot;
-        t.unknown_until = 0;
+        t.unknown_until = if (broken) stampAt(bootMs()) else 0;
+        // Last: a run killed anywhere above leaves a file that is unknown.
         @atomicStore(u64, &t.magic, the_magic, .release);
-        return .{ .path = path, .table = t, .why = if (broken) "a run ended while it made the file" else null };
+        return .{ .path = path, .table = t, .why = if (broken) "it was left empty or half written" else null };
     }
 
     fn netnsCookie() ?u64 {
@@ -627,7 +646,7 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     defer sys.closeFd(lab.backend);
     const file = try unnamed();
     defer sys.closeFd(file);
-    const first = Table.adopt(file, "t", 7, boot_a);
+    const first = Table.adopt(file, "t", 7, boot_a, true);
     try testing.expectEqual(@as(?[]const u8, null), first.why);
     const t = first.table.?;
     const rule = Rule{ .after_ms = 60_000, .table = t };
@@ -650,9 +669,9 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     try testing.expect(try Lab.free(young) and try Lab.free(lost));
 
     // The next finds the file as it is.
-    const again = Table.adopt(file, "t", 7, boot_a);
+    const again = Table.adopt(file, "t", 7, boot_a, false);
     try testing.expectEqual(@as(?[]const u8, null), again.why);
-    try testing.expectEqual(@as(u64, 0), again.table.?.closedFor(60_000, false));
+    try testing.expectEqual(@as(u64, 0), again.table.?.closedFor(60_000));
     const next_rule = Rule{ .after_ms = 60_000, .table = again.table };
     var next = Ports{};
     try next.init(&next_rule);
@@ -691,29 +710,80 @@ test "a table is trusted only as this version wrote it for this namespace; other
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     const file = try unnamed();
     defer sys.closeFd(file);
-    const t = Table.adopt(file, "t", 7, boot_a).table.?;
+    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
     t.inUse(5);
     // Another namespace, or boot, that got the same name: nothing is known
     // against its ports.
-    try testing.expectEqual(@as(u32, 0), Table.adopt(file, "t", 8, boot_a).table.?.ports[5].load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), Table.adopt(file, "t", 8, boot_a, false).table.?.ports[5].load(.monotonic));
     t.inUse(5);
-    try testing.expectEqual(@as(?[]const u8, null), Table.adopt(file, "t", 8, @splat('b')).why);
+    try testing.expectEqual(@as(?[]const u8, null), Table.adopt(file, "t", 8, @splat('b'), false).why);
     try testing.expectEqual(@as(u32, 0), t.ports[5].load(.monotonic));
     // A run that died making the file: known from now on, and the next start
     // waits for what is left of that.
     t.magic = 0;
-    const broken = Table.adopt(file, "t", 8, boot_a);
+    const broken = Table.adopt(file, "t", 8, boot_a, false);
     try testing.expect(broken.why != null);
-    try testing.expectEqual(@as(u64, 60_000), broken.table.?.closedFor(60_000, true));
-    const after = Table.adopt(file, "t", 8, boot_a);
+    try testing.expectEqual(@as(u64, 60_000), broken.table.?.closedFor(60_000));
+    const after = Table.adopt(file, "t", 8, boot_a, false);
     try testing.expectEqual(@as(?[]const u8, null), after.why);
-    try testing.expect(after.table.?.closedFor(60_000, false) > 59_000);
+    try testing.expect(after.table.?.closedFor(60_000) > 59_000);
     // Not this version's: left alone.
     t.magic = 1;
-    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a).table);
+    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a, false).table);
     try testing.expectEqual(@as(u64, 1), t.magic);
     try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(file, @sizeOf(Table) + 1)));
-    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a).table);
+    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a, false).table);
+}
+
+/// A directory on tmpfs for one test's table.
+const Shm = struct {
+    buf: [64]u8 = undefined,
+
+    fn path(self: *Shm) ![:0]const u8 {
+        return std.mem.printSentinel(&self.buf, "/dev/shm/zl4-unit-{d}", .{linux.getpid()}, 0);
+    }
+
+    fn make(self: *Shm) ![:0]const u8 {
+        const p = try self.path();
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.mkdirat(linux.AT.FDCWD, p.ptr, 0o700)));
+        return p;
+    }
+
+    fn remove(self: *Shm, file: ?[]const u8) void {
+        var b: [config.max_reuse_dir + 64]u8 = undefined;
+        if (file) |f| _ = linux.unlinkat(linux.AT.FDCWD, (std.mem.printSentinel(&b, "{s}", .{f}, 0) catch return).ptr, 0);
+        _ = linux.unlinkat(linux.AT.FDCWD, (self.path() catch return).ptr, linux.AT.REMOVEDIR);
+    }
+};
+
+test "runs side by side share one table, and a file that is empty or half written is unknown, not new" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var shm = Shm{};
+    const dir = try shm.make();
+    var names: [3][config.max_reuse_dir + 64]u8 = undefined;
+    const a = Table.open(dir, &names[0]);
+    defer shm.remove(a.path);
+    try testing.expectEqual(@as(?[]const u8, null), a.why);
+    // The first run lives, and holds its table, when the second starts.
+    const b = Table.open(dir, &names[1]);
+    try testing.expectEqual(@as(?[]const u8, null), b.why);
+    a.table.?.inUse(5);
+    try testing.expectEqual(@as(u64, 60_000), b.table.?.restLeft(5, 60_000));
+    // A run made the file and got no further, for want of memory, say. It
+    // went on without a table, and what it used is written nowhere.
+    var file: [config.max_reuse_dir + 64]u8 = undefined;
+    const name = try std.mem.printSentinel(&file, "{s}", .{a.path}, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.unlinkat(linux.AT.FDCWD, name.ptr, 0)));
+    const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    sys.closeFd(@intCast(rc));
+    const c = Table.open(dir, &names[2]);
+    try testing.expect(c.table != null and c.why != null);
+    // The start after that one is told as well, until the wait is over.
+    var again: [config.max_reuse_dir + 64]u8 = undefined;
+    const d = Table.open(dir, &again);
+    try testing.expectEqual(@as(?[]const u8, null), d.why);
+    try testing.expect(d.table.?.closedFor(60_000) > 59_000);
 }
 
 test "a run without a table it can trust opens no flow for the distance, and one without UDP has no rule" {

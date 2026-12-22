@@ -653,8 +653,11 @@ ended because it was idle that long gives its port back at once.
   process however it ends. The next run serves new flows at once and turns
   down only the ports still too young. A port that a killed run had in use
   rests from the moment it is found. If the file cannot be had or trusted
-  (another owner or mode, not on tmpfs, not this version's), no new UDP flow
-  is opened until `udp_reuse_after` past the start, and the start says so.
+  (another owner or mode, not on tmpfs, not this version's, left empty or half
+  written), no new UDP flow is opened until `udp_reuse_after` past the start,
+  and the start says so. A run that has no file leaves no record either: the
+  next one, if it has a file again, does not know what that run used. Runs side
+  by side share the file.
 
 Why the sockets are held and no port is chosen: the kernel is the only one who
 knows which ports other programs, other workers and
