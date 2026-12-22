@@ -17,6 +17,11 @@ refuses any binary that lacks it.
 | `mutate.py` | negative controls: one mutation of the adapter tree's `src/udp.zig` each |
 | `lane.sh` | builds and runs everything below from a `git archive`, on a lab guest |
 
+*(2026-12-22, #173: the three files above were carried to the source with
+`src/recovery.zig`. The adapter now also lets its plan accept `min_moves`, `mutate.py`
+has #173's mutants (`r-`), and `lane.sh` a phase for `recovery_capacity.sh`. The
+results below are of the files as they were at 1a63c1a.)*
+
 ## What the adapter leaves alone
 
 `replaceSession`, `admitSession`, `overBudget`, `refuse`, `closeSession` and

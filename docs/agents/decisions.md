@@ -19,6 +19,17 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
 - **Reopen when** backends can identify the flow their datagram is for, or a
   deployment's replies are measured to come later than its distance.
 
+## 2026-12-22: the product refuses `min_moves` (#173)
+
+- **Decision.** Capacity held for UDP binding replacements ships in the source,
+  but the product's plan refuses `min_moves` with its reason: this build moves no
+  flow. Only #172's labelled movement test adapter accepts it, and that build is
+  the one judged at Process / Wire.
+- **Scope.** `min_moves` and what it holds. `protect recovery` stays a request
+  that funds nothing, and `recovery move` stays refused.
+- **Reopen when** a movement policy for a replaceable service is approved
+  (2026-12-21 below), which would give the reservations a use.
+
 ## 2026-12-22: `stop_timeout` and `start_wait` defaults (#191)
 
 - **Decision.** `stop_timeout` defaults to `drain_timeout` + 5 s, and
