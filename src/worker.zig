@@ -3643,6 +3643,73 @@ fn shedIsNotIdle(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
 }
 
+// #185 and #187 read one time: what is shed keeps the flow from idling out,
+// and its port rests from the last datagram seen, never from an earlier one.
+const LastSeen = enum { shed_reply, shed_request, late_send };
+
+test "the port of a flow that idles out rests from its last datagram, one shed or sent late included" {
+    inline for (comptime std.enums.values(LastSeen)) |last| {
+        try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, struct {
+            fn scenario(fx: *Fixture) !void {
+                try restsFromLastSeen(fx, last);
+            }
+        }.scenario);
+    }
+}
+
+fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
+    const w = &fx.w;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    fx.lc.idle_timeout_ms = 100;
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports);
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    var seen = w.now;
+    switch (last) {
+        .shed_reply => {
+            w.dispatch(posted(request, 4, 0));
+            w.now += 80;
+            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+            w.now += 80;
+            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (2 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
+            seen = w.now;
+        },
+        .shed_request => {
+            w.now += 80;
+            const client = try sys.Addr.parse("127.0.0.1:4000");
+            w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 1, client, "more")), F_MORE | F_BUFFER | (1 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+            w.dispatch(posted(request, 4, 0));
+            seen = w.now;
+        },
+        .late_send => {},
+    }
+    w.now += 90;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, w.sessions.at(0).state);
+    w.now += 90;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+    if (last == .late_send) {
+        // The kernel had held the request back.
+        w.now += 5_000;
+        w.dispatch(posted(request, 4, 0));
+        seen = w.now;
+    }
+    if (last == .shed_reply) w.dispatch(posted(.{ .op = .udp_send_cli, .idx = recv.idx, .gen = recv.gen, .aux = 1 }, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    w.now = seen + 59_990;
+    udp.freePorts(w, 2);
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
+    w.now = seen + 60_020;
+    udp.freePorts(w, 2);
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
+}
+
 // What a refused flow costs in the kernel is the wire suite's to show
 // (udp_admission_pressure). Here: a flow refused without asking is counted as
 // one the kernel refused and holds nothing, and only its own address family's
