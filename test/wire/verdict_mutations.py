@@ -29,6 +29,7 @@ import os
 import shutil
 import subprocess as sp
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 STUB = r'''import os, runpy, sys
@@ -63,6 +64,11 @@ NOT_RUN = {
     'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
     'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
 }
+# #184's matched-cost lanes: rows of their own form, judged offline by the
+# contracts' verifiers (udp_matched_cost_verify*.py), whose self-tests plant
+# the faults.
+NOT_RUN |= {f'udp_matched_cost{n}.sh': "#184's matched-cost lane, judged by its own verifiers"
+            for n in ('', '_build_v4', '_lane', '_lane_v2', '_lane_v3')}
 
 BOOL = dict(relayed=True, clean_exit=True)
 LIST = [dict(check='relayed', ok=True, detail=3), dict(check='clean exit', ok=True, detail=0)]
@@ -85,6 +91,7 @@ def ok_row(ident, checks):
 
 # name: (script, driver, argv(bin, out) -> list, how the result is kept, template row or None)
 #   dir: where in the tree the script and driver are, default test/wire.
+#   case_arg: the driver's option that carries the case, if not --case.
 #   kept: 'dir' (OUT/rows.jsonl written by the runner), 'file' (the runner
 #   appends to OUT/rows.jsonl), 'stdout' (the runner's stdout), 'ledger'.
 def specs(case_of):
@@ -144,7 +151,7 @@ def specs(case_of):
         'udp_port_reuse': rows_runner('udp_port_reuse.sh', 'udp_port_reuse.py', case_of('udp_port_reuse.py'), okmap(held=1)),
         'udp_retiring': dict(script='udp_retiring.sh', driver='udp_retiring.py', kept='file',
                              argv=lambda b, o: [b, f'{o}/rows.jsonl', 'pinned:control'], env={},
-                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'],
+                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'], case_arg='--label',
                              row=dict(issue=187, case='pinned:control', status=0, errors=[], checks=okmap(checks=1))),
         'udp_move_transactional': dict(script='udp_move_transactional.sh', driver='udp_move_transactional.py',
                                        kept='file', argv=lambda b, o: [b, f'{o}/rows.jsonl', 'full-first'], env={},
@@ -441,9 +448,10 @@ def main(argv):
         bad += 1
         results.append(dict(runner=f, mutation='in_this_table', want='listed', outcome='WRONG'))
         print(f'WRONG {f} is neither in this table nor in NOT_RUN', flush=True)
-    for name, sp_ in table.items():
-        if only and name not in only:
-            continue
+
+    def one_runner(name):
+        """Every planted output of one runner, in a scratch tree of its own."""
+        sp_, results = table[name], []
         # The same layout as the tree under test: credit.sh finds the judge
         # in test/wire from bench/wire.
         scratch = out / 'scratch' / name / 'test' / 'wire'
@@ -459,7 +467,7 @@ def main(argv):
         (mutdir / 'mode').write_text('ledger' if sp_['kept'] == 'ledger' else 'stdout')
         lists = []
         if 'all_cases' in sp_:
-            every = json.dumps(dict(sp_['row'], case='@ARG:--case@')) + '\n'
+            every = json.dumps(dict(sp_['row'], case=f'@ARG:{sp_.get("case_arg", "--case")}@')) + '\n'
             lists = list_mutations(listed(sp_['driver']), lambda cases: every, sp_['all_cases'])
         elif name == 'control_retirement':
             # Asked for every case, it runs its default of 5 rounds.
@@ -497,7 +505,6 @@ def main(argv):
             said = kept.get('error') if sp_['kept'] in ('dir', 'file') and isinstance(kept, dict) else (o.parent / f'{mname}.stderr').read_text(errors='replace')
             reason_ok = must_pass or why is None or why in str(said)
             good = passed == must_pass and reason_ok
-            bad += not good
             res = dict(runner=name, mutation=mname, planted_rc=rc, runner_rc=p.returncode, recorded_verdict=recorded,
                        accepted=passed, why=why, why_given=reason_ok,
                        want='pass' if must_pass else 'not pass', outcome='ok' if good else 'WRONG')
@@ -505,6 +512,14 @@ def main(argv):
             print(f"{'ok   ' if good else 'WRONG'} {name:22} {mname:24} runner_rc={p.returncode:<3} recorded={recorded}"
                   + ('' if reason_ok else f' (not refused for {why!r})'),
                   flush=True)
+        return results
+
+    # The runners share nothing but the machine, so they run side by side; the
+    # calls of one runner stay in order.
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for got in pool.map(one_runner, [n for n in table if not only or n in only]):
+            results += got
+            bad += sum(r['outcome'] != 'ok' for r in got)
     with open(out / 'results.jsonl', 'w') as f:
         for r in results:
             f.write(json.dumps(r) + '\n')

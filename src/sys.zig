@@ -1142,6 +1142,13 @@ pub fn eventFdPost(fd: fd_t) void {
 /// (include/uapi/linux/io_uring.h, v6.10).
 pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
 
+/// Whether a receive on `fd` would find something now: bytes or a datagram,
+/// an end of stream, or a reset. Does not wait.
+pub fn readable(fd: fd_t) bool {
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    return linux.errno(linux.poll(&pfd, pfd.len, 0)) == .SUCCESS and pfd[0].revents & linux.POLL.IN != 0;
+}
+
 // ---------------------------------------------------------------------------
 // io_uring NAPI busy polling
 // ---------------------------------------------------------------------------

@@ -58,6 +58,11 @@ exit status is 0, 1 or 2.
            connects work exactly the rest of the 4 is admitted: a credit
            kept would admit fewer, one returned twice more. `--connects
            allowed` is the control: traced alike, nothing refused.
+  sustain  Quiet UDP and TCP services beside sustained overload, in the
+           geometry `--geometry` and under the load `--load` names: #185's
+           acceptance (cell_sustain.py, and the contract it names). Its peers
+           are processes of their own and its rows are timed: laboratory
+           rows, not a condition of the x86_64 lane.
   retire   `max_flows 1`: a flow whose binding expired while its replies are
            still pending stays charged, so a new client is refused until
            those replies complete; then it is admitted.
@@ -87,13 +92,14 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cell_sustain  # noqa: E402  the scenario `sustain`
 import worker_trace  # noqa: E402  the refused connects' control
 
 SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
-ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'rollback', 'retire', 'bytes'))
+ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'rollback', 'retire', 'bytes', 'sustain'))
 ap.add_argument('--busy', type=int, default=1, help='busy listeners')
 ap.add_argument('--flows', type=int, default=2, help='slow flows per busy listener')
 ap.add_argument('--offer', type=int, default=80, help='busy datagrams per listener')
@@ -107,6 +113,8 @@ ap.add_argument('--stream', type=float, default=0,
 ap.add_argument('--listener-pending', type=int, default=None, help='empty: `max_pending` of listener A0')
 ap.add_argument('--connects', choices=('refused', 'allowed'), default='refused', help='rollback: allowed is the control')
 ap.add_argument('--plant', choices=('leak', 'surplus', 'uncapped'), default=None)
+ap.add_argument('--geometry', choices=cell_sustain.GEOMETRIES, default='constrained', help='sustain')
+ap.add_argument('--load', choices=cell_sustain.LOADS, default='two', help='sustain')
 ap.add_argument('--first', action='store_true', help='probe new admission at the exhausted parent')
 ap.add_argument('--move-adapter', action='store_true', help='requires cell_budget_move.patch (test build only)')
 ap.add_argument('--label', default='')
@@ -219,13 +227,13 @@ def relieve():
     """Remove the shaping. Deleting the qdisc discards the datagrams it still
     queues, which the proxy had already handed to the kernel: read that
     backlog first (an independent kernel observation) so reconciliation
-    counts them. Changing the rate in place instead leaves the throttled
-    qdisc waiting out its old timer."""
-    shown = cmd('tc -s qdisc show dev slow')
+    counts them. One tc process does both: a datagram the shaper releases
+    between the two counts as received and as discarded. Changing the rate in
+    place instead leaves the throttled qdisc waiting out its old timer."""
+    shown = sp.check_output(['tc', '-s', '-batch', '-'], text=True, input='qdisc show dev slow\nqdisc del dev slow root\n')
     backlog = re.search(r'backlog \d+b (\d+)p', shown)
     assert backlog, shown
     QDISC_DROPPED[0] += int(backlog.group(1))
-    cmd('tc qdisc del dev slow root')
 
 
 def in_child(make):
@@ -234,6 +242,16 @@ def in_child(make):
         return make()
     finally:
         os.setns(parent)
+
+
+def snmp():
+    """UDP datagrams the kernel dropped at a socket, and those for no socket,
+    in both namespaces."""
+    def read():
+        names, values = [ln.split() for ln in Path('/proc/net/snmp').read_text().splitlines() if ln.startswith('Udp:')]
+        return {k: int(v) for k, v in zip(names, values) if k in ('RcvbufErrors', 'NoPorts')}
+    here, there = read(), in_child(read)
+    return {k: here[k] + there[k] for k in here}
 
 
 busy_names = [f'A{i}' for i in range(args.busy)] if sc in ('isolate', 'reserve', 'empty', 'up') else []
@@ -379,6 +397,10 @@ if sc in ('flows', 'rollback') or first:
     config += (f'listen udp {host}:{F_PORT} {{\n cell bulk\n idle_timeout {"0" if first else "2s"}\n'
                f' server {host}:{backend["F"].getsockname()[1]}\n{extra}}}\n')
 
+if sc == 'sustain':
+    sustained = cell_sustain.Plan(args.geometry, args.load, on, host, STATS)
+    config = sustained.config
+
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
            driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
            binary=str(binary), sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
@@ -393,6 +415,9 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            # show no cell limit at work.
            role='requirement' if on and args.connects == 'refused' else
                 'control' if on or sc in ('flows', 'rollback', 'retire', 'empty') else 'counterexample')
+if sc == 'sustain':
+    row.update(geometry=args.geometry, load=args.load, module_sha256=hashlib.sha256(Path(cell_sustain.__file__).read_bytes()).hexdigest(),
+               role='control' if args.load == 'quiet' else 'requirement' if on else 'counterexample')
 row['checks'] = {}
 
 
@@ -455,6 +480,14 @@ with tempfile.TemporaryDirectory() as root:
                 invalid('proxy did not start', log=log.read_text()[-800:])
             time.sleep(.005)
         row['launch_cell_lines'] = [ln for ln in log.read_text().splitlines() if ' cell ' in ln or 'contention' in ln][:40]
+
+        if sc == 'sustain':
+            row['violations'], why = cell_sustain.run(sys.modules[__name__], sustained, p, row, broken, root)
+            row['proxy_said'] = [ln[:300] for ln in log.read_text().splitlines() if ln.startswith(('[warn', '[error'))][:20]
+            if why:
+                row['invalid'] = '; '.join(why)
+            status = 2 if why else 1 if row['violations'] else 0
+            raise StopIteration
 
         # --- open sessions while buffers are plenty -------------------------
         dsts = {}

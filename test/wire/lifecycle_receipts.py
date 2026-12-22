@@ -288,7 +288,9 @@ class Proxy:
         return False
 
     def wait_serving(self, timeout=5):
-        """Without reading stderr: until a tagged trip relays."""
+        """Without reading stderr: until the port takes a connection. The run
+        may still be staged then, and a client of a worker that does not
+        start is reset: a partial start's case waits for the activation."""
         end = clock() + timeout
         while clock() < end and self.p.poll() is None:
             if refused():
@@ -486,7 +488,7 @@ def case_log_err_partial(exe, root):
     px = Proxy(exe, root, conf(log='log err', workers=2), 'log_err_partial', wrap=wrap)
     try:
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_text('] serving: ', 5)
         replies = [trip(f'part{i}') for i in range(4)]
         doc = scrape()
         stop = stop_observed(px)
@@ -687,7 +689,7 @@ def case_partial_init_stalled(exe, root):
     try:
         full = px.fill()
         px.launch()
-        up = px.wait_serving(5)
+        up = px.wait_serving(5) and metric(scrape(5.0), 'zl4_workers_serving') == 1  # answered only once activated
         replies = [trip(f'pi{i}', 2.0) for i in range(6)]
         doc = scrape(2.0)
         counts = {k: metric(doc, f'zl4_workers{k}') for k in ('', '_configured', '_started', '_serving')}
@@ -1113,7 +1115,7 @@ def case_clamped_refused(exe, root):
     text = (f'workers 1\naffinity off\nbuffers 64\nbuffer_size 4096\nmax_conns 64\ndrain_timeout 0ms\nlog err\n'
             f'listen tcp {H}:{T} {{\n  rcvbuf 3g\n  server {H}:{A_PORT}\n}}\n')
     log = root / 'trace-setsockopt.txt'
-    px = Proxy(exe, root, text, 'clamped_refused', wrap=['strace', '-f', '-qq', '-o', str(log), '-e', 'trace=setsockopt'],
+    px = Proxy(exe, root, text, 'clamped_refused', wrap=['strace', '-f', '-qq', '-y', '-o', str(log), '-e', 'trace=setsockopt'],
                preexec=install)
     n = 4
     try:
@@ -1128,8 +1130,7 @@ def case_clamped_refused(exe, root):
         out = px.text()
     finally:
         px.close()
-    calls = [m.groups() for m in map(TUNED.search, log.read_text().splitlines()) if m]
-    rcv = [(v, r) for k, v, r in calls if k == 'SO_RCVBUF']
+    rcv = [(c['val'], c['rc']) for c in setsockopts(log) if c['opt'] == 'SO_RCVBUF']
     lines = [l for l in out.splitlines() if 'rcvbuf' in l]
     listener = [l for l in lines if f'{H}:{T}' in l]
     upstream = [l for l in lines if l.startswith('[warn ] upstream sockets:')]
@@ -1137,7 +1138,7 @@ def case_clamped_refused(exe, root):
                errors=errors(out)[:5], **stop)
     names = lambda l: '3221225472' in l and '2147483647' in l and 'NOPROTOOPT' in l and 'not applied' in l
     checks = dict(served=up, relays=all(r == f'A:cr{i}' for i, r in enumerate(tcp)),
-                  kernel_refused_int_max=len(rcv) >= 1 + n and all(v == '2147483647' and r == '-1' for v, r in rcv),
+                  kernel_refused_int_max=len(rcv) >= 1 + n and all(v == 2147483647 and r == -1 for v, r in rcv),
                   listener_named_once_with_value_asked=len(listener) == 1 and names(listener[0]),
                   upstream_named_once_with_value_asked=len(upstream) == 1 and names(upstream[0]),
                   no_errors=not obs['errors'],

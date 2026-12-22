@@ -37,15 +37,18 @@ Scenarios (every one prints one JSON row; see `verdict`):
            parks (the head, below), then listeners B0-B2 with one request
            each. Every park is witnessed. Then CAUSE:
              none    nothing more (the partial credit alone)
-             retire  the head is a UDP session's return receive with a reply
-                     waiting; the session expires
+             retire  the head is the return receive of a UDP session whose
+                     own replies took the last buffer: it waits with nothing
+                     to read, and the session expires
              reset   the heads are both receives of one TCP relay, with a
                      byte waiting each way; its client resets it. zl4 learns
                      that only from the turn it gives the first, and cancels
                      the second, still parked
-             reuse   the head is a TCP relay's receive; the relay expires in a
-                     pool of 16 that is full, so the next connection takes
-                     its slot, and its receives park at the tail
+             reuse   the heads are both receives of a TCP relay opened with
+                     nothing free, which its peers never use; the relay
+                     expires in a pool of 16 that is full, so the next
+                     connection takes its slot, and its receives park at the
+                     tail
              refuse  B2 is the head, then B1 and B0: against the order of
                      the listeners, so that a waiter put back by any scan
                      of them shows. Served, they must come in the order
@@ -86,6 +89,30 @@ Scenarios (every one prints one JSON row; see `verdict`):
            send. `--plant withhold` never returns the credit and must fail
            (not for the refusals: without credit no turn is there to refuse).
            No retired UDP source tuple is used again.
+  outlast  FREE = 0, for longer than `idle_timeout` (1 s; #185). With nothing
+           free a TCP client sends its upload and ends its stream, its server
+           the same, a UDP backend answers one session, and a client of
+           another listener sends a request. zl4 can read none of it for 3.2 s,
+           and nobody has been idle: once the credit returns every byte and
+           both ends of stream must arrive, the reply must reach its client,
+           and the request its backend from the source port the flow had. Beside
+           them a TCP relay and a UDP session whose peers say nothing: they
+           must end one `idle_timeout` after their last exchange, shortage or
+           not, and so must the two UDP sessions after theirs, once the wait
+           is over. `--pressure off` is the control.
+  stuck    The same clock where the relay is itself the shortage: a TCP client
+           sends to a server that reads nothing until the relay holds every
+           buffer, and more bytes wait on both sides. It must end one
+           `idle_timeout` after the last byte moved, counted apart from idle
+           peers, give every buffer back, and a request that waited on another
+           listener must then arrive. Without that end, nothing would.
+
+  trickle  Reverse pressure from one TCP relay (#185). Its server reads
+           nothing, and once the socket buffers between are full its client
+           writes 32-byte messages, 2,000 a second. Each arrives alone and
+           takes a buffer. With `recv_high` at an eighth of the arena the
+           relay must stop short of taking all of it, and a request to a quiet
+           listener must be answered as fast as before.
 
 Every row names the rules it evaluated in `checks`, true only if held.
 Exit status: 0 requirement met, 1 requirement violated with valid
@@ -115,7 +142,7 @@ SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
-ap.add_argument('scenario', choices=('credit', 'fair', 'zero', 'nopress', 'strand'))
+ap.add_argument('scenario', choices=('credit', 'fair', 'zero', 'nopress', 'strand', 'outlast', 'stuck', 'trickle'))
 ap.add_argument('--geometry', choices=('small', 'default'), default='small')
 ap.add_argument('--free', type=int, default=None)
 ap.add_argument('--paced', action='store_true')
@@ -126,9 +153,9 @@ ap.add_argument('--waiters', type=int, default=1, help='short listeners in fair 
 ap.add_argument('--stream', action='store_true', help='fair: the long listener gets a steady stream for the whole window')
 ap.add_argument('--rate', type=float, default=1000, help='--stream periods per second')
 ap.add_argument('--batch', type=int, default=1, help='--stream requests sent back to back each period')
-ap.add_argument('--tick', default=None, help='worker tick (5s; strand 2s); long so a tick cannot be the recovery path')
+ap.add_argument('--tick', default=None, help='worker tick (5s; strand 2s; outlast, stuck and trickle 100ms); long so a tick cannot be the recovery path')
 ap.add_argument('--cause', choices=('none', 'retire', 'reset', 'reuse', 'refuse', 'refuse_long'), default='none', help='strand')
-ap.add_argument('--pressure', choices=('on', 'off'), default='on', help='strand: off is the control')
+ap.add_argument('--pressure', choices=('on', 'off'), default='on', help='strand, outlast: off is the control')
 ap.add_argument('--bound', type=float, default=250, help='strand: ms from the credit to the last waiter')
 ap.add_argument('--refusal', choices=('all', 'submit'), default='all', help='strand refuse_long: which enters')
 ap.add_argument('--refuse-ms', type=int, default=150, help='strand refuse_long: for how long')
@@ -157,17 +184,20 @@ binary = Path(args.binary).resolve(strict=True)
 large = args.geometry == 'default'
 count = 8192 if large else 64
 if args.free is None:
-    args.free = {'credit': 7, 'fair': 3, 'zero': 0, 'nopress': count, 'strand': 3}[args.scenario]
+    args.free = {'credit': 7, 'fair': 3, 'nopress': count, 'strand': 3}.get(args.scenario, 0)
 strand = args.scenario == 'strand'
-args.tick = args.tick or ('2s' if strand else '5s')
+idle = args.scenario in ('outlast', 'stuck', 'trickle')
+if idle and (large or args.free or args.tick):
+    invalid(f'{args.scenario}: small geometry, nothing free, its own tick')
+args.tick = args.tick or ('2s' if strand else '100ms' if idle else '5s')
 refuse_long = args.cause == 'refuse_long'
 if strand and (large or not 0 < args.free < count // 8 or args.tick not in ('2s', '250ms')[:1 + refuse_long]):
     invalid('strand: small geometry, 0 < free < count/8, tick 2s (or, for refuse_long, 250ms)')
 if not refuse_long and (args.refusal, args.refuse_ms) != ('all', 150) or args.refuse_ms <= 0 \
         or args.refusal == 'all' and args.refuse_ms > 300:
     invalid('--refusal and --refuse-ms are for refuse_long; all of them for 300 ms at most')
-if not strand and (args.cause != 'none' or args.pressure != 'on' or args.plant):
-    invalid('--cause, --pressure and --plant are for strand')
+if not strand and (args.cause != 'none' or args.plant) or args.pressure != 'on' and not strand and args.scenario != 'outlast':
+    invalid('--cause and --plant are for strand, --pressure for strand and outlast')
 if args.plant and (args.pressure == 'off' or args.cause.startswith('refuse')):
     invalid('--plant withhold needs pressure and a turn that is not refused')
 free = args.free
@@ -182,6 +212,8 @@ A_PORT = 27901
 # strand's further listeners: the credit's holder, the session that expires,
 # the pool's fillers and the relay that heads the queue.
 A2_PORT, X_PORT, FILL_PORT, T_PORT = 27890, 27891, 27892, 27893
+# outlast's further UDP listeners: a request that waits, a session left idle.
+Y_PORT, Z_PORT = 27894, 27895
 
 
 def cmd(line):
@@ -201,12 +233,13 @@ KEYS = ('bufs_held', 'buf_exhausted', 'udp_packets_up', 'udp_packets_down', 'udp
 STRAND_KEYS = KEYS + ('timeouts', 'conns_live', 'conns_accepted', 'conns_rejected', 'udp_sessions_active')
 
 
-def metrics(keys=KEYS):
+def metrics(keys=KEYS, new=()):
+    """The series `keys`; of those in `new`, None for one a build lacks."""
     with socket.create_connection((host, STATS), 1) as s:
         s.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         out = s.makefile('rb').read()
     fields = dict(re.findall(rb'^zl4_(\w+) (\d+)$', out, re.M))
-    return {k: int(fields[k.encode()]) for k in keys}
+    return {k: int(fields[k.encode()]) for k in keys} | {k: int(fields[k.encode()]) if k.encode() in fields else None for k in new}
 
 
 def queued(port):
@@ -279,15 +312,32 @@ for n in names_all:
     config += f'listen udp {host}:{port[n]} {{\n idle_timeout 0\n server {host}:{backend[n].getsockname()[1]}\n}}\n'
 
 if strand:
-    backend['A2'], backend['X'], client['X'] = udp(), udp(), udp()
-    client['X'].connect((host, X_PORT))
+    backend['A2'], backend['X'] = udp(), udp()
+    os.setns(child)
+    client['X'] = udp('10.52.1.2')   # behind the shaped link: its replies hold buffers
+    os.setns(parent)
+    client['X'].connect(('10.52.1.1', X_PORT))
     tsrv = socket.create_server((host, 0), backlog=128)
     tsrv.settimeout(2)
     config += 'drain_timeout 1s\n'
     config += f'listen udp 0.0.0.0:{A2_PORT} {{\n idle_timeout 0\n sndbuf 1\n server {host}:{backend["A2"].getsockname()[1]}\n}}\n'
-    config += f'listen udp {host}:{X_PORT} {{\n idle_timeout 1s\n server {host}:{backend["X"].getsockname()[1]}\n}}\n'
-    for tport, idle in ((FILL_PORT, '0'), (T_PORT, '1s' if args.cause == 'reuse' else '0')):
-        config += f'listen tcp {host}:{tport} {{\n idle_timeout {idle}\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
+    config += f'listen udp 0.0.0.0:{X_PORT} {{\n idle_timeout 1s\n sndbuf 1\n server {host}:{backend["X"].getsockname()[1]}\n}}\n'
+    for tport, ends in ((FILL_PORT, '0'), (T_PORT, '1s' if args.cause == 'reuse' else '0')):
+        config += f'listen tcp {host}:{tport} {{\n idle_timeout {ends}\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
+
+if idle:
+    IDLE_MS, TICK_MS = 1000, 100
+    tsrv = socket.create_server((host, 0))
+    tsrv.settimeout(2)
+    # A small send buffer, so that the server's silence reaches zl4; and for
+    # trickle a relay that stays, and whose bytes would fill 8 buffers of 64.
+    lines = {'outlast': f' idle_timeout {IDLE_MS}ms\n', 'stuck': f' idle_timeout {IDLE_MS}ms\n sndbuf 4096\n',
+             'trickle': ' idle_timeout 0\n sndbuf 4096\n rcvbuf 16k\n recv_high 32k\n'}[args.scenario]
+    config += (f'drain_timeout 1s\nlisten tcp {host}:{T_PORT} {{\n{lines} server {host}:{tsrv.getsockname()[1]}\n}}\n')
+    for n, p in (('X', X_PORT), ('Y', Y_PORT), ('Z', Z_PORT)):
+        backend[n], client[n] = udp(), udp()
+        client[n].connect((host, p))
+        config += f'listen udp {host}:{p} {{\n idle_timeout {IDLE_MS}ms\n server {host}:{backend[n].getsockname()[1]}\n}}\n'
 
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
            driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
@@ -302,6 +352,8 @@ if strand:
         row.update(refusal=args.refusal, refuse_ms=args.refuse_ms)
     row.update(cause=args.cause, pressure=args.pressure, bound_ms=args.bound, plant=args.plant,
                role='requirement' if args.pressure == 'on' and args.cause != 'none' else 'control')
+if idle:
+    row.update(pressure=args.pressure, idle_timeout_ms=IDLE_MS, role='requirement' if args.pressure == 'on' else 'control')
 row['checks'] = {}
 bad = []
 
@@ -352,10 +404,11 @@ def send_one(n, j):
 
 
 def press(dev, sock, dsts, target):
-    """Shape `dev` and send replies from `sock` until zl4 holds `target`
-    buffers."""
+    """Shape `dev`, unless it is None and shaped already, and send replies
+    from `sock` until zl4 holds `target` buffers."""
     global sent
-    cmd(f'tc qdisc add dev {dev} root tbf rate 1kbit burst 1540 limit 262144')
+    if dev:
+        cmd(f'tc qdisc add dev {dev} root tbf rate 1kbit burst 1540 limit 262144')
     for _ in range(8):
         pending = metrics()['bufs_held']
         if pending == target:
@@ -370,29 +423,62 @@ def press(dev, sock, dsts, target):
         time.sleep(.08 if large else .05)
 
 
+socks = []       # TCP sockets to close before the stop
+
+
+def reached(pred, timeout):
+    """The last sample, and whether `pred` held of it in time."""
+    deadline = time.monotonic() + timeout
+    while True:
+        m = metrics(STRAND_KEYS)
+        if pred(m) or time.monotonic() > deadline:
+            return m, bool(pred(m))
+        time.sleep(.005)
+
+
+def until(what, pred, timeout):
+    m, ok = reached(pred, timeout)
+    if not ok:
+        invalid(f'{what}: {m}')
+    return m
+
+
+def relay(tport):
+    c = socket.create_connection((host, tport), 2)
+    far = tsrv.accept()[0]
+    far.settimeout(2)
+    socks.extend((c, far))
+    return c, far
+
+
+def echo(c, far, tag):
+    c.sendall(tag)
+    far.sendall(b're:' + far.recv(64))
+    return c.recv(64) == b're:' + tag
+
+
+def rest(s):
+    """What a TCP peer still reads to its end: (bytes, how it ended)."""
+    data = b''
+    try:
+        while True:
+            b = s.recv(65536)
+            if not b:
+                return data, 'eof'
+            data += b
+    except socket.timeout:
+        return data, 'open'
+    except ConnectionResetError:
+        return data, 'reset'
+
+
 def run_strand():
     """The `strand` scenario, from sessions opened to its rules."""
     cause, pressed = args.cause, args.pressure == 'on'
     tick_s = {'2s': 2.0, '250ms': .25}[args.tick]
-    socks = []       # TCP sockets to close before the stop
     crowd = {'refuse': 64, 'refuse_long': 72}.get(cause, 0)
     taken = []       # when the server took each of them
     w = row['witness'] = {}
-
-    def reached(pred, timeout):
-        """The last sample, and whether `pred` held of it in time."""
-        deadline = time.monotonic() + timeout
-        while True:
-            m = metrics(STRAND_KEYS)
-            if pred(m) or time.monotonic() > deadline:
-                return m, bool(pred(m))
-            time.sleep(.005)
-
-    def until(what, pred, timeout):
-        m, ok = reached(pred, timeout)
-        if not ok:
-            invalid(f'{what}: {m}')
-        return m
 
     def next_tick():
         # Idle, or with every buffer held, only the tick turns the loop.
@@ -406,32 +492,6 @@ def run_strand():
         if pressed:
             until(f'{what} did not park', lambda m: m['buf_exhausted'] == was + n, 1)
         w.setdefault('parked', []).append(what)
-
-    def relay(tport):
-        c = socket.create_connection((host, tport), 2)
-        far = tsrv.accept()[0]
-        far.settimeout(2)
-        socks.extend((c, far))
-        return c, far
-
-    def echo(c, far, tag):
-        c.sendall(tag)
-        far.sendall(b're:' + far.recv(64))
-        return c.recv(64) == b're:' + tag
-
-    def rest(s):
-        """What a TCP peer still reads to its end: (bytes, how it ended)."""
-        data = b''
-        try:
-            while True:
-                b = s.recv(64)
-                if not b:
-                    return data, 'eof'
-                data += b
-        except socket.timeout:
-            return data, 'open'
-        except ConnectionResetError:
-            return data, 'reset'
 
     try:
         # --- the head's owner, opened while buffers are plenty ---------------
@@ -453,33 +513,42 @@ def run_strand():
             assert echo(head, far, b'T1')
         elif cause == 'reuse':
             fillers = [relay(FILL_PORT) for _ in range(pool - 1)]
-            head, far = relay(T_PORT)
-            assert echo(head, far, b'T1')
-            m = until('pool not full', lambda m: m['conns_live'] == pool, 1)
-            extra = socket.create_connection((host, FILL_PORT), 2)
-            until('the pool took one more than its size', lambda n: n['conns_rejected'] == m['conns_rejected'] + 1, 1)
-            extra.close()
         opened = metrics(STRAND_KEYS)
         # --- every buffer held, the head parked, B0-B2 parked behind it -------
         if pressed:
             # A2 first, with buffers to spare: only then can a build that
             # gives no turn below the bulk wake (before #183) get here too.
             press('slow2', backend['A2'], [a2], free)
-            press('slow', backend['A'], a_dst, count)
+            press('slow', backend['A'], a_dst, count - (cause == 'retire'))
+            if cause == 'retire':
+                press(None, backend['X'], [x_peer], count)
             if metrics()['bufs_held'] != count:
                 invalid(f'pressure precondition: {metrics()}')
-            # Of A and A2 only A's receive saw the ring empty, and nothing
-            # has been free since: it is the one waiter ahead of the head. It
-            # may have parked more than once while the last buffers filled.
+            # Of the sessions with replies pending only the last one's receive
+            # saw the ring empty, and nothing has been free since. It is A's,
+            # the one waiter ahead of the head, or for `retire` X's, the head
+            # itself. It may have parked more than once while the last buffers
+            # filled.
             w['idle_parks'] = metrics()['buf_exhausted'] - opened['buf_exhausted']
             if not w['idle_parks']:
-                invalid("A's return receive did not park first")
+                invalid('the return receive that took the last buffer did not park')
         if cause == 'retire':
-            park('session X return receive', 1, lambda: backend['X'].sendto(b'held', x_peer))
-        elif cause in ('reset', 'reuse'):
+            if not pressed:
+                backend['X'].sendto(b'held', x_peer)
+        elif cause == 'reset':
             park('relay T client receive', 1, lambda: head.sendall(b'u'))
-            if cause == 'reset':
-                park('relay T server receive', 1, lambda: far.sendall(b'd'))
+            park('relay T server receive', 1, lambda: far.sendall(b'd'))
+        elif cause == 'reuse':
+            def take_last():
+                nonlocal head, far
+                head, far = relay(T_PORT)
+            next_tick()   # the head expires at the tick after this
+            park('relay T both receives', 2, take_last)
+            m = until('pool not full', lambda m: m['conns_live'] == pool, 1)
+            extra = socket.create_connection((host, FILL_PORT), 2)
+            opened['conns_rejected'] = until('the pool took one more than its size',
+                                             lambda n: n['conns_rejected'] == m['conns_rejected'] + 1, 1)['conns_rejected']
+            extra.close()
         for n in reversed(names) if crowd else names:
             park(f'listener {n}', 1, lambda: send_one(n, 0))
             if not pressed:
@@ -615,13 +684,13 @@ def run_strand():
         rule('strand.no_request_sent_again', sum(len(v) for v in sent_at.values()) == client_sends == len(names), 'a client sent again')
         # --- the retired receive delivers nothing, its successor works -----------------
         if cause == 'retire':
-            heard = select.select([client['X']], [], [], .1)[0] and client['X'].recv(64)
+            if pressed:
+                backend['X'].sendto(b'late', x_peer)
             left = [r for r in Path('/proc/net/udp').read_text().splitlines()[1:]
                     if r.split()[1].endswith(':%04X' % x_peer[1])]
             rule('strand.retired_session_socket_closed', not left, f'the expired session still has its socket: {left}')
-            if pressed:
-                rule('strand.retired_receive_delivers_nothing', not heard, f'the expired session relayed {heard}')
-            else:
+            if not pressed:
+                heard = select.select([client['X']], [], [], .1)[0] and client['X'].recv(64)
                 rule('strand.control_reply_relayed', heard == b'held', f'control: the reply was {heard}, not relayed')
         elif cause == 'reset' and not args.plant:
             m, ended = reached(lambda m: m['conns_live'] == 0, 1)
@@ -630,7 +699,7 @@ def run_strand():
                  f'{m["conns_live"]} relays live after the reset; its server read {data} {how}')
         elif cause == 'reuse' and not args.plant:
             data, how = rest(far)
-            rule('strand.retired_receive_delivers_nothing', (data, how) == (b'' if pressed else b'u', 'eof'),
+            rule('strand.retired_receive_delivers_nothing', (data, how) == (b'', 'eof'),
                  f'the expired relay\'s server read {data} {how}')
             try:
                 first = far2.recv(64)
@@ -650,6 +719,14 @@ def run_strand():
             rule('strand.fillers_still_relay', all(echo(c, f, b'fill%d' % i) for i, (c, f) in enumerate(fillers)),
                  'a filler relay does not echo after relief')
         final = until('buffers still held after relief', lambda m: m['bufs_held'] == 0, 3)
+        if cause == 'retire' and pressed:
+            # What X's backend sent before the session expired, and no more.
+            told = []
+            while select.select([client['X']], [], [], .2)[0]:
+                told.append(client['X'].recv(4096))
+            w['retired_session_relayed'] = len(told)
+            rule('strand.retired_receive_delivers_nothing', told and all(len(x) == 1200 for x in told),
+                 f'the expired session relayed {[len(x) for x in told]} bytes')
         w['parks'] = final['buf_exhausted'] - opened['buf_exhausted']
         if not pressed:
             rule('strand.control_nothing_parked', w['parks'] == 0 and final['sq_full'] == 0, f'control parked: {w}')
@@ -660,6 +737,233 @@ def run_strand():
     finally:
         for s in socks:
             s.close()
+
+
+IDLE_KEYS = ('local_waits', 'local_wait_closed')
+
+
+def on_time(age_ms, early=0):
+    """Whether something ended one idle_timeout after its last activity: the
+    timer wheel looks at most two ticks late, and one more is the guest's."""
+    return age_ms is not None and IDLE_MS - early <= age_ms <= IDLE_MS + 3 * TICK_MS
+
+
+def udp_open(port_no):
+    """Whether a UDP socket in this namespace is bound to `port_no`."""
+    return any(r.split()[1].endswith(':%04X' % port_no) for r in Path('/proc/net/udp').read_text().splitlines()[1:])
+
+
+def unread(local_port, peer_port):
+    """Bytes the proxy's TCP socket local_port -> peer_port has yet to read."""
+    for r in Path('/proc/net/tcp').read_text().splitlines()[1:]:
+        f = r.split()
+        if f[1].endswith(':%04X' % local_port) and f[2].endswith(':%04X' % peer_port):
+            return int(f[4].split(':')[1], 16)
+    return None
+
+
+def far_port(far):
+    """The proxy's own port on the connection its server accepted as `far`."""
+    return far.getpeername()[1]
+
+
+def run_outlast():
+    """The `outlast` scenario, from sessions opened to its rules."""
+    pressed = args.pressure == 'on'
+    w = row['witness'] = {}
+    before = metrics(STRAND_KEYS, IDLE_KEYS)
+    up = b''.join(b'up%06d' % i for i in range(5000))
+    down = b''.join(b'down%06d' % i for i in range(5000))
+    flow, last, ended, got = {}, {}, {}, {}
+    for n in ('X', 'Y', 'Z'):
+        client[n].send(b'open')
+        backend[n].settimeout(2)
+        msg, flow[n] = backend[n].recvfrom(64)
+        assert msg == b'open'
+    last['udp'] = time.monotonic()
+    head, far = relay(T_PORT)
+    if pressed:
+        press('slow', backend['A'], a_dst, count)
+        if metrics()['bufs_held'] != count:
+            invalid(f'pressure precondition: {metrics()}')
+    # Opened with nothing free, its receives wait for buffers from the start.
+    silent, _ = relay(T_PORT)
+    last['tcp'] = time.monotonic()
+    head.sendall(up)
+    head.shutdown(socket.SHUT_WR)
+    far.sendall(down)
+    far.shutdown(socket.SHUT_WR)
+    backend['X'].sendto(b'reply', flow['X'])
+    client['Y'].send(b'request')
+    asked = time.monotonic()
+    if pressed:
+        time.sleep(.05)
+        w['unread'] = dict(client=unread(T_PORT, head.getsockname()[1]), server=unread(far_port(far), tsrv.getsockname()[1]),
+                           reply=queued(flow['X'][1])[0], request=queued(Y_PORT)[0])
+        if not all(w['unread'].values()):
+            invalid(f'something was read with nothing free: {w["unread"]}')
+        if asked - last['udp'] > .9 * IDLE_MS / 1000:
+            invalid(f'the pressure took {asked - last["udp"]} s: the sessions were idle before anything waited')
+    # --- the wait, with an eye on the two that are really idle ---------------
+    silent.setblocking(False)
+
+    def finish(name, s):
+        got[name] = rest(s)
+    readers = [threading.Thread(target=finish, args=a, daemon=True) for a in (('up', far), ('down', head))]
+    far.settimeout(6)
+    head.settimeout(6)
+    for t in readers:
+        t.start()
+    while time.monotonic() < asked + 3.2:
+        if 'tcp' not in ended and select.select([silent], [], [], 0)[0]:
+            ended['tcp'] = time.monotonic()
+            assert silent.recv(64) == b''
+        if 'udp' not in ended and not udp_open(flow['Z'][1]):
+            ended['udp'] = time.monotonic()
+        time.sleep(.005)
+    m = metrics(STRAND_KEYS, IDLE_KEYS)
+    w['during'] = {k: (m[k] - before[k]) if m[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
+    w['still_open'] = {n: udp_open(flow[n][1]) for n in ('X', 'Y', 'Z')}
+    # --- the credit ------------------------------------------------------------
+    if pressed:
+        cmd('tc qdisc del dev slow root')
+    credit = time.monotonic()
+    heard = {}
+    for n, s, want in (('X', client['X'], b'reply'), ('Y', backend['Y'], b'request')):
+        s.settimeout(2)
+        try:
+            msg, src = s.recvfrom(64)
+            heard[n] = dict(exact=msg == want, same_flow=src == (flow['Y'] if n == 'Y' else (host, X_PORT)),
+                            after_ms=round((time.monotonic() - credit) * 1000, 3))
+        except socket.timeout:
+            heard[n] = None
+    for t in readers:
+        t.join(7)
+    w['heard'] = heard
+    w['stream'] = {n: dict(bytes=len(d), ended=how) for n, (d, how) in got.items()}
+    rule('outlast.upload_exact_to_its_end', got.get('up') == (up, 'eof'), f'the server read {w["stream"].get("up")} of {len(up)}')
+    rule('outlast.download_exact_to_its_end', got.get('down') == (down, 'eof'),
+         f'the client read {w["stream"].get("down")} of {len(down)}')
+    rule('outlast.reply_delivered', heard['X'] and heard['X']['exact'], f'the reply that waited: {heard["X"]}')
+    rule('outlast.request_on_its_own_flow', heard['Y'] and heard['Y']['exact'] and heard['Y']['same_flow'],
+         f'the request that waited: {heard["Y"]}')
+    row['idle_end_ms'] = {k: round((ended[k] - last[k]) * 1000, 1) if k in ended else None for k in ('tcp', 'udp')}
+    for k, age in row['idle_end_ms'].items():
+        rule(f'outlast.idle_{k}_ends_on_time', on_time(age, 15), f'the silent {k} flow ended after {age} ms, idle_timeout {IDLE_MS}')
+    # The two UDP sessions had their datagram now: a whole idle_timeout more.
+    # With the credit off they had it 3.2 s ago.
+    if pressed and all(w['still_open'][n] for n in 'XY') and all(heard.values()):
+        began = credit + max(h['after_ms'] for h in heard.values()) / 1000
+        while any(udp_open(flow[n][1]) for n in 'XY') and time.monotonic() < began + 3:
+            time.sleep(.005)
+        age = row['idle_end_ms']['waiters'] = round((time.monotonic() - began) * 1000, 1)
+        rule('outlast.waiters_idle_out_on_time_afterwards', on_time(age, 15), f'{age} ms after what waited, idle_timeout {IDLE_MS}')
+    final = metrics(STRAND_KEYS, IDLE_KEYS)
+    moved = {k: (final[k] - before[k]) if final[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
+    # Four flows went silent, two of them after the wait. Three were kept
+    # meanwhile, each once an idle_timeout.
+    rule('outlast.counted_apart', moved['timeouts'] == 4 and moved['local_wait_closed'] == 0 and
+         (moved['local_waits'] or 0) >= (6 if pressed else 0) and (pressed or moved['local_waits'] == 0), f'counted {moved}')
+    row['final'] = final
+    rule('no_unexpected_counters', not any(final[k] for k in ('bufs_held', 'udp_dropped', 'io_errors', 'cq_overflow', 'sq_full',
+                                                              'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
+
+
+def run_stuck():
+    """The `stuck` scenario, from the relay opened to its rules."""
+    w = row['witness'] = {}
+    before = metrics(STRAND_KEYS, IDLE_KEYS)
+    head, far = relay(T_PORT)
+    head.setblocking(False)
+    pushed, full = 0, None
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        try:
+            pushed += head.send(b'p' * 65536)
+            moved = time.monotonic()
+        except BlockingIOError:
+            held = metrics()['bufs_held']
+            if held == count:
+                full = moved
+                break
+            time.sleep(.005)
+    if not full:
+        invalid(f'the relay holds {metrics()["bufs_held"]} buffers after {pushed} bytes')
+    far.sendall(b'd' * 1000)
+    client['Y'].send(b'open')   # its listener finds nothing free
+    backend['Y'].settimeout(3)
+    try:
+        request = backend['Y'].recvfrom(64)[0]
+    except socket.timeout:
+        request = None
+    age = round((time.monotonic() - full) * 1000, 1)
+    row['idle_end_ms'] = dict(tcp=age)
+    w['pushed'] = pushed
+    # The last byte zl4 moved came before the client could push no more.
+    rule('stuck.ends_on_time', request is not None and on_time(age, 150), f'a request waiting on it arrived after {age} ms')
+    rule('stuck.request_served_after', request == b'open', f'the request that waited: {request}')
+    final, back = reached(lambda m: m['bufs_held'] == 0 and m['conns_live'] == 0, 1)
+    rule('stuck.buffers_back', back, f'held {final["bufs_held"]}, relays {final["conns_live"]}')
+    final = metrics(STRAND_KEYS, IDLE_KEYS)
+    moved = {k: (final[k] - before[k]) if final[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
+    rule('stuck.counted_apart', moved == dict(timeouts=0, local_waits=0, local_wait_closed=1), f'counted {moved}')
+    row['final'] = final
+    rule('no_unexpected_counters', not any(final[k] for k in ('udp_dropped', 'io_errors', 'cq_overflow', 'sq_full',
+                                                              'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
+
+
+def run_trickle():
+    """The `trickle` scenario, from the relay opened to its rules."""
+    w = row['witness'] = {}
+    client['Y'].settimeout(1)
+    backend['Y'].settimeout(1)
+
+    def ask():
+        """How long a request to the quiet listener takes to arrive, or None."""
+        began = time.monotonic()
+        client['Y'].send(b'quiet')
+        try:
+            assert backend['Y'].recvfrom(64)[0] == b'quiet'
+        except socket.timeout:
+            return None
+        return round((time.monotonic() - began) * 1000, 3)
+    w['before_ms'] = ask()
+    head, far = relay(T_PORT)
+    head.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    head.setblocking(False)
+    deadline = time.monotonic() + 3
+    while not metrics()['bufs_held']:      # the buffers between first
+        if time.monotonic() > deadline:
+            invalid('the relay never waited for its server')
+        try:
+            head.send(b'f' * 8192)
+        except BlockingIOError:
+            pass
+        time.sleep(.001)
+    w['held_at_first'] = metrics()['bufs_held']
+    wrote, refused, due = 0, 0, time.monotonic()
+    held, ages = [], []
+    for n in range(4000):
+        try:
+            wrote += head.send(b'm' * 32)
+        except BlockingIOError:
+            refused += 1
+        due += .0005
+        time.sleep(max(0, due - time.monotonic()))
+        if n % 400 == 399:
+            held.append(metrics()['bufs_held'])
+            ages.append(ask())
+    w.update(wrote=wrote, refused=refused, held=held, quiet_ms=ages)
+    # A buffer for each 32-byte message, or most: a pace that let them gather
+    # would press nothing.
+    if wrote < 2000 * 32 and not refused:
+        invalid(f'the client wrote only {wrote} bytes')
+    rule('trickle.arena_not_taken', max(held) < count, f'one relay held {max(held)} of {count} buffers')
+    rule('trickle.quiet_listener_served', all(a is not None and a <= args.bound for a in ages), f'requests took {ages} ms, bound {args.bound}')
+    final = metrics(STRAND_KEYS, IDLE_KEYS)
+    row['final'] = final
+    rule('no_unexpected_counters', not any(final[k] for k in ('udp_dropped', 'io_errors', 'cq_overflow', 'sq_full',
+                                                              'stale_gen', 'stale_free', 'bundle_desync')), f'counters {final}')
 
 
 with tempfile.TemporaryDirectory() as root:
@@ -692,9 +996,9 @@ with tempfile.TemporaryDirectory() as root:
         backend['A'].sendto(b'hello', a_dst[0])
         assert slows[0].recv(128) == b'hello'
 
-        if strand:
+        if strand or idle:
             row['pid'] = p.pid
-            run_strand()
+            {'strand': run_strand, 'outlast': run_outlast, 'stuck': run_stuck, 'trickle': run_trickle}[args.scenario]()
             row['violations'] = bad
             status = 1 if bad else 0
             raise StopIteration
@@ -868,6 +1172,8 @@ with tempfile.TemporaryDirectory() as root:
         row['invalid'] = 'assertion: ' + repr(e)
         status = 2
     finally:
+        for s in socks:
+            s.close()
         if p.poll() is None:
             p.send_signal(signal.SIGCONT)
             p.terminate()

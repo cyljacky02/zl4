@@ -76,7 +76,7 @@ is refused too, with exit status 1, a line naming its endpoint, the port and
 the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
 port, is another claim. A freed claim does not prove the old sockets have
 left the kernel, so a start also checks that a plain bind of each endpoint is
-not refused with `ADDRINUSE`. The kernel can release a run's sockets some
+not refused with `ADDRINUSE` (with `transparent`, where the listener has it). The kernel can release a run's sockets some
 milliseconds after the run has exited, because an io_uring is torn down
 asynchronously. A start that finds one still bound therefore holds its claims
 and asks again until `start_wait` is spent (1 s by default, at most 10 s, 0 for
@@ -266,6 +266,13 @@ buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
 `flow_max_pending` above 64, and reserves summing to more than the arena;
 `max_retiring`, `flow_max_retiring` or `max_source_ports` of 0 or in a
 `best_effort` cell.
+Refused too: send or buffer limits that would leave a cell beside them no
+relay buffer (#185). That is limits whose sum over the other enforced cells
+reaches the arena, and limits that bound no number of buffers at all, such as
+`max_bytes` alone, since an empty request holds a buffer too. `max_buffers`
+or `max_pending` below the arena bounds them, and so does `max_flows` times
+`flow_max_pending`. A cell with `min_buffers` has its own reserve and needs
+none of this from its neighbours.
 
 The stats endpoint adds, only when some cell is enforced:
 `zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
@@ -281,6 +288,76 @@ one worker) and `zl4_cell_moves_deferred{cell,scope}` (#187); `zl4_cell_shed` pe
 `zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
 levels sum workers; send and buffer peaks are per-worker maxima. Labels are
 configuration names and fixed enumerations, never a client.
+
+#### Isolating a quiet service from a busy one (#185)
+
+zl4 isolates **listeners in different cells**, when the busy one is a UDP
+listener in an enforced cell whose budgets leave the others their buffers.
+Nothing does this by default. The profile, opt-in:
+
+```
+buffers     128
+buffer_size 4k
+cell bulk {
+    guarantee    enforced
+    overload     shed
+    max_buffers  112        # 16 of the 128 stay for everybody else
+}
+listen udp 0.0.0.0:5301 { cell bulk sndbuf 1 server 10.0.0.9:5301 }
+listen udp 0.0.0.0:5302 { cell bulk sndbuf 1 server 10.0.0.9:5302 }
+listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
+listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
+```
+
+- **The cap does the isolating.** Replies to slow clients hold relay buffers
+  until the kernel takes them. At 112 the cell sheds, and the quiet listeners
+  still have 16. Leave more where they receive larger bursts.
+- **`sndbuf 1` keeps the queue where zl4 counts it.** The kernel raises the
+  request to its floor, 4,608 bytes per listening socket (`tb` in
+  `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
+  waits beyond it waits in relay buffers, under the cap. The kernel's queue
+  is not charged to any budget: count it with the arena.
+  With so small a queue the kernel refuses a reply now and then, one or two in
+  ten thousand under overload: lost whole, and counted in
+  `zl4_udp_failed{direction="down",reason="local_resource"}`.
+- **Every reply that waits also costs a kernel thread** on a listener bound to
+  `0.0.0.0` or `[::]` (see "UDP"). An empty reply waits without a buffer:
+  where servers send them, add `max_pending`.
+- **Size the cap by time, not by memory.** 112 datagrams of 1,200 bytes are
+  about a second of a 1 Mbit/s path. A larger cap delivers more datagrams
+  late, not more in time.
+
+`max_bytes 96000` in the cell beside `max_buffers 112` is the variant called
+`Dd` in #184's comparison, where the profile above is `D`. In all four blocks
+of that comparison `D` delivered more useful bytes, 8% more in total, and `Dd`
+more useful datagrams, 11% more, with a third fewer late ones (1,206 against
+1,888). Both kept every quiet message inside 50 ms, and neither won outright.
+Take `Dd` where small datagrams matter more than volume. (Record:
+`docs/research/data/2026-12-21-issue184-matched-cost-v3/README.md`; one arm64
+guest, a 1 Mbit/s shaped path.)
+
+The bound this profile is held to is that of the
+[acceptance contract](docs/research/2026-12-22-issue185-contract.md). While
+the busy listeners are offered more than their path carries, every message of
+the quiet UDP and TCP listeners is answered whole, 99.9% of them within 50 ms,
+and none is shed. Within 1 s of the overload's end all are on time again, and
+within 10 s nothing is held, pending or parked. It is measured on arm64
+laboratory guests. It is not a deadline on your hardware.
+
+**Not provided**, and no setting asks for it:
+
+- **Isolation between clients of one UDP listener.** They share its socket,
+  and with it one kernel send queue: a client behind a slow path delays the
+  replies to every other client of that listener, and can cost them some.
+  `flow_max_pending` and `flow_max_bytes` limit what one flow holds, not that.
+  Give clients that need isolation a listener of their own, in another cell.
+- **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
+  Each direction of a relay is bounded by `recv_high`, and by four times the
+  buffers that many bytes fill, but a turn of the ring can bring it 32
+  buffers and it takes two to stop it. Size the arena for 64 more for each
+  direction of the relays you expect to stall.
+- **Isolation of CPU time.** Listeners of one worker share its thread. Offers
+  that saturate a worker slow every listener on it.
 
 Each listener's line names its effective cell (`cell=dns`). The stats
 endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.
@@ -409,7 +486,8 @@ tuning flags (see [Required facilities at startup](#required-facilities-at-start
 upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met. The stop's deadline
 (`src/stop_deadline.zig`, #191) is one word, the time the stop was first
-asked for, written once by whichever thread sees the request first. The last
+asked for, written once by whichever thread sees the request first, and with
+it the signal a thread other than main has taken. The last
 use of each UDP source port (`src/reuse.zig`, #187) is one word a port, IPv4's
 and IPv6's apart, in shared memory, written by the worker that holds the port
 and by no other: the kernel gives it to one socket of a family at a time.
@@ -491,8 +569,13 @@ Two independent mechanisms, both necessary:
   half that. The backlog counts everything the connection pins: unsent
   buffers and, since 2026-08-31, bytes held by in-flight zero-copy sends
   awaiting their notification — excluding those was issue #20, and it let a
-  slow zero-copy receiver hold 5x what the bound admitted. One slow
-  destination cannot pin the worker's whole buffer pool.
+  slow zero-copy receiver hold 5x what the bound admitted. The bound holds in
+  buffers too, at four times the number `recv_high` bytes would fill (64 with
+  the defaults): each short message that arrives alone takes a buffer of its
+  own, and with bytes alone one relay to a server that had stopped reading
+  held all 8,192 buffers with 260 KB of 32-byte messages, and everything else
+  on its worker stood still (#185). One slow destination cannot pin the
+  worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
@@ -510,6 +593,33 @@ Two independent mechanisms, both necessary:
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
+
+### Idle timeouts
+
+`idle_timeout` ends a TCP relay or a UDP session whose peers have been silent
+for that long. Waiting for zl4 is not silence (#185). While every buffer is
+held, or the ring refuses submissions, zl4 reads nothing: a peer's bytes, its
+end of stream or its datagrams stay in the socket. So when the deadline
+passes, zl4 asks the kernel whether anything is there to read.
+
+- **Nothing is.** The peers are idle, and the relay ends on time, shortage or
+  not (`zl4_timeouts`).
+- **Something is.** The relay is kept (`zl4_local_waits`), and what waited is
+  relayed once a buffer is free. That starts the clock again, for one whole
+  `idle_timeout`. For UDP a datagram waiting on the listener counts for every
+  session of that listener, since nobody knows whose it is before it is read.
+- **Something is, but the relay also holds buffers** for a peer that took none
+  of its bytes for all of `idle_timeout`. It ends (`zl4_local_wait_closed`).
+  Otherwise relays like it could hold the whole arena against each other and
+  none would ever end.
+
+A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
+clock again like one it relays: its peer was not silent.
+
+So a relay that is kept holds no buffer: it costs its slot and descriptors. It
+lasts until a buffer comes back, which the holders' own `idle_timeout` sees
+to. Where the holders have `idle_timeout 0`, only their peers or a stop end
+the wait. `drain_timeout` and `stop_timeout` apply to every relay as before.
 
 ### Lifetime
 
@@ -545,7 +655,11 @@ had inherited the number. `shutdown(2)` never blocks, so it is now a direct
 syscall. The same reasoning applies at drain time: an armed multishot accept
 holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
-entirely if the worker finishes draining before io_uring issues it.
+entirely if the worker finishes draining before io_uring issues it. The
+listener is shut down at once, and its descriptor is closed only once the
+kernel has taken every queued entry that names it, as a UDP reply does. The ring can refuse the drain's submit or take only part of it, and what
+it takes later must not find the number on another thread's socket. If the
+ring never takes them, the descriptor lasts until the process exits.
 
 One submission owner stamps the `user_data` and takes a reference only when
 an operation naming a connection or session is successfully queued. Dispatch
@@ -605,10 +719,14 @@ sends to whoever had the port before. So the first request goes to the kernel
 with a look at the socket right in front of it. A datagram found there, or
 received before the request was sent, is dropped, counted in
 `zl4_udp_rejected{direction="down",reason="early"}`, and ends the flow, since
-more may be waiting that nothing could tell from a reply. The request may still
+more may be waiting that nothing could tell from a reply. A look the kernel
+could not make ends the flow too: what it would have found is unknown. That is
+an I/O error (`zl4_io_errors`, `zl4_udp_receive_errors{direction="down"}`), not
+an early datagram. The request may still
 reach the backend; it is not replayed, and its reply is lost as a UDP reply can
 be. The client's next datagram opens a flow on a new socket. The two steps are
-neighbours inside one system call. What reaches the socket after the look is
+queued side by side and as a rule run in one system call; a kernel short of
+memory for the second can leave it to the worker's next one. What reaches the socket after the look is
 still taken for a reply: a datagram that lands between the two; one that the
 kernel was already delivering, on another CPU, when the socket was connected
 (seen only with a third program flooding the very port being opened); and a
@@ -720,18 +838,20 @@ kernel finding none; the ports still come into use, because searches get
 shorter as free ports collect. Until the kernel first finds none, every flow
 is asked for, whatever its search costs.
 
-So a limit remains: new flows that all get a port can still slow the flows a
-worker has, when few ports are left and those are neighbours. The kernel
-walks the ports from a random place on, so it goes a long way to such a block,
-and a search that took long but found a port is not rested for until one has
-failed. With a block of 300 ports free of 28,232 and flows that end after
-100 ms, 1,600 new flows a second were all served, and an established flow fell
-to about 15% of its rate (Linux 6.12.115 and 6.18.68, loopback). With 300 free
-ports scattered over the range it kept three quarters or more. Refusing earlier
-would refuse flows a port is free for. What helps is room: widen
-`net.ipv4.ip_local_port_range`, or shorten `idle_timeout` and with it
-`udp_reuse_after`. (Those figures are from before ports rested; with
-`udp_reuse_after` at least 1 s, 300 ports carry at most 300 flows a second.)
+What bounds those searches is the ports' rest. The kernel walks the ports from
+a random place on, so when few are free and those are neighbours it goes a long
+way to find one, and a search that took long but found a port is not rested for
+until one has failed. Before ports rested, 300 free neighbours of 28,232 and
+flows that ended after 100 ms gave each of 1,600 new flows a second a port, and
+the searches left an established flow 39% of its rate on the best host and
+0.1% on the slowest. Now a port serves one flow per `udp_reuse_after`, so such
+searches a second are at most the free ports divided by it: 300 here at the
+least distance, 1 s. The established flow then kept 87, 83 and 81% of its rate
+under 400, 1,600 and 6,400 new flows a second (Linux 6.18.68, loopback).
+Refusing earlier would refuse flows a port is free for. So a limit remains
+where the distance is short and thousands of neighbouring ports are free (not
+measured). What helps is room, `net.ipv4.ip_local_port_range`, or a longer
+`udp_reuse_after`.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
 range), but their ports are taken per destination, and it is slow long before
@@ -744,10 +864,13 @@ the namespace's `ip_local_port_range` in force); a connect then stays near
 kernel keeps free for programs that bind port 0. A kernel that refuses the
 option is named once, and the search stays as it was. After a connect to a backend
 found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
-the backends in that state, all of them together, until one finds a port;
-connects in between go to another backend or fail as the kernel's refusal
+the backends in that state, all of them together and each in its turn, until
+one finds a port. A backend keeps its turn until a client comes for it, so a
+busy one that stays without ports does not hold off a quiet one whose ports
+are back; quiet ones may then each ask once at the same moment. Connects in between go to another backend or fail as the kernel's refusal
 would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
-backend is penalised. A backend with ports left is never held for another's.
+backend is penalised. A connect the ring has not taken has not asked, so it
+keeps its turn. A backend with ports left is never held for another's.
 
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
@@ -1256,7 +1379,8 @@ On `SIGTERM`/`SIGINT`/`SIGQUIT` (read through a `signalfd` by the main thread,
 the only one that acts on it; the others let the signal in only to start the
 stop's deadline, below, and pass it on):
 
-1. Listening sockets are shut down and closed. New connections are refused
+1. Listening sockets are shut down at once, and closed as soon as the ring has
+   taken what was queued on them. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
@@ -1304,6 +1428,13 @@ request, once: a later signal neither shortens nor extends the stop.
   if that, and the policy socket path stays: the next start refuses it until
   someone removes it. The same status is what an operator's `kill -9` or the
   OOM killer leaves.
+  As PID 1 of its PID namespace, a container's entry point, zl4 cannot be
+  killed from inside: the kernel drops the signal. The timer then sends one
+  that any zl4 thread can take, and that thread exits with status 137. This
+  covers less than `SIGKILL`: it needs one thread that can run, so with every
+  thread stopped or asleep in the kernel the process stays until the container
+  runtime kills it from outside. Under an init (`docker run --init`) zl4 is
+  not PID 1 and has the full bound.
 
 The end of the process is not proof of a delivery or of a free port (see
 `start_wait` in *Build*). Nor can anything inside a process bound every stop:
@@ -1358,8 +1489,9 @@ zl4 must be able to read the required options, including `SO_PROTOCOL` and
 `defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
 `transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
 the inherited sockets untouched. A worker
-whose ring becomes unusable cannot cancel its accept: it closes its
-descriptor, says so, and its ring's reference lasts until the process exits.
+whose ring becomes unusable cannot cancel its accept: it lets go of
+its descriptor, unless an entry its ring never took names it, says so, and
+its ring's reference lasts until the process exits.
 
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
@@ -1382,7 +1514,7 @@ main never reads it; another thread sees it, and the run serves on until
 | 1 | The start was refused (kernel, io_uring policy, endpoint claim, a socket still bound after `start_wait`, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
 | 3 | A stop had not settled 250 ms before `stop_timeout` and main cut it; the log's `stop cut at its deadline` line says what it waited for and what was held. | treat the stop as failed: work was cut. A new start needs nothing cleaned up |
-| signal 9 (137) | Not zl4's own exit. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
+| signal 9 (137) | Not zl4's own exit, except 137 as PID 1 of a container. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
 
 Status 0 after a stop means everything settled: every connection finished or
 was closed at `drain_timeout`, which the log counts (`drain deadline reached,
@@ -1401,7 +1533,8 @@ refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
 - the stop signals (`signalfd`, and the poll that waits for them) and the
-  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`);
+  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`,
+  `rt_sigpending`, `tgkill`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of
@@ -1477,7 +1610,7 @@ said apart:
   listeners are closed by this process, never shut down, so their holder
   keeps serving.
 - **Stopped before serving**, status 0: a stop signal arrived while the
-  run was staged and was read at the decision. `stopped before serving: signal N ...`; the same release.
+  run was staged and was seen by the decision. `stopped before serving: signal N ...`; the same release.
 - **Serving**: exactly one receipt, `serving: N/M workers running; health
   checks of K server(s); stats endpoint on http://.../metrics (the address
   bound: for port 0, the port the kernel chose; or no stats
@@ -1810,12 +1943,13 @@ stock does here — and on an RSS NIC it is the mechanism that would create that
 alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
-plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+plus about 160 bytes per connection slot and 92 per UDP session slot. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.
 
-**`recv_high`** bounds how much one connection can hold — unsent backlog and
+**`recv_high`** bounds how much one connection can hold in each direction, in
+bytes and in the buffers they take (see "Flow control") — unsent backlog and
 zero-copy-pinned bytes both, so the sizing rule is honest with `zerocopy_min`
 set. The product of `recv_high` and your expected number of
 simultaneously-backlogged connections should stay well under the arena size,
@@ -1950,6 +2084,9 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
 | `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
+| `zl4_timeouts` | TCP relays and UDP sessions ended by `idle_timeout`: their peers were silent for all of it. |
+| `zl4_local_waits` | Idle deadlines that passed while zl4 itself was what the relay or session waited for: something its peer had sent was still unread for want of a buffer, or received and not sent because the ring refused it. The peer is not idle, so the relay is kept (see "Idle timeouts"). A relay counts once per `idle_timeout` it is kept. Rising means zl4 is short, most often of `buffers`. |
+| `zl4_local_wait_closed` | TCP relays ended at such a deadline all the same, because they also held buffers for a peer that had taken none of the bytes for `idle_timeout`. What waited unread was not relayed. Not in `zl4_timeouts`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |

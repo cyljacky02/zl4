@@ -36,6 +36,7 @@ print LAB, neither verdict passes for the other's, and test.yml may use
 neither: `plan` checks that.
 """
 import argparse
+import builtins
 import ctypes
 import functools
 import hashlib
@@ -46,6 +47,7 @@ import shlex
 import shutil
 import signal
 import subprocess as sp
+import symtable
 import sys
 import time
 from pathlib import Path
@@ -91,8 +93,10 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own=''):
+                 fails=False, shape=None, own='', lab=False, again=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
+        self.lab = lab      # timed: only a laboratory guest runs it, by --only
+        self.again = again  # a step whose row is invalid (exit 2) runs once more after the others, labelled @2
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
         self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
@@ -138,7 +142,7 @@ def in_netns(seconds, ports, *argv, script=NETNS):
     return ['sudo', '-n', 'timeout', '-k', '5', str(seconds), 'unshare', '-n', 'bash', '-ec', script, '_', ports, *argv]
 
 
-CREDIT_ROWS = {  # the merge checkpoint's rows of #183
+CREDIT_ROWS = {  # the merge checkpoint's rows of #183, and #185's
     'credit-stop': 'credit --burst stop', 'credit-live': 'credit --burst live',
     'credit-stop-default': 'credit --burst stop --geometry default',
     'credit-live-default': 'credit --burst live --geometry default',
@@ -163,6 +167,9 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183
     'strand-refuse_long-20ms': 'strand --cause refuse_long --refuse-ms 20',
     'strand-refuse_long-300ms': 'strand --cause refuse_long --refuse-ms 300 --tick 250ms --bound 100',
     'strand-refuse_long-submit': 'strand --cause refuse_long --refusal submit --refuse-ms 2500',
+    # #185: a relay that waits for zl4 longer than idle_timeout is not idle.
+    'outlast': 'outlast', 'outlast-control': 'outlast --pressure off', 'stuck': 'stuck',
+    'trickle': 'trickle',
 }
 # The refusals under a 2 s tick are red on 1f48e6f: each lap of one spent a
 # waiter's turn, and only the tick brought it back (#183).
@@ -186,6 +193,13 @@ BUDGET_ROWS = {
     'up-stream': 'up --stream 1000', 'w2-stream': 'isolate --busy 2 --workers 2 --flows 8 --offer 160 --stream 1000',
 }
 BUDGET_NEGATIVES = 'isolate1-off isolate2-off reserve-shared-off reserve-enforced-off up-off isolate2-w2-off'.split()
+# #185's acceptance, in the order of its contract
+# (docs/research/2026-12-22-issue185-contract.md): five repetitions of every
+# load in both geometries, each time from another place in the list. The rows
+# without the profile must fail their quiet bound, and only that.
+SUSTAIN = [f'{g}-{n}' for g in ('constrained', 'default') for n in ('quiet', 'one', 'two', 'two-off', 'retired', 'tcp')]
+SUSTAIN_ROWS = {f'{i}#{r}': f"sustain --geometry {i.split('-')[0]} --load {i.split('-')[1]} --budget {'off' if i.endswith('off') else 'on'}"
+                for r in range(5) for i in SUSTAIN[2 * r:] + SUSTAIN[:2 * r]}
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()
 OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
@@ -248,7 +262,7 @@ SUITES = {
         deadline_default health_rise health_rise_default rr_weights'''),
     'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
         alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
-        simultaneous withdrawal residual_socket limit_after_start'''),
+        simultaneous withdrawal residual_socket residual_transparent limit_after_start'''),
     'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
         steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
         degraded_init''',
@@ -262,10 +276,10 @@ SUITES = {
         client_io_reply''', driver='stats_endpoint.py'),
     'stop_deadline': runner('stop_deadline.sh', '''health_groups stop_during_polling silent_metrics idle_workers
         mixed_flows forced_close refused_submission withheld_submission delayed_completion worker_stopped
-        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
+        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped pid1_main_stopped pid1_cut_and_clean main_stopped_later
         main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
         blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
-        timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
+        staged_stop_taken timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time
         live_incumbent foreign_socket foreign_socket_no_wait foreign_socket_leaves stop_while_waiting
         refused_values release_lag_2000 release_lag_8000''', minutes=15),
     'config_range': runner('config_range.sh', 'check_and_start update_refused'),
@@ -279,7 +293,7 @@ SUITES = {
     'policy_send_refusal': runner('policy_send_refusal.sh', 'send_refusal', lists=False),
     'selector_state': runner('selector_state.sh', 'excluded_health dormant_weights fail_open_publication concurrent_flip'),
     'cell_wire': runner('cell_wire.sh', '''cells_serve default_cell cells_scopes cells_ephemeral cells_capacity
-        cells_with_health deadline_impossible dup_cell empty_cell guarantee_enforced implicit_shed min_over_max
+        cells_with_health caps_bound_nothing caps_leave_nothing deadline_impossible dup_cell empty_cell guarantee_enforced implicit_shed min_over_max
         minima_over_capacity overload_unapproved recovery_move refuse_new_shed reserve_implicit reserve_nonconsenting
         reserved_default two_cells undefined_cell deadline_declared deadline_unknown receipts_slots receipts_nofile
         receipts_ports receipts_blind receipts_aux'''),
@@ -321,7 +335,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
-    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted cell stop'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
@@ -353,6 +367,10 @@ SUITES = {
         shape=PKTINFO_ROW),
 
     'cell_budget': budget([i for i in BUDGET_ROWS if i not in BUDGET_NEGATIVES], ROWS, minutes=15),
+    # Timed rows, for an arm64 laboratory guest: no condition of this lane.
+    'cell_sustain': appended('cell_budget.sh', [(i, ['@OUT@/judged.jsonl', '@BIN@', *a.split(), '--label', i])
+                                                for i, a in SUSTAIN_ROWS.items()], own='scenario', adapter='sustain', fails=True,
+                             minutes=45, lab=True, again=True),
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
@@ -364,6 +382,11 @@ EXCLUDED = {
     'cell_budget_regress.sh': 'a lab wrapper of suites already here',
     'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
+    'udp_matched_cost.sh': "one step of #184's matched-cost lanes, in its own systemd scope; not a suite",
+    'udp_matched_cost_lane.sh': "#184's matched-cost lane, contract v1: a 45-minute cost comparison with patched arms",
+    'udp_matched_cost_lane_v2.sh': "#184's matched-cost lane, contract v2: as v1",
+    'udp_matched_cost_lane_v3.sh': "#184's matched-cost lane, contracts v3 and v4: as v1",
+    'udp_matched_cost_build_v4.sh': "builds the three binaries of #184's matched-cost lane, two of them patched",
     'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
                             'negative_driver_outputs still covers its verdicts',
     'recovery_capacity.sh --list-adapter': 'adapter-only rows (move, short, simul, ingress, rollback, families): #173 runs them '
@@ -432,6 +455,29 @@ def adapt_counterexamples(steps, out):
     return rows
 
 
+def adapt_sustain(steps, out):
+    """The judged rows as they are, but for those without the profile: a pass
+    is one that failed its quiet bound and nothing else."""
+    path, rows = out / 'judged.jsonl', []
+    for r in parsed(path.read_text()) if path.exists() else []:
+        first = str(r.get('label')).removesuffix('@2')
+        if first != r.get('label'):      # the second attempt stands for an invalid first; both stay in judged.jsonl
+            rows = [x for x in rows if x['label'] != first]
+            r.update(label=first, case=first)
+        rows.append(r)
+    for n, r in enumerate(rows):
+        if '-off#' not in r['label']:
+            continue
+        said = r.get('violations') or []
+        checks = dict(counterexample=r.get('role') == 'counterexample', valid=not r.get('invalid'),
+                      violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
+                      only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
+        rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version')}, case=r['label'],
+                              checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
+        rows[n]['label'] = r['label']
+    return rows
+
+
 def adapt_status_only(steps, out):
     return [judged(dict(case=st['id'], checks={'exit 0': st['rc'] == 0, 'no FAIL line': not re.search(
         r'^FAIL', st['stdout'], re.M), 'has checks': bool(re.search(r'^ok', st['stdout'], re.M))}), {'case': st['id']}, st['rc'],
@@ -493,9 +539,23 @@ def adapt_pktinfo(steps, out):
 # plan
 # ---------------------------------------------------------------------------
 
+def undefined_names(path):
+    """Names `path` reads and nothing in it binds: what breaks a case only
+    once it runs, as a merge of two drivers can."""
+    tables = [symtable.symtable(path.read_text(), str(path), 'exec')]
+    for t in tables:
+        tables += t.get_children()
+    at = [(t is tables[0], s) for t in tables for s in t.get_symbols()]
+    bound = {s.get_name() for top, s in at if (top or s.is_declared_global())
+             and (s.is_assigned() or s.is_imported() or s.is_namespace())}
+    read = {s.get_name() for top, s in at if s.is_referenced() and (top or s.is_global())}
+    return sorted(read - bound - {*dir(builtins), '__file__'})
+
+
 def tree_problems():
     """What this lane would miss or could not run of the tree as it is."""
-    bad = []
+    bad = [f'{f.relative_to(ROOT)} reads {n}, which nothing defines'
+           for d in (WIRE, CREDIT, ROOT / '.github') for f in sorted(d.glob('*.py')) for n in undefined_names(f)]
     used = {(WIRE / f).resolve() for s in SUITES.values() for f in s.files}
     for f in sorted(used):
         if not f.exists():
@@ -635,7 +695,8 @@ def run_suite(name, s, a, work, deadline):
         return x
     end = min(deadline, time.monotonic() + 60 * s.minutes)
     steps, problems, t0 = [], [], time.monotonic()
-    for sid, argv, env in s.steps:
+    todo = list(s.steps)
+    for sid, argv, env in todo:
         with open(out / 'runner.out', 'a') as err, open(out / 'step.out', 'w+') as cap:
             err.write(f'== {sid or name}\n')
             err.flush()
@@ -654,6 +715,8 @@ def run_suite(name, s, a, work, deadline):
             stdout = cap.read()
             err.write(stdout)
         steps.append(dict(id=sid, rc=rc, stdout=stdout))
+        if s.again and rc == 2 and not sid.endswith('@2'):
+            todo.append((sid + '@2', argv[:-1] + [argv[-1] + '@2'], env))
         if rc == 124 and time.monotonic() >= end:
             break
     (out / 'step.out').unlink()
@@ -671,7 +734,8 @@ def run_suite(name, s, a, work, deadline):
         for pid in left:
             os.kill(pid, signal.SIGKILL)
     rcs = {st['id'] or name: st['rc'] for st in steps}
-    return dict(suite=name, seconds=round(time.monotonic() - t0, 1), steps=len(steps), want_steps=len(s.steps), rcs=rcs,
+    return dict(suite=name, seconds=round(time.monotonic() - t0, 1),
+                steps=sum(not str(st['id']).endswith('@2') for st in steps), want_steps=len(s.steps), rcs=rcs,
                 problems=problems)
 
 
@@ -770,7 +834,7 @@ def suite_problems(lane, name, st, ident):
 
 
 def chosen(only):
-    names = only.split(',') if only else list(SUITES)
+    names = only.split(',') if only else [n for n, s in SUITES.items() if not s.lab]
     for n in names:
         if n not in SUITES:
             raise SystemExit(f'no suite {n}')
@@ -849,7 +913,7 @@ def main():
         for b in bad:
             print(f'::error::process-wire plan: {b}')
         for name, s in SUITES.items():
-            print(f'{name:28} {len(s.rows):3} required rows')
+            print(f'{name:28} {len(s.rows):3} required rows{", laboratory only" if s.lab else ""}')
         for name, why in EXCLUDED.items():
             print(f'{name:28} excluded: {why}')
         return 1 if bad else 0

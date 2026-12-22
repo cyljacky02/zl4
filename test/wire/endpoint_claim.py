@@ -1,7 +1,8 @@
 """Process / Wire acceptance for #175: claim endpoint ownership before bind.
 
 One case per invocation, in a fresh loopback-only network namespace, as a
-non-root user without capabilities (see endpoint_claim.sh). Every case prints
+non-root user without capabilities (see endpoint_claim.sh; CAP_NET_ADMIN in
+`residual_transparent`). Every case prints
 one JSON row: the identity of the binary and the booted kernel, what the peers
 observed, what the OS observed, and the verdict. A failed precondition or a
 driver error is an error row, never a pass.
@@ -38,7 +39,8 @@ Contract (#175):
   table, no claim held) a successor serves the same clients.
 - residual: a socket still bound to the port without holding a claim (what a
   retiring predecessor's listener looks like) refuses the start, so a freed
-  claim is never taken as proof that the kernel has retired the old sockets.
+  claim is never taken as proof that the kernel has retired the old sockets;
+  so does one on an address only a `transparent` listener can bind.
 - limit: a process that does not take the claim can still join zl4's
   SO_REUSEPORT group after zl4 has bound. Recorded, not hidden: the claim
   coordinates zl4 runs, it does not fence other programs.
@@ -856,6 +858,43 @@ def run_residual(exe, root):
         ra.close()
 
 
+ABSENT = '192.0.2.1'  # TEST-NET-1: no interface in the namespace has it
+
+
+def run_residual_transparent(exe, root):
+    """The same on an address no interface has, which only a `transparent`
+    listener can bind: refused while the socket is there, and served once it
+    has left. CAP_NET_ADMIN (endpoint_claim.sh)."""
+    held = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+    held.setsockopt(socket.IPPROTO_IP, 19, 1)  # IP_TRANSPARENT
+    held.bind((ABSENT, P))
+    runs = []
+    try:
+        ls = [pw.udp(f'{ABSENT}:{P}', a, extra=('transparent on',))]
+        run = Run(exe, root, 'start', ls)
+        runs.append(run)
+        exited = run.wait_exit(4)
+        run.stop()
+        refusal, errs = run.refusal(P, words=('ADDRINUSE',))
+        held.close()
+        ctl = Run(exe, root, 'control', ls)
+        runs.append(ctl)
+        end = time.monotonic() + 4
+        while '] serving: ' not in ctl.log() and ctl.alive() and time.monotonic() < end:
+            time.sleep(0.01)
+        served = '] serving: ' in ctl.log() and any(ABSENT in b for b in ok_binds(ctl.trace()))
+        ctl_rc = ctl.stop()
+        checks = dict(exited_by_itself=exited, refused=refusal['refused'], no_successful_inet_bind=not ok_binds(run.trace()),
+                      names_port=refusal['names_port'], says_ADDRINUSE=refusal['says_ADDRINUSE'],
+                      served_once_it_left=served, control_clean_exit=ctl_rc == 0)
+        return dict(kind='refuse', rc=run.rc, errors=errs, binds=pw.inet_binds(run.trace())[:6], control_rc=ctl_rc), checks
+    finally:
+        for r in runs:
+            r.stop()
+        held.close()
+
+
 def run_limit(exe, root):
     """The documented limit: after zl4 has bound, a same-user process that
     takes no claim can join its SO_REUSEPORT group."""
@@ -888,7 +927,7 @@ def run_limit(exe, root):
 
 
 CASES = sorted(ALIASES) + ['same_port_tcp', 'stats_port', 'final_claim_fails', 'other_port', 'cross_proto',
-                           'simultaneous', 'withdrawal', 'residual_socket', 'limit_after_start']
+                           'simultaneous', 'withdrawal', 'residual_socket', 'residual_transparent', 'limit_after_start']
 
 
 def selftest():
@@ -974,6 +1013,8 @@ def main():
                 obs, checks = run_withdrawal(exe, root)
             elif c == 'residual_socket':
                 obs, checks = run_residual(exe, root)
+            elif c == 'residual_transparent':
+                obs, checks = run_residual_transparent(exe, root)
             else:
                 obs, checks = run_limit(exe, root)
             row.update(obs, checks=checks, verdict='pass' if all(checks.values()) else 'fail',

@@ -396,8 +396,9 @@ jobs:
     needs: process-wire-build
     if: inputs.process_wire
     runs-on: ubuntu-24.04
-    # The suites took 21 minutes on each arm64 lab guest. The lane stops
-    # itself after 50, so that this limit does not cost the evidence.
+    # The suites took 42 minutes here on 2026-12-22, 12 of them the planted
+    # negatives, one runner after the other then. The lane stops itself after
+    # 50, so that this limit does not cost the evidence.
     timeout-minutes: 75
     strategy:
       fail-fast: false
@@ -474,12 +475,27 @@ jobs:
         run: |
           python3 .github/process_wire.py verify --sha256 "$SHA256" --revision "$GITHUB_SHA" --arch x86_64 \
             --evidence "$RUNNER_TEMP/process-wire" "$LANE_KERNEL"
-      - name: Keep all raw rows and logs, even on failure
+      # One archive, because upload-artifact refuses the whole artifact for one
+      # path with a double quote, and the planted negatives have such names.
+      # Whatever is there is packed; evidence that is not there fails the job.
+      - name: Pack all raw rows and logs, even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          archive=process-wire-evidence.tar.gz status=0
+          tar -czf "$archive" process-wire process-wire-console.log || status=1
+          files=$(tar -tzf "$archive" | grep -c '^process-wire/.*[^/]$') || files=0
+          echo "$archive: $files evidence files, $(stat -c %s "$archive") bytes"
+          if [ "$status" != 0 ] || [ "$files" = 0 ]; then
+            echo "::error::the evidence archive of $LANE_KERNEL is missing, empty or incomplete"
+            exit 1
+          fi
+      - name: Keep the archive, even on failure
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: process-wire-${{ matrix.kernel }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/process-wire/
-            ${{ runner.temp }}/process-wire-console.log
+          path: ${{ runner.temp }}/process-wire-evidence.tar.gz
           if-no-files-found: error
