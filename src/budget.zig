@@ -79,6 +79,8 @@ pub const CellLimits = struct {
     max_retiring: ?u32 = null,
     /// One flow's retiring generations (#187); null when uncapped.
     flow_max_retiring: ?u32 = null,
+    /// Resting source ports on each worker (#187); null when uncapped.
+    max_resting_ports: ?u32 = null,
 };
 
 /// One listener's budgets and its cell.
@@ -122,6 +124,9 @@ pub const Use = struct {
     /// Bindings open in lookup, and bindings retiring (#187): cells only.
     active: Level = .{},
     retiring: Level = .{},
+    /// Source ports of its ended flows that still rest (reuse.zig): cells
+    /// only. A port's claim ends with its rest, after its binding's.
+    ports: Level = .{},
     /// Payload bytes of the pending sends.
     bytes: u64 = 0,
     bytes_peak: u64 = 0,
@@ -344,6 +349,24 @@ pub const Budgets = struct {
     pub fn retired(b: *const Budgets, led: *Ledger, lid: u16) void {
         const ll = b.listeners[lid];
         if (ll.enforced) led.cells[ll.cell].retiring.down();
+    }
+
+    /// Whether listener `lid`'s cell may use one more source port on worker
+    /// `led`: not while as many as it may have already rest.
+    pub fn mayUsePort(b: *const Budgets, led: *const Ledger, lid: u16) bool {
+        const cell = b.listeners[lid].cell;
+        const m = b.cells[cell].max_resting_ports orelse return true;
+        return led.cells[cell].ports.now < m;
+    }
+
+    /// A port that a flow of listener `lid` used rests, or has rested.
+    pub fn portRests(b: *const Budgets, led: *Ledger, lid: u16) void {
+        const ll = b.listeners[lid];
+        if (ll.enforced) led.cells[ll.cell].ports.up();
+    }
+    pub fn portFreed(b: *const Budgets, led: *Ledger, lid: u16) void {
+        const ll = b.listeners[lid];
+        if (ll.enforced) led.cells[ll.cell].ports.down();
     }
 
     pub const Claim = enum {
@@ -575,6 +598,26 @@ test "a move waits at its flow's or its cell's retiring limit, counted by scope,
     try testing.expectEqual(@as(?RetireScope, null), fx.b.admitMove(&fx.led, 2, 99));
     fx.b.retire(&fx.led, 2);
     try testing.expectEqual(@as(u32, 0), fx.cell_use[1].retiring.get());
+}
+
+test "a cell at its limit of resting ports may use no more on that worker until one is freed; no other cell waits" {
+    var fx: Fixture = undefined;
+    fx.init();
+    fx.cells[0].max_resting_ports = 2;
+    for ([_]u16{ 0, 1 }) |lid| {
+        try testing.expect(fx.b.mayUsePort(&fx.led, lid));
+        fx.b.portRests(&fx.led, lid);
+    }
+    try testing.expect(!fx.b.mayUsePort(&fx.led, 0));
+    try testing.expect(!fx.b.mayUsePort(&fx.led, 1));
+    try testing.expect(fx.b.mayUsePort(&fx.led, 2) and fx.b.mayUsePort(&fx.led, 3));
+    fx.b.portFreed(&fx.led, 1);
+    try testing.expect(fx.b.mayUsePort(&fx.led, 0));
+    try testing.expectEqual(@as(u32, 1), fx.cell_use[0].ports.get());
+    try testing.expectEqual(@as(u32, 2), fx.cell_use[0].ports.getPeak());
+    // A best-effort cell is not charged.
+    fx.b.portRests(&fx.led, 2);
+    try testing.expectEqual(@as(u32, 0), fx.cell_use[1].ports.get());
 }
 
 test "shed counts land under the listener's cell, by scope and kind" {

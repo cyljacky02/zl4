@@ -118,6 +118,10 @@ pub const Cell = struct {
     /// The same limit for one logical flow: its replaced generations still
     /// retiring. A move that would retire one more waits.
     flow_max_retiring: ?u32 = null,
+    /// `guarantee enforced` only (#187). Source ports of the cell's ended
+    /// flows that may rest at once on each worker before it opens no more
+    /// for the cell; null when uncapped.
+    max_resting_ports: ?u32 = null,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -266,6 +270,12 @@ pub const Config = struct {
     /// `start_wait` (#191): how long a start waits, holding its claims, for a
     /// socket still bound to one of its endpoints to leave (claim.zig).
     start_wait_ms: u32 = 1_000,
+    /// `udp_reuse_after` (#187): how long a UDP source port is silent before
+    /// it carries another flow; null for the default (`reuse.afterMs`).
+    udp_reuse_after_ms: ?u32 = null,
+    /// `udp_reuse_dir`: where the last use of each port is kept for the next
+    /// run, a directory on tmpfs (reuse.zig).
+    udp_reuse_dir: []const u8 = "/dev/shm",
     stats: ?Addr = null,
     /// `policy_socket <absolute path>` (#179): opt-in. A Unix datagram socket
     /// through which `zl4 --update` submits a routing-policy update. Empty:
@@ -448,6 +458,7 @@ const Lexer = struct {
 pub const MAX_LISTENERS_HINT = 256;
 const MAX_LISTENERS = MAX_LISTENERS_HINT;
 pub const MAX_SERVERS = 4096;
+pub const max_reuse_dir = 1024;
 
 // ---------------------------------------------------------------------------
 // parser
@@ -558,6 +569,11 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             stop_timeout = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "start_wait")) {
             cfg.start_wait_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "udp_reuse_after")) {
+            cfg.udp_reuse_after_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "udp_reuse_dir")) {
+            if (val.len > max_reuse_dir or val[0] != '/') return error.BadValue;
+            cfg.udp_reuse_dir = try alloc.dupe(u8, val);
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
         } else if (std.mem.eql(u8, tok, "policy_socket")) {
@@ -647,6 +663,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_retiring = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "flow_max_retiring")) {
             c.flow_max_retiring = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_resting_ports")) {
+            c.max_resting_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "burst")) {

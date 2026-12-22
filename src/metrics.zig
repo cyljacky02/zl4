@@ -63,6 +63,11 @@ pub const UdpRefusal = enum {
     /// The flow's enforced cell already holds its `max_flows` bindings,
     /// retiring ones included (#182).
     cell_flows,
+    /// No source port that has been silent for `udp_reuse_after` was to be
+    /// had (reuse.zig): the ports not in use still rest, this process or the
+    /// flow's enforced cell holds as many resting ones as it may, or the run
+    /// waits because an earlier one's uses are unknown (#187).
+    reuse_distance,
 };
 
 pub const UdpRefusals = struct {
@@ -105,6 +110,7 @@ pub const UdpMoveRefusal = enum {
     source,
     connect,
     cell_flows,
+    reuse_distance,
     /// A move trigger would exceed a prequeue send budget.
     budget,
     /// Every buffer was held in userspace: the replacement's return receive
@@ -272,6 +278,11 @@ pub const Stats = struct {
     /// `zl4_udp_sessions_allocatable_min` is the fewest on any one, because
     /// a flow can only use its own worker's (#187).
     udp_sessions_allocatable: Gauge = .{},
+    /// Source ports of ended flows that no flow may have yet (reuse.zig):
+    /// each is a socket and a descriptor, and no session.
+    udp_ports_resting: Gauge = .{},
+    /// Ports that a datagram reached while they rested, and that rest again.
+    udp_ports_rested_again: Counter = .{},
     /// New UDP flows, and moves of open ones (`udp_moves_refused` `source`),
     /// refused because this host had no local source for their upstream
     /// socket: its connect found no free port in the automatic range, or no
@@ -454,13 +465,14 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 89 words (43 scalar counter/gauge fields, the histogram's 18 counter
+    // 93 words (43 scalar counter/gauge fields, the histogram's 18 counter
     // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
     // move refusal reasons, #182 adding `cell_flows` to both and `budget`
-    // to moves, #187 adding two gauges and `retiring` to moves) plus the two
+    // to moves, #187 adding three gauges, a counter, `retiring` to moves
+    // and `reuse_distance` to both) plus the two
     // directional ledgers. Keep both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((89 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((93 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];
@@ -517,11 +529,11 @@ pub const Registry = struct {
     /// configuration-dependent families independently. A worker sample is
     /// at most 60 bytes (four-digit id and signed 64-bit value); a cell
     /// sample at most 181 (64 bytes each for listener and cell). Budget
-    /// series: 27 per cell (#187 adding four and two deferral scopes) and 6
+    /// series: 29 per cell (#187 adding six and two deferral scopes) and 6
     /// per listener, each under 192 bytes.
     pub fn bodyBytes(self: *const Registry) usize {
         var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.cells.len * 192 + self.control.len * CONTROL_BYTES_PER_POOL;
-        n += (self.cell_names.len * (15 + budget.shed_kinds) + self.cells.len * 6) * 192;
+        n += (self.cell_names.len * (17 + budget.shed_kinds) + self.cells.len * 6) * 192;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
             if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
@@ -711,7 +723,8 @@ fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     // counted at its own event; `flows_allocatable` the credits left under
     // max_flows (absent without one). The difference `flows - active -
     // retiring` is replacements being acquired at the moment of the scrape.
-    const Cell = enum { buffers_held, buffers_peak, pending, pending_peak, pending_bytes, pending_bytes_peak, flows, flows_peak, flows_refused, flows_active, flows_retiring, flows_retiring_peak, flows_allocatable };
+    // `ports_resting` outlive their flows: a port's claim ends with its rest.
+    const Cell = enum { buffers_held, buffers_peak, pending, pending_peak, pending_bytes, pending_bytes_peak, flows, flows_peak, flows_refused, flows_active, flows_retiring, flows_retiring_peak, flows_allocatable, ports_resting, ports_resting_peak };
     inline for (comptime std.enums.values(Cell)) |series| {
         const kind = if (series == .flows_refused) "counter" else "gauge";
         if (!out.line("# TYPE zl4_cell_{s} {s}", .{ @tagName(series), kind })) return false;
@@ -731,6 +744,8 @@ fn emitBudgets(reg: *const Registry, out: *ZcSendSizeOutput) bool {
                     .flows_active => v += u.active.get(),
                     .flows_retiring => v += u.retiring.get(),
                     .flows_retiring_peak => v = @max(v, u.retiring.getPeak()),
+                    .ports_resting => v += u.ports.get(),
+                    .ports_resting_peak => v = @max(v, u.ports.getPeak()),
                     else => {},
                 }
             }
@@ -1611,7 +1626,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 1152) @compileError("Stats is no longer eighteen cache lines");
+        if (@sizeOf(Stats) != 1216) @compileError("Stats is no longer nineteen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
@@ -2108,7 +2123,7 @@ test "UDP flow refusals render one bounded series per reason" {
         if (std.mem.startsWith(u8, line, "zl4_udp_flows_refused{")) lines += 1;
     }
     try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"cell_flows\"} 0\n") != null);
-    try std.testing.expectEqual(@as(usize, 9), lines);
+    try std.testing.expectEqual(@as(usize, 10), lines);
 }
 
 test "UDP move refusals render one bounded series per reason" {
@@ -2128,7 +2143,7 @@ test "UDP move refusals render one bounded series per reason" {
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "zl4_udp_moves_refused{")) lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 13), lines);
+    try std.testing.expectEqual(@as(usize, 14), lines);
 }
 
 test "budget series name cells, listeners and fixed enumerations only, and only when a cell is enforced" {
@@ -2171,6 +2186,8 @@ test "budget series name cells, listeners and fixed enumerations only, and only 
     b.opened(&ledgers[1], 0);
     b.retire(&ledgers[1], 0);
     b.deferMove(&ledgers[1], 0, .flow);
+    b.portRests(&ledgers[0], 0);
+    b.portRests(&ledgers[1], 0);
     workers[0].udp_sessions_allocatable.set(5);
     workers[1].udp_sessions_allocatable.set(2);
     workers[0].udp_sessions_retiring.set(1);
@@ -2181,6 +2198,8 @@ test "budget series name cells, listeners and fixed enumerations only, and only 
         "zl4_cell_flows_retiring{cell=\"bulk\"} 2\n",
         "zl4_cell_flows_retiring_peak{cell=\"bulk\"} 1\n",
         "zl4_cell_flows_allocatable{cell=\"bulk\"} 2\n",
+        "zl4_cell_ports_resting{cell=\"bulk\"} 2\n",
+        "zl4_cell_ports_resting_peak{cell=\"bulk\"} 1\n",
         "zl4_cell_moves_deferred{cell=\"bulk\",scope=\"flow\"} 1\n",
         "zl4_cell_moves_deferred{cell=\"bulk\",scope=\"cell\"} 0\n",
         "zl4_udp_sessions_retiring 1\n",

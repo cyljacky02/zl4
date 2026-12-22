@@ -32,6 +32,7 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
+const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -39,6 +40,10 @@ const Worker = wrk.Worker;
 const UD = wrk.UD;
 const NIL = pool.NIL;
 const NILB = bufring.NIL;
+
+/// Rested ports a worker frees at most in one tick, about a microsecond
+/// each. A flow that needs one frees what it needs itself (`admitSession`).
+pub const PORTS_PER_TICK = 512;
 
 /// Datagrams in flight towards one peer before we start shedding. UDP has no
 /// flow control, so the only honest response to a backlog is to drop.
@@ -112,6 +117,10 @@ pub const Session = struct {
 
     fd_up: sys.fd_t = -1,
     sampled_drops: u32 = 0,
+    /// When a datagram was last seen on the flow's upstream tuple, in either
+    /// direction, relayed or not: a request queued and then sent, a datagram
+    /// received. Its idle time counts from here, and so does its source
+    /// port's rest once it has ended (reuse.zig).
     last_ms: u64 = 0,
 
     /// Flow key: the client's address, and with it `from`.
@@ -244,8 +253,6 @@ pub fn dispatch(w: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         .udp_recv_up => onUpstreamRecv(w, si, cqe),
         .udp_send_up, .udp_send_cli => onSendDone(w, si, ud, cqe),
         .udp_before_ask => onBeforeAsk(w, si, cqe),
-        // A close changes no state: its completion only ends its reference.
-        .udp_close => {}, // whatever it answered, the descriptor is gone (ADR-0006)
         else => unreachable,
     }
     // As in tcp.dispatch: the handlers change state only, and a final
@@ -397,6 +404,7 @@ fn onBeforeAsk(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     // the receive or the request meets its own.
     if (cqe.res < 0) return;
     w.stats.udp(.down).received.inc();
+    w.sessions.at(si).last_ms = w.now;
     tooEarly(w, si, NILB);
 }
 
@@ -521,8 +529,13 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
 }
 
 /// No local source port or address for the binding: `refuse`, and the count
-/// #168's readers use.
+/// #168's readers use. While ports of ended flows rest, on any worker, it is
+/// their rest that leaves none: the reuse distance's refusal, and no
+/// shortage a wider range alone explains.
 fn refuseSource(w: *Worker, moving: bool) Refusal {
+    for (w.shared.stats) |*st| {
+        if (st.udp_ports_resting.get() > 0) return refuse(w, moving, .reuse_distance);
+    }
     w.stats.udp_source_unavailable.inc();
     return refuse(w, moving, .source);
 }
@@ -537,6 +550,12 @@ fn refuseSource(w: *Worker, moving: bool) Refusal {
 fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source, old: ?u32) Refusal!u32 {
     const moving = old != null;
     if (w.draining) return refuse(w, moving, .draining);
+    // What has rested is anyone's, before the kernel is asked for a port:
+    // more is freed than this flow takes. While this run, its worker or the
+    // cell must wait for a rest to end, the kernel is not asked.
+    freePorts(w, 2);
+    if (!w.ports.open(w.now) or (w.shared.budgets.active and !w.shared.budgets.mayUsePort(&w.shared.budgets.ledgers[w.id], lid)))
+        return refuse(w, moving, .reuse_distance);
     // The cell's flow credit before anything else is taken for the binding:
     // a replacement needs one of its own while the old binding retires.
     const budgets = &w.shared.budgets;
@@ -546,8 +565,8 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     if (moving) {
         // What a replacement needs from the ring, checked before a socket or
         // a source port is taken for it: room for one new receive, at most
-        // the old receive's cancel and the old socket's close, and the
-        // triggering datagram's send with the look before it (`ask`). The
+        // the old receive's cancel, and the triggering datagram's send with
+        // the look before it (`ask`). The
         // worker is the only issuer, and nothing between here and that send
         // dispatches or reserves. The return receive must be armed, not
         // parked. Even with credit it would queue behind older waiters (#183). A first assignment may
@@ -556,7 +575,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
             w.stats.buf_exhausted.inc();
             return refuse(w, moving, .buffers);
         }
-        if (!w.ensureSqRoom(5)) return refuse(w, moving, .submission);
+        if (!w.ensureSqRoom(4)) return refuse(w, moving, .submission);
     }
     const si = w.sessions.alloc() orelse {
         w.stats.conns_rejected.inc();
@@ -596,10 +615,8 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // and memory shortages are not logged; any other socket failure
     // (`.socket`) is logged by `sys.fail`, once per refused datagram. The
     // flow's next datagram asks again.
-    const fd = sys.makeDatagramUpstream(server.addr.family, .{
-        .sndbuf = l.cfg.sndbuf,
-        .rcvbuf = l.cfg.rcvbuf,
-    }) catch |e| return refuse(w, moving, switch (e) {
+    const opts: sys.UpstreamOpts = .{ .sndbuf = l.cfg.sndbuf, .rcvbuf = l.cfg.rcvbuf };
+    var fd = sys.makeDatagramUpstream(server.addr.family, opts) catch |e| return refuse(w, moving, switch (e) {
         error.DescriptorsUnavailable => .descriptors,
         error.MemoryUnavailable => .memory,
         error.Sys => .socket,
@@ -633,7 +650,13 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
             },
         }
     };
-    searches.asked(began, sys.nowNs(), true);
+    // The kernel gives no port away that this run holds, but it may give one
+    // an earlier run used too recently. Then `fd` is another socket, or none.
+    // The search this took is rested for like the kernel's own.
+    const port = w.ports.settle(&fd, server.addr, opts);
+    noteResting(w);
+    searches.asked(began, sys.nowNs(), port != null);
+    if (port == null) return refuse(w, moving, .reuse_distance);
     // A replacement goes only to a backend that is up. The view fails open
     // when every backend is down, and a health update can land between the
     // pick and here: neither is permission to move a flow to a DOWN peer.
@@ -645,6 +668,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         budgets.ledgers[w.id].attach(si, old, budgets.cells[budgets.listeners[lid].cell].track_flow);
         budgets.opened(&budgets.ledgers[w.id], lid);
     }
+    w.ports.use(port.?);
     s.fd_up = fd;
     s.state = .open;
     s.last_ms = w.now;
@@ -762,7 +786,10 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const more = wrk.hasMore(cqe);
     if (!more) s.arm.ended();
 
-    if (cqe.res >= 0) w.stats.udp(.down).received.inc();
+    if (cqe.res >= 0) {
+        w.stats.udp(.down).received.inc();
+        s.last_ms = w.now;
+    }
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
@@ -836,6 +863,8 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
     if (bid != NILB) w.br.release(bid);
     if (s.inflight > 0) s.inflight -= 1;
     work.pending.add(-1);
+    // The kernel may have held the request back: it left only now.
+    if (ud.op == .udp_send_up) s.last_ms = w.now;
     // A UDP SEND is a single-shot operation. Only this target completion
     // settles the datagram, never a cancel request or a receive error.
     if (cqe.res == expected) {
@@ -876,8 +905,8 @@ pub fn closeSession(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     s.state = .closing;
-    // Retiring until `maybeFree` frees the slot (#187): its operations, its
-    // socket's close and its charges are still out.
+    // Retiring until `maybeFree` frees the slot (#187): its operations and
+    // its charges are still out.
     w.stats.udp_sessions_retiring.add(1);
     if (s.budgeted) w.shared.budgets.retire(&w.shared.budgets.ledgers[w.id], s.lid);
     sampleDrops(w.stats.udp(.down), s.fd_up, &s.sampled_drops);
@@ -891,23 +920,45 @@ pub fn closeSession(w: *Worker, si: u32) void {
     maybeFree(w, si);
 }
 
-/// Ask the ring for what closing still owes: the return receive's cancel
-/// and the upstream socket's close. What the ring refuses marks the session,
-/// and the next lap asks again (`retry`): only that cancel ends the
-/// receive, which holds the socket open whatever happens to its descriptor.
+/// Ask the ring for what closing still owes: the return receive's cancel.
+/// Refused, it marks the session, and the next lap asks again (`retry`):
+/// nothing else ends that receive. The upstream socket is `maybeFree`'s.
 fn teardown(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.arm.inFlight()) w.cancelFor(s, recvUd(si, s.gen));
-    if (s.fd_up >= 0 and w.closeFor(s, s.fd_up, .{ .op = .udp_close, .idx = @intCast(si), .gen = s.gen }))
-        s.fd_up = -1;
+}
+
+fn noteResting(w: *Worker) void {
+    w.stats.udp_ports_resting.set(w.ports.count());
+}
+
+/// The session's upstream socket, which no operation names any more, rests
+/// with its source port, or is closed if that has rested already (reuse.zig).
+/// A resting port is still charged to its cell, but it is no session.
+fn restPort(w: *Worker, s: *Session) void {
+    if (w.ports.keep(s.fd_up, s.lid, s.last_ms, w.now) and w.shared.budgets.active)
+        w.shared.budgets.portRests(&w.shared.budgets.ledgers[w.id], s.lid);
+    s.fd_up = -1;
+    noteResting(w);
+}
+
+/// Free up to `most` ports that have rested, the one silent longest first.
+pub fn freePorts(w: *Worker, most: u32) void {
+    for (0..most) |_| {
+        switch (w.ports.turn(w.now)) {
+            .idle => return,
+            .again => w.stats.udp_ports_rested_again.inc(),
+            .freed => |lid| if (lid != reuse.Ports.none and w.shared.budgets.active)
+                w.shared.budgets.portFreed(&w.shared.budgets.ledgers[w.id], lid),
+        }
+        noteResting(w);
+    }
 }
 
 fn maybeFree(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .closing or s.refs != 0) return;
-    // A socket whose close the ring refused is still this session's: the
-    // next lap closes it (`teardown`), and that close's completion frees.
-    if (s.fd_up >= 0) return;
+    if (s.fd_up >= 0) restPort(w, s);
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
         s.acquired = false;

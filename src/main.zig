@@ -20,6 +20,7 @@ const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 const policy = @import("policy.zig");
 const stop_deadline = @import("stop_deadline.zig");
+const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -325,7 +326,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // run before the first thread is spawned: after that, every doubling of
     // the table is an RCU grace period on the data path (issue #52).
     if (cfg.presize_fds) {
-        const reach = sys.presizeFdTable(2 * @as(u64, cfg.max_conns) + 128);
+        const reach = sys.presizeFdTable(2 * @as(u64, cfg.max_conns) + 128 + reuse.restingAtMost(cfg, nofile));
         if (reach > 0) sys.info("fd table presized to {d} descriptors", .{reach});
     }
 
@@ -337,6 +338,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     shared.evidence_dir = evidence_dir;
     shared.run_id = run_id;
     shared.inherited = inherited.row();
+    shared.ports = reuse.begin(cfg, nofile);
     if (inherited.any()) {
         const borrowed = try gpa.alloc(bool, cfg.listeners.len);
         for (borrowed, inherited.row()) |*b, fd| b.* = fd >= 0;
@@ -990,6 +992,7 @@ comptime {
     _ = @import("udp.zig");
     _ = @import("pktinfo.zig");
     _ = @import("port_search.zig");
+    _ = @import("reuse.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");

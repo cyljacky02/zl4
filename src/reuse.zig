@@ -1,0 +1,725 @@
+//! reuse.zig: how long a UDP source port is silent before it carries another
+//! flow (`udp_reuse_after`, the reuse distance Q; #187).
+//!
+//! A backend's datagram names two addresses and two ports, and nothing else.
+//! Once the port of a flow that ended carries another flow to the same
+//! backend, a late reply to the first is the second's as far as anything here
+//! can tell. So no port carries a second flow until no datagram has been seen
+//! on it, in either direction, for Q:
+//!
+//!  - An ended flow's socket is not closed but rests: still bound and
+//!    connected, so that the kernel gives its port to nobody, and with the
+//!    smallest receive buffer, so that it costs its 2 to 3 kB and one
+//!    descriptor. What arrives on it is dropped unread.
+//!  - The rest counts from the last datagram, not from the flow's end. A flow
+//!    that ended because it was idle for Q has rested already, and its socket
+//!    is closed at once.
+//!  - The socket silent the longest is closed first, once it has rested. One
+//!    that something reached meanwhile rests again.
+//!  - When the kernel has no other port, or this process holds as many
+//!    resting sockets as it may, a new flow is refused and counted
+//!    (`reuse_distance`). A port is never given out early.
+//!
+//! The kernel stays the only one to choose ports. It knows what zl4 cannot
+//! see without asking for each port in turn: other programs' ports, reserved
+//! ones, the other workers'. Choosing here, the longest unused first, would
+//! mean up to 28,232 binds to find the last free port (#168 forbids refusing
+//! while there is one), and a closed port cannot tell that a late reply came.
+//!
+//! Across runs. The last use of each port, and which are in use, are in a
+//! small table in shared memory, a file on tmpfs that outlives the process
+//! however it ends. It is written when a flow opens and ends, not per
+//! datagram. A run looks up the port the kernel gave it. Too young, its
+//! socket rests for what is left; still marked in use although the kernel
+//! gave it away, its user is gone without a word, so it rests for Q from now.
+//! Either way the kernel is asked again and does not offer that port again.
+//! Runs side by side share the table: a port one of them holds is never given
+//! to another, so no entry has two writers. A run that has no table it can
+//! trust opens no new UDP flow until Q after its start.
+//!
+//! Not covered: a reply later than Q; what other programs do with a port
+//! before or after zl4; address translation behind zl4; a run of another
+//! user, on another tmpfs, or before a reboot; and a datagram that lands in
+//! the microseconds between the last look at a socket and its close.
+
+const std = @import("std");
+const sys = @import("sys.zig");
+const config = @import("config.zig");
+
+const linux = sys.linux;
+const posix = sys.posix;
+
+/// What a file may set `udp_reuse_after` to. Not 0: that is the reuse at once
+/// that delivered a late reply to another client (#187).
+pub const min_ms = 1_000;
+pub const max_ms = 24 * 60 * 60 * 1000;
+/// Unset, it is the longest UDP `idle_timeout`: the silence after which zl4
+/// already calls a flow over. At least `floor_ms`, above the 3 s for which
+/// Linux may hold a sent datagram back waiting for a neighbour's address;
+/// `unaided_ms` when no listener ends flows by idleness.
+const floor_ms = 5_000;
+const unaided_ms = 60_000;
+
+/// `udp_reuse_after`, as set or by default.
+pub fn afterMs(cfg: *const config.Config) u32 {
+    if (cfg.udp_reuse_after_ms) |ms| return ms;
+    const idle = longestIdle(cfg);
+    return if (idle == 0) unaided_ms else std.math.clamp(idle, floor_ms, max_ms);
+}
+
+fn longestIdle(cfg: *const config.Config) u32 {
+    var idle: u32 = 0;
+    for (cfg.listeners) |*l| {
+        if (l.proto == .udp) idle = @max(idle, l.idle_timeout_ms);
+    }
+    return idle;
+}
+
+fn hasUdp(cfg: *const config.Config) bool {
+    for (cfg.listeners) |*l| if (l.proto == .udp) return true;
+    return false;
+}
+
+/// How many new flows a second `ports` ports carry for good: each serves one
+/// flow in Q or in the idle time that ends it, whichever is longer.
+pub fn flowsPerSecond(cfg: *const config.Config, ports: u64) u64 {
+    return ports * 1000 / @max(afterMs(cfg), longestIdle(cfg));
+}
+
+/// What the plan says of the rule.
+pub fn report(cfg: *const config.Config) void {
+    if (!hasUdp(cfg)) return;
+    const range = sys.localPortRange();
+    const ports = if (range) |r| r.count() else 0;
+    sys.info("udp source ports: udp_reuse_after={d}ms{s}: a port carries another flow only after that long without a datagram on it in either direction; the {d} automatic ports then sustain at most {d} new UDP flows a second, over all listeners and backends, and one beyond that is refused (zl4_udp_flows_refused reason reuse_distance)", .{
+        afterMs(cfg), if (cfg.udp_reuse_after_ms == null) " (default, from the longest UDP idle_timeout)" else "",
+        ports,        flowsPerSecond(cfg, ports),
+    });
+}
+
+/// One run's rule, the same for all its workers and not written once they
+/// exist. The default rests nothing: a run without UDP listeners.
+pub const Rule = struct {
+    after_ms: u32 = 0,
+    /// No new flow before this, on the workers' millisecond clock.
+    opens_at_ms: u64 = 0,
+    /// Resting sockets one worker may hold and still open flows.
+    limit: u32 = std.math.maxInt(u32),
+    table: ?*Table = null,
+};
+
+/// The run's rule. Called once, on the main thread, before the workers exist.
+/// It does not fail: a table that cannot be had or trusted is a wait, said.
+pub fn begin(cfg: *const config.Config, nofile: u64) Rule {
+    if (!hasUdp(cfg)) return .{};
+    var rule = Rule{ .after_ms = afterMs(cfg), .limit = restingLimit(nofile, cfg.workers) };
+    var path: [config.max_reuse_dir + 64]u8 = undefined;
+    const got = Table.open(cfg.udp_reuse_dir, &path);
+    rule.table = got.table;
+    const wait: u64 = if (got.table) |t| t.closedFor(rule.after_ms, got.why != null) else rule.after_ms;
+    if (wait > 0) rule.opens_at_ms = freshMs() + wait;
+    if (got.why) |why| {
+        sys.deviation("udp source ports: which ports an earlier run used, and when, is unknown: {s}: {s}. No new UDP flow is opened for {d} ms (udp_reuse_after); each one asked for is refused and counted in zl4_udp_flows_refused reason reuse_distance{s}", .{
+            got.path, why, wait, if (got.table == null) ". The next run of this configuration will wait as well" else "",
+        });
+    } else if (wait > 0) {
+        sys.deviation("udp source ports: an earlier run ended while it was still waiting out udp_reuse_after ({s}); no new UDP flow is opened for {d} ms", .{ got.path, wait });
+    } else {
+        sys.receipt("udp source ports: last uses are kept in {s}; one an earlier run used within the last {d} ms is not used until it has rested", .{ got.path, rule.after_ms });
+    }
+    return rule;
+}
+
+/// Resting sockets may take half of the descriptors, evenly over the workers;
+/// the rest are for connections and flows.
+fn restingLimit(nofile: u64, workers: u32) u32 {
+    return @intCast(std.math.clamp(nofile / 2 / @max(1, workers), 1, std.math.maxInt(u32)));
+}
+
+/// How many descriptors resting sockets can add, for sizing the table once.
+pub fn restingAtMost(cfg: *const config.Config, nofile: u64) u64 {
+    if (!hasUdp(cfg)) return 0;
+    const range = sys.localPortRange() orelse return 0;
+    return @min(range.count(), nofile / 2);
+}
+
+/// How far the clock a worker reads once a lap can be behind the time it was
+/// read at: one step of the kernel's coarse clock at its slowest (HZ 100) and
+/// the millisecond it is cut to.
+const slack_ms = 11;
+
+/// Now, never too early: for the start of a rest.
+fn freshMs() u64 {
+    return sys.nowNs() / std.time.ns_per_ms + 1;
+}
+
+const Resting = struct {
+    due_ms: u64,
+    fd: sys.fd_t,
+    /// The listener whose flow used it, or `none` (`Ports.settle`).
+    lid: u16,
+
+    fn order(_: void, a: Resting, b: Resting) std.math.Order {
+        return std.math.order(a.due_ms, b.due_ms);
+    }
+};
+
+/// One worker's resting sockets.
+pub const Ports = struct {
+    rule: *const Rule = &.{},
+    resting: std.PriorityQueue(Resting, void, Resting.order) = .empty,
+
+    pub const none = std.math.maxInt(u16);
+    /// How many ports one flow may be offered and turn down (`settle`).
+    const tries = 16;
+    /// Each resting socket has a port of its own, twice with
+    /// `net.ipv6.bindv6only` 1. Room for all of them is taken once; pages
+    /// never touched cost nothing.
+    const room = 2 * 65536;
+
+    pub fn init(self: *Ports, rule: *const Rule) std.mem.Allocator.Error!void {
+        self.rule = rule;
+        if (rule.after_ms > 0) try self.resting.ensureTotalCapacityPrecise(std.heap.page_allocator, room);
+    }
+
+    /// The run is over: its table says when each port was last used.
+    pub fn deinit(self: *Ports) void {
+        for (self.resting.items) |r| sys.closeFd(r.fd);
+        self.resting.deinit(std.heap.page_allocator);
+        self.* = .{};
+    }
+
+    pub fn count(self: *const Ports) u32 {
+        return @intCast(self.resting.items.len);
+    }
+
+    /// Whether a new flow may be opened at all.
+    pub fn open(self: *const Ports, now_ms: u64) bool {
+        return now_ms >= self.rule.opens_at_ms and self.count() < self.rule.limit;
+    }
+
+    /// The flow of listener `lid` that used `fd` has ended, and every
+    /// operation that named the socket has completed, so it can be closed
+    /// here (ADR-0006). `last_ms` is when a datagram was last seen on it.
+    /// True when it now rests, false when it has rested and is closed.
+    pub fn keep(self: *Ports, fd: sys.fd_t, lid: u16, last_ms: u64, now_ms: u64) bool {
+        if (self.rule.after_ms == 0) {
+            sys.closeFd(fd);
+            return false;
+        }
+        quiet(fd);
+        // What came and was never received is a use too, made just now.
+        const last = if (heard(fd)) freshMs() else last_ms + slack_ms;
+        if (self.rule.table) |t| if (portOf(fd)) |port| t.ended(port, freshMs() -| last);
+        const due = last + self.rule.after_ms;
+        if (due <= now_ms) {
+            sys.closeFd(fd);
+            return false;
+        }
+        self.push(.{ .due_ms = due, .fd = fd, .lid = lid });
+        return true;
+    }
+
+    pub const Turn = union(enum) {
+        /// None is due.
+        idle,
+        /// One was due, but a datagram had reached it: it rests again.
+        again,
+        /// One had rested and is closed: the port a flow of this listener
+        /// used, or `none`, is anyone's.
+        freed: u16,
+    };
+
+    /// Close the socket silent the longest, if its port has rested.
+    pub fn turn(self: *Ports, now_ms: u64) Turn {
+        const r = self.resting.peek() orelse return .idle;
+        if (r.due_ms > now_ms) return .idle;
+        _ = self.resting.pop();
+        if (heard(r.fd)) {
+            if (self.rule.table) |t| if (portOf(r.fd)) |port| t.ended(port, 0);
+            self.push(.{ .due_ms = freshMs() + self.rule.after_ms, .fd = r.fd, .lid = r.lid });
+            return .again;
+        }
+        sys.closeFd(r.fd);
+        return .{ .freed = r.lid };
+    }
+
+    /// `fd` is a new flow's socket, connected to `addr` on the port the kernel
+    /// chose. Its port, once one is found that no run used within Q (0
+    /// without a table: this run's own are held); the socket is then `fd`.
+    /// Each port found too young keeps its socket, resting for what is left,
+    /// and the kernel is asked for another. Null, with `fd` -1, when none was
+    /// found in `tries`: what was turned down is not offered again, so the
+    /// flows after this one get further.
+    pub fn settle(self: *Ports, fd: *sys.fd_t, addr: sys.Addr, opts: sys.UpstreamOpts) ?u16 {
+        const t = self.rule.table orelse return 0;
+        for (0..tries) |n| {
+            if (n > 0) {
+                if (self.count() >= self.rule.limit) return null;
+                fd.* = sys.makeDatagramUpstream(addr.family, opts) catch return null;
+                sys.connectDatagram(fd.*, addr) catch break;
+            }
+            const port = portOf(fd.*) orelse break;
+            const left = t.restLeft(port, self.rule.after_ms);
+            if (left == 0) return port;
+            quiet(fd.*);
+            self.push(.{ .due_ms = freshMs() + left, .fd = fd.*, .lid = none });
+            fd.* = -1;
+        }
+        if (fd.* >= 0) sys.closeFd(fd.*);
+        fd.* = -1;
+        return null;
+    }
+
+    /// A flow is open on `port`, which `settle` returned.
+    pub fn use(self: *Ports, port: u16) void {
+        if (self.rule.table) |t| t.inUse(port);
+    }
+
+    fn push(self: *Ports, r: Resting) void {
+        // `room` cannot run out; were it to, the socket stays open, its port
+        // unusable, and nobody is served early.
+        if (self.resting.items.len < self.resting.cap) self.resting.push(std.heap.page_allocator, r) catch unreachable;
+    }
+};
+
+/// From now on `fd` keeps a datagram or two, and the kernel drops the rest.
+fn quiet(fd: sys.fd_t) void {
+    const least: i32 = 1; // raised by the kernel to its own minimum
+    _ = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.RCVBUF, @ptrCast(&least), @sizeOf(i32));
+}
+
+/// Whether a datagram waits on `fd`; whatever does is dropped unread. The
+/// smallest buffer still takes one of any size, so one that came is here.
+fn heard(fd: sys.fd_t) bool {
+    var none: [1]u8 = undefined;
+    var any = false;
+    for (0..4096) |_| {
+        const rc = linux.recvfrom(fd, &none, 0, linux.MSG.DONTWAIT | linux.MSG.TRUNC, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => any = true,
+            .AGAIN => break,
+            else => {}, // a pending error (ICMP), reported once and cleared
+        }
+    }
+    return any;
+}
+
+fn portOf(fd: sys.fd_t) ?u16 {
+    return (sys.localAddr(fd) catch return null).port;
+}
+
+// ---------------------------------------------------------------------------
+// what outlives the run
+// ---------------------------------------------------------------------------
+
+const SO_NETNS_COOKIE = 71; // Linux 5.14, asm-generic/socket.h
+const TMPFS_MAGIC = 0x01021994; // linux/magic.h
+
+/// When each UDP source port of this network namespace was last used by a
+/// run of this user, in shared memory. One table for IPv4 and IPv6: by
+/// default a port used for one is taken for the other too.
+pub const Table = extern struct {
+    magic: u64,
+    /// The namespace, by the number the kernel gives no other until it
+    /// reboots, and the boot. A file of another is started afresh.
+    netns: u64,
+    boot: [40]u8,
+    /// Uses before this are unknown (`stampNow` units).
+    unknown_until: u32,
+    _: [4096 - 60]u8,
+    ports: [65536]Stamp,
+
+    /// 0: never used. `in_use`: by a flow, of a run that lives or did.
+    /// Otherwise the moment of the last use in tenths of a second since boot,
+    /// rounded up, so that a rest read from it is never too short.
+    const Stamp = std.atomic.Value(u32);
+    const in_use = std.math.maxInt(u32);
+    const unit_ms = 100;
+    /// Its last bytes are the version of this layout, as is the file's name.
+    const the_magic: u64 = 0x7a6c_3470_6f72_7431; // "zl4port1"
+
+    fn bootMs() u64 {
+        var ts: linux.timespec = undefined;
+        _ = linux.clock_gettime(.BOOTTIME, &ts);
+        return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+    }
+
+    fn stampAt(boot_ms: u64) u32 {
+        return @intCast(@min(boot_ms / unit_ms + 1, in_use - 1));
+    }
+
+    fn inUse(t: *Table, port: u16) void {
+        t.ports[port].store(in_use, .release);
+    }
+
+    fn ended(t: *Table, port: u16, ago_ms: u64) void {
+        t.ports[port].store(stampAt(bootMs() -| ago_ms), .release);
+    }
+
+    /// How long `port`, which the kernel has just given to this run, must
+    /// still rest. One marked in use has lost its user: found now, it rests
+    /// from now, and the table says so to whoever comes next.
+    fn restLeft(t: *Table, port: u16, after_ms: u32) u64 {
+        const was = t.ports[port].load(.acquire);
+        if (was == 0) return 0;
+        const now = bootMs();
+        if (was == in_use) {
+            t.ports[port].store(stampAt(now), .release);
+            return after_ms;
+        }
+        return @min(@as(u64, was) * unit_ms + after_ms -| now, after_ms);
+    }
+
+    /// How long no flow may be opened, because an earlier run's uses are
+    /// unknown: from now if this start found that out, else what is left.
+    fn closedFor(t: *Table, after_ms: u32, unknown: bool) u64 {
+        if (unknown) t.unknown_until = stampAt(bootMs());
+        if (t.unknown_until == 0) return 0;
+        return @min(@as(u64, t.unknown_until) * unit_ms + after_ms -| bootMs(), after_ms);
+    }
+
+    const Opened = struct {
+        path: []const u8,
+        table: ?*Table = null,
+        /// Why what earlier runs did is not known.
+        why: ?[]const u8 = null,
+    };
+
+    fn no(path: []const u8, why: []const u8) Opened {
+        return .{ .path = path, .why = why };
+    }
+
+    /// The table of this user and network namespace in `dir`, made if there
+    /// is none: then no earlier run left one.
+    fn open(dir: []const u8, path: []u8) Opened {
+        var st: linux.Statx = undefined;
+        const nsrc = linux.errno(linux.statx(linux.AT.FDCWD, "/proc/self/ns/net", 0, .{ .INO = true }, &st));
+        const name = std.mem.printSentinel(path, "{s}/zl4-udp-ports-1-{d}-{d}", .{ dir, linux.geteuid(), if (nsrc == .SUCCESS) st.ino else 0 }, 0) catch
+            return no(dir, "the path is too long");
+        if (nsrc != .SUCCESS) return no(name, "the network namespace could not be identified");
+        const cookie = netnsCookie() orelse return no(name, "the network namespace could not be identified");
+        var boot: [40]u8 = @splat(0);
+        if (!bootId(&boot)) return no(name, "the boot could not be identified");
+
+        const rc = linux.openat(linux.AT.FDCWD, name.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true, .NOFOLLOW = true, .NONBLOCK = true }, 0o600);
+        if (linux.errno(rc) != .SUCCESS) return no(name, sys.errnoName(linux.errno(rc)));
+        const fd: sys.fd_t = @intCast(rc);
+        // The mapping needs no descriptor, and the lock goes with it.
+        defer sys.closeFd(fd);
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .TYPE = true, .MODE = true, .UID = true, .NLINK = true, .SIZE = true }, &st)) != .SUCCESS)
+            return no(name, "the file could not be examined");
+        if (st.mode & linux.S.IFMT != linux.S.IFREG or st.uid != linux.geteuid() or st.mode & 0o7777 != 0o600 or st.nlink != 1)
+            return no(name, "not a regular file of this user alone (mode 0600, one name); remove it");
+        // On a disk a worker's store could wait for a write.
+        var fs: [16]u64 = undefined;
+        if (linux.errno(linux.syscall2(.fstatfs, @as(u32, @bitCast(fd)), @intFromPtr(&fs))) != .SUCCESS or fs[0] != TMPFS_MAGIC)
+            return no(name, "not on tmpfs; set udp_reuse_dir to a directory that is");
+        return adopt(fd, name, cookie, boot);
+    }
+
+    /// Map the file and make it this namespace's, one run at a time.
+    fn adopt(fd: sys.fd_t, path: []const u8, cookie: u64, boot: [40]u8) Opened {
+        var waited: u32 = 0;
+        const LOCK_EX_NB = 2 | 4;
+        while (linux.errno(linux.flock(fd, LOCK_EX_NB)) != .SUCCESS) : (waited += 10) {
+            if (waited >= 1000) return no(path, "another program holds its lock");
+            sys.sleepMs(10);
+        }
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(fd, "", linux.AT.EMPTY_PATH, .{ .SIZE = true }, &st)) != .SUCCESS)
+            return no(path, "the file could not be examined");
+        const fresh = st.size == 0;
+        // All of it now: a store that tmpfs has no page for kills the process.
+        if (fresh) {
+            const e = linux.errno(linux.fallocate(fd, 0, 0, @sizeOf(Table)));
+            if (e != .SUCCESS) return no(path, sys.errnoName(e));
+        } else if (st.size != @sizeOf(Table)) return no(path, "not of the size this version writes; remove it");
+        const mem = posix.mmap(null, @sizeOf(Table), .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0) catch
+            return no(path, "it could not be mapped");
+        const t: *Table = @ptrCast(mem.ptr);
+        if (!fresh and t.magic != the_magic and t.magic != 0) {
+            posix.munmap(mem);
+            return no(path, "not written by this version; remove it");
+        }
+        if (!fresh and t.magic == the_magic and t.netns == cookie and std.mem.eql(u8, &t.boot, &boot)) return .{ .path = path, .table = t };
+        // Another namespace had the name, and is gone. Or a run died while it
+        // made the file: that run opened no flow, but one before may have.
+        const broken = !fresh and t.magic == 0;
+        t.magic = 0;
+        for (&t.ports) |*p| p.store(0, .monotonic);
+        t.netns = cookie;
+        t.boot = boot;
+        t.unknown_until = 0;
+        @atomicStore(u64, &t.magic, the_magic, .release);
+        return .{ .path = path, .table = t, .why = if (broken) "a run ended while it made the file" else null };
+    }
+
+    fn netnsCookie() ?u64 {
+        const fd = sys.socket(sys.Addr.AF_INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0) catch return null;
+        defer sys.closeFd(fd);
+        var cookie: u64 = 0;
+        var len: linux.socklen_t = @sizeOf(u64);
+        const rc = linux.getsockopt(fd, sys.SOL_SOCKET, SO_NETNS_COOKIE, @ptrCast(&cookie), &len);
+        return if (linux.errno(rc) == .SUCCESS and len == @sizeOf(u64)) cookie else null;
+    }
+
+    fn bootId(out: *[40]u8) bool {
+        const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/kernel/random/boot_id", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return false;
+        const fd: sys.fd_t = @intCast(rc);
+        defer sys.closeFd(fd);
+        const got = linux.read(fd, out, out.len);
+        return linux.errno(got) == .SUCCESS and got >= 36;
+    }
+};
+
+// ---------------------------------------------------------------------------
+// tests
+// ---------------------------------------------------------------------------
+
+const testing = std.testing;
+
+/// A backend on loopback and flow sockets connected to it.
+const Lab = struct {
+    backend: sys.fd_t,
+    addr: sys.Addr,
+
+    fn init() !Lab {
+        const fd = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = false, .reuseport = false });
+        return .{ .backend = fd, .addr = try sys.localAddr(fd) };
+    }
+
+    fn flow(lab: *const Lab) !sys.fd_t {
+        const fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+        try sys.connectDatagram(fd, lab.addr);
+        return fd;
+    }
+
+    /// The backend sends `payload` to `port`, whoever has it.
+    fn late(lab: *const Lab, port: u16, payload: []const u8) !void {
+        var to: posix.sockaddr.storage = undefined;
+        var a = try sys.Addr.parse("127.0.0.1:1");
+        a.port = port;
+        const len = a.toSockaddr(&to);
+        try testing.expectEqual(payload.len, linux.sendto(lab.backend, payload.ptr, payload.len, 0, @ptrCast(&to), len));
+    }
+
+    /// Whether another socket can have `port`.
+    fn free(port: u16) !bool {
+        const fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+        defer sys.closeFd(fd);
+        var ss: posix.sockaddr.storage = undefined;
+        const len = (sys.Addr{ .family = sys.Addr.AF_INET, .port = port }).toSockaddr(&ss);
+        return switch (linux.errno(linux.bind(fd, @ptrCast(&ss), len))) {
+            .SUCCESS => true,
+            .ADDRINUSE => false,
+            else => error.Unexpected,
+        };
+    }
+};
+
+test "an ended flow's port is nobody's until it has been silent for the distance, and a late datagram of any size starts that again" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const rule = Rule{ .after_ms = 60_000 };
+    const big: [60_000]u8 = @splat('x');
+    for ([_]?[]const u8{ null, "", "late", &big }) |stray| {
+        var ports = Ports{};
+        try ports.init(&rule);
+        defer ports.deinit();
+        const now = sys.nowMs();
+        const fd = try lab.flow();
+        const port = portOf(fd).?;
+        try testing.expect(ports.keep(fd, 3, now, now));
+        try testing.expectEqual(@as(u32, 1), ports.count());
+        try testing.expect(!try Lab.free(port));
+        try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 60_000));
+        if (stray) |payload| {
+            // Forty of them: the first is kept, whatever its size.
+            for (0..40) |_| try lab.late(port, payload);
+            try testing.expectEqual(Ports.Turn.again, ports.turn(now + 60_000 + slack_ms));
+            try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 60_000 + slack_ms));
+            try testing.expect(!try Lab.free(port));
+        }
+        try testing.expectEqual(Ports.Turn{ .freed = 3 }, ports.turn(now + 90_000));
+        try testing.expect(try Lab.free(port));
+        try testing.expectEqual(@as(u32, 0), ports.count());
+    }
+}
+
+test "a flow that was silent for the distance when it ended leaves its port at once, unless something waits on its socket" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const rule = Rule{ .after_ms = 1_000 };
+    var ports = Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    const now = sys.nowMs();
+    const idle = try lab.flow();
+    const port = portOf(idle).?;
+    try testing.expect(!ports.keep(idle, 0, now - 1_000 - slack_ms, now));
+    try testing.expect(try Lab.free(port));
+    const unheard = try lab.flow();
+    try lab.late(portOf(unheard).?, "x");
+    try testing.expect(ports.keep(unheard, 0, now - 5_000, now));
+}
+
+test "the port silent the longest is freed first, and a full worker opens no flow until one is" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const rule = Rule{ .after_ms = 10_000, .limit = 3 };
+    var ports = Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    const now = sys.nowMs();
+    for ([_]u16{ 0, 1, 2 }, [_]u64{ 1_000, 9_000, 4_000 }) |lid, silent| {
+        try testing.expect(ports.open(now));
+        try testing.expect(ports.keep(try lab.flow(), lid, now - silent, now));
+    }
+    try testing.expect(!ports.open(now));
+    try testing.expectEqual(Ports.Turn{ .freed = 1 }, ports.turn(now + 1_100));
+    try testing.expect(ports.open(now));
+    try testing.expectEqual(Ports.Turn.idle, ports.turn(now + 1_100));
+    try testing.expectEqual(Ports.Turn{ .freed = 2 }, ports.turn(now + 20_000));
+    try testing.expectEqual(Ports.Turn{ .freed = 0 }, ports.turn(now + 20_000));
+}
+
+/// A table as a start finds it: `adopt` on a file with no name.
+fn unnamed() !sys.fd_t {
+    const rc = linux.memfd_create("zl4-test", 1);
+    if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+    return @intCast(rc);
+}
+
+const boot_a: [40]u8 = @splat('a');
+
+test "a run turns down the ports an earlier one used too recently or never gave back, and takes the others at once" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const first = Table.adopt(file, "t", 7, boot_a);
+    try testing.expectEqual(@as(?[]const u8, null), first.why);
+    const t = first.table.?;
+    const rule = Rule{ .after_ms = 60_000, .table = t };
+
+    // One run ends a flow and dies with another open: no socket is left.
+    const ended = try lab.flow();
+    const killed = try lab.flow();
+    const young = portOf(ended).?;
+    const lost = portOf(killed).?;
+    {
+        var run = Ports{};
+        try run.init(&rule);
+        defer run.deinit();
+        run.use(young);
+        run.use(lost);
+        const now = sys.nowMs();
+        try testing.expect(run.keep(ended, 0, now, now));
+        sys.closeFd(killed);
+    }
+    try testing.expect(try Lab.free(young) and try Lab.free(lost));
+
+    // The next finds the file as it is.
+    const again = Table.adopt(file, "t", 7, boot_a);
+    try testing.expectEqual(@as(?[]const u8, null), again.why);
+    try testing.expectEqual(@as(u64, 0), again.table.?.closedFor(60_000, false));
+    const next_rule = Rule{ .after_ms = 60_000, .table = again.table };
+    var next = Ports{};
+    try next.init(&next_rule);
+    defer next.deinit();
+    for ([_]u16{ young, lost }, 1..) |port, n| {
+        var fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+        try sys.bind(fd, .{ .family = sys.Addr.AF_INET, .port = port }); // as if the kernel chose it
+        try sys.connectDatagram(fd, lab.addr);
+        const got = next.settle(&fd, lab.addr, .{}).?;
+        try testing.expect(got != young and got != lost);
+        try testing.expectEqual(got, portOf(fd).?);
+        try testing.expectEqual(@as(u32, @intCast(n)), next.count());
+        try testing.expect(!try Lab.free(port));
+        sys.closeFd(fd);
+    }
+    // Rested, both are free, and the table lets them go.
+    try testing.expectEqual(Ports.Turn.idle, next.turn(sys.nowMs() + 58_000));
+    try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
+    try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
+    t.ended(young, 1_000);
+    try testing.expectEqual(@as(u64, 0), t.restLeft(young, 500));
+
+    // Every port too young: a flow is turned away after a bounded search,
+    // with no socket, and what it was offered rests.
+    for (&t.ports) |*p| p.store(Table.stampAt(Table.bootMs()), .monotonic);
+    var fd = try lab.flow();
+    try testing.expectEqual(@as(?u16, null), next.settle(&fd, lab.addr, .{}));
+    try testing.expectEqual(@as(sys.fd_t, -1), fd);
+    try testing.expectEqual(@as(u32, Ports.tries), next.count());
+}
+
+test "a table is trusted only as this version wrote it for this namespace; otherwise it is started afresh, or the run waits" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const t = Table.adopt(file, "t", 7, boot_a).table.?;
+    t.inUse(5);
+    // Another namespace, or boot, that got the same name: nothing is known
+    // against its ports.
+    try testing.expectEqual(@as(u32, 0), Table.adopt(file, "t", 8, boot_a).table.?.ports[5].load(.monotonic));
+    t.inUse(5);
+    try testing.expectEqual(@as(?[]const u8, null), Table.adopt(file, "t", 8, @splat('b')).why);
+    try testing.expectEqual(@as(u32, 0), t.ports[5].load(.monotonic));
+    // A run that died making the file: known from now on, and the next start
+    // waits for what is left of that.
+    t.magic = 0;
+    const broken = Table.adopt(file, "t", 8, boot_a);
+    try testing.expect(broken.why != null);
+    try testing.expectEqual(@as(u64, 60_000), broken.table.?.closedFor(60_000, true));
+    const after = Table.adopt(file, "t", 8, boot_a);
+    try testing.expectEqual(@as(?[]const u8, null), after.why);
+    try testing.expect(after.table.?.closedFor(60_000, false) > 59_000);
+    // Not this version's: left alone.
+    t.magic = 1;
+    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a).table);
+    try testing.expectEqual(@as(u64, 1), t.magic);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.ftruncate(file, @sizeOf(Table) + 1)));
+    try testing.expectEqual(@as(?*Table, null), Table.adopt(file, "t", 8, boot_a).table);
+}
+
+test "a run without a table it can trust opens no flow for the distance, and one without UDP has no rule" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = try config.parse(testing.allocator, "workers 2\nudp_reuse_after 2s\nudp_reuse_dir /nonexistent\nlisten udp 127.0.0.1:53 { server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    const rule = begin(&cfg, 1024);
+    try testing.expectEqual(@as(?*Table, null), rule.table);
+    try testing.expectEqual(@as(u32, 256), rule.limit);
+    var ports = Ports{ .rule = &rule };
+    try testing.expect(!ports.open(sys.nowMs() + 1_900));
+    try testing.expect(ports.open(sys.nowMs() + 2_100));
+    var tcp = try config.parse(testing.allocator, "udp_reuse_after 2s\nlisten tcp 127.0.0.1:53 { server 10.0.0.1:1 }");
+    defer tcp.deinit();
+    try testing.expectEqual(Rule{}, begin(&tcp, 1024));
+}
+
+test "unset, the distance is the longest UDP idle_timeout, at least five seconds, and a minute when no flow ends by idleness" {
+    const Case = struct { text: []const u8, after: u32, rate: u64 };
+    for ([_]Case{
+        .{ .text = "listen udp :53 { server 10.0.0.1:1 }", .after = 60_000, .rate = 470 },
+        .{ .text = "listen udp :53 { idle_timeout 90s server 10.0.0.1:1 } listen udp :54 { server 10.0.0.1:1 }", .after = 90_000, .rate = 313 },
+        .{ .text = "listen udp :53 { idle_timeout 1s server 10.0.0.1:1 }", .after = 5_000, .rate = 5_646 },
+        .{ .text = "listen udp :53 { idle_timeout 0 server 10.0.0.1:1 }", .after = 60_000, .rate = 470 },
+        .{ .text = "listen udp :53 { idle_timeout 48h server 10.0.0.1:1 }", .after = max_ms, .rate = 0 },
+        // A TCP listener's idle time says nothing about UDP.
+        .{ .text = "listen udp :53 { server 10.0.0.1:1 } listen tcp :53 { idle_timeout 2h server 10.0.0.1:1 }", .after = 60_000, .rate = 470 },
+        .{ .text = "udp_reuse_after 2s listen udp :53 { server 10.0.0.1:1 }", .after = 2_000, .rate = 470 },
+        .{ .text = "udp_reuse_after 120s listen udp :53 { server 10.0.0.1:1 }", .after = 120_000, .rate = 235 },
+    }) |want| {
+        var cfg = try config.parse(testing.allocator, want.text);
+        defer cfg.deinit();
+        try testing.expectEqual(want.after, afterMs(&cfg));
+        try testing.expectEqual(want.rate, flowsPerSecond(&cfg, 28_232));
+    }
+}

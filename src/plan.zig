@@ -54,6 +54,7 @@ const health = @import("health.zig");
 const control = @import("control.zig");
 const budget = @import("budget.zig");
 const stop_deadline = @import("stop_deadline.zig");
+const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -149,6 +150,7 @@ pub const Plan = struct {
             cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.lead_ms, stop_deadline.cut_status, note,
         });
         sys.info("start: start_wait={d}ms, the longest it waits for a socket still bound to one of its endpoints to leave; an endpoint a live zl4 run claims is refused at once", .{cfg.start_wait_ms});
+        reuse.report(cfg);
     }
 
     fn reportCell(self: Plan, c: *const config.Cell, index: u16) void {
@@ -195,6 +197,8 @@ pub const Plan = struct {
                     if (c.flow_max_retiring) |m| std.mem.print(&fb, "{d}", .{m}) catch "?" else "none",
                 });
             }
+            if (c.max_resting_ports) |m|
+                sys.info("cell {s} resting ports enforced on each worker: max_resting_ports={d}; while that many source ports of its ended flows still rest (udp_reuse_after), its new flows are refused and its moves deferred (reason reuse_distance), and the other ports are left to other cells", .{ c.name, m });
             if (c.overload == .shed) self.reportBudgets(c, index);
         } else {
             sys.info("cell {s} limits: max_flows={s} min_flows={d}; requested only: a best_effort cell reserves and enforces no per-cell limit", .{ c.name, max_flows, c.min_flows });
@@ -400,6 +404,7 @@ pub const Plan = struct {
                 .max_flows = c.max_flows,
                 .max_retiring = c.max_retiring,
                 .flow_max_retiring = c.flow_max_retiring,
+                .max_resting_ports = c.max_resting_ports,
             };
             if (out.min_buffers > 0) nreserving += 1;
             if (out.track_flow) flow_limits = true;
@@ -558,7 +563,8 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     return .{ .cfg = cfg };
 }
 
-/// `stop_timeout` against `drain_timeout`, and `start_wait`; logs why not.
+/// `stop_timeout` against `drain_timeout`, `start_wait` and
+/// `udp_reuse_after`; logs why not.
 fn boundsHold(cfg: *const config.Config) bool {
     var ok = true;
     const least = @as(u64, cfg.drain_timeout_ms) + stop_room_ms;
@@ -570,6 +576,10 @@ fn boundsHold(cfg: *const config.Config) bool {
         sys.err("start_wait {d} ms is more than {d} ms: it is for a previous run's sockets, which the kernel releases within milliseconds of its exit; a longer wait would only hide that something else holds the port", .{ cfg.start_wait_ms, max_start_wait_ms });
         ok = false;
     }
+    if (cfg.udp_reuse_after_ms) |ms| if (ms < reuse.min_ms or ms > reuse.max_ms) {
+        sys.err("udp_reuse_after {d} ms is outside {d} ms to {d} ms: with none, or too little, a backend's late reply to a client that is gone reaches the client its source port went to; with more, a port is as good as used once", .{ ms, reuse.min_ms, reuse.max_ms });
+        ok = false;
+    };
     return ok;
 }
 
@@ -763,8 +773,8 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
                 sys.err("cell {s}: max_buffers, min_buffers, max_pending, max_bytes, flow_max_pending and flow_max_bytes need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
                 ok = false;
             }
-            if (c.max_retiring != null or c.flow_max_retiring != null) {
-                sys.err("cell {s}: max_retiring and flow_max_retiring need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
+            if (c.max_retiring != null or c.flow_max_retiring != null or c.max_resting_ports != null) {
+                sys.err("cell {s}: max_retiring, flow_max_retiring and max_resting_ports need `guarantee enforced`: a best_effort cell promises nothing", .{c.name});
                 ok = false;
             }
             continue;
@@ -777,8 +787,12 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             sys.err("cell {s}: guarantee enforced with min_flows {d} is not supported: a flow reserve would need a free slot on the worker the kernel's hash picks, which this build cannot keep. Enforced cells cap flows (max_flows) and reserve buffers (min_buffers)", .{ c.name, c.min_flows });
             ok = false;
         }
-        if (!asks and !listener_asks and c.max_flows == null and c.max_retiring == null and c.flow_max_retiring == null) {
-            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit, max_flows or a retiring limit", .{c.name});
+        if (!asks and !listener_asks and c.max_flows == null and c.max_retiring == null and c.flow_max_retiring == null and c.max_resting_ports == null) {
+            sys.err("cell {s}: guarantee enforced declares nothing to enforce: give it a UDP send or buffer limit, a listener limit, max_flows, a retiring limit or max_resting_ports", .{c.name});
+            ok = false;
+        }
+        if (c.max_resting_ports == 0) {
+            sys.err("cell {s}: max_resting_ports must be at least 1: an ended flow's source port rests before it is used again, so 0 would refuse every flow", .{c.name});
             ok = false;
         }
         if (c.max_retiring == 0 or c.flow_max_retiring == 0) {
@@ -1126,6 +1140,10 @@ test "a stop_timeout that would cut every full drain, and an unbounded start_wai
     try expectRefused("drain_timeout 1s\nstop_timeout 1499ms\n" ++ listen);
     try expectRefused("drain_timeout 0\nstop_timeout 0\n" ++ listen);
     try expectRefused("start_wait 10001ms\n" ++ listen);
+    // The reuse distance (#187): no reuse at once, and none beyond a day.
+    try expectRefused("udp_reuse_after 0\n" ++ listen);
+    try expectRefused("udp_reuse_after 999ms\n" ++ listen);
+    try expectRefused("udp_reuse_after 86400001ms\n" ++ listen);
     for ([_][]const u8{
         "drain_timeout 1s\nstop_timeout 1500ms\nstart_wait 10s\n" ++ listen,
         // The default leaves room whatever the drain.
@@ -1370,7 +1388,7 @@ test "retiring limits compile into the budgets the workers apply, need nothing e
     var cfg = try compileText(
         \\workers 2
         \\cell svc { guarantee enforced flow_max_retiring 1 max_retiring 4 }
-        \\cell any { guarantee enforced max_retiring 2 }
+        \\cell any { guarantee enforced max_retiring 2 max_resting_ports 3 }
         \\listen udp 127.0.0.1:53 { cell svc server 10.0.0.1:1 server 10.0.0.2:1 }
         \\listen udp 127.0.0.2:53 { cell any server 10.0.0.1:1 }
     , four_cpus);
@@ -1380,7 +1398,7 @@ test "retiring limits compile into the budgets the workers apply, need nothing e
     const b = try (Plan{ .cfg = &cfg }).budgets(arena.allocator());
     try testing.expect(b.active);
     try testing.expectEqual(budget.CellLimits{ .enforced = true, .track_flow = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 4, .flow_max_retiring = 1 }, b.cells[0]);
-    try testing.expectEqual(budget.CellLimits{ .enforced = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 2 }, b.cells[1]);
+    try testing.expectEqual(budget.CellLimits{ .enforced = true, .flow_max_pending = udp.MAX_INFLIGHT, .max_retiring = 2, .max_resting_ports = 3 }, b.cells[1]);
     // Per-flow accounts exist on each worker, and the deferral counters.
     for (b.ledgers) |*led| {
         try testing.expectEqual(@as(usize, wrk.Worker.perWorkerCap(&cfg)), led.account_of.len);
@@ -1430,6 +1448,8 @@ test "budgets outside the enforced envelope are refused before anything is bound
         "cell a { guarantee enforced max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced flow_max_retiring 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed flow_max_retiring 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { max_flows 8 max_resting_ports 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
+        "cell a { guarantee enforced max_resting_ports 0 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
     }) |text| expectRefused(text) catch |e| {
         std.debug.print("not refused:\n{s}\n", .{text});
         return e;
@@ -1501,10 +1521,10 @@ test "what a funded cell declares is acquired as held sockets that nothing else 
     try testing.expect(pool.slots[0].port != pool.slots[1].port);
     for (pool.slots) |slot| {
         try testing.expectEqual(slot.port, (try sys.localAddr(slot.fd)).port);
-        for ([_]i32{ 0, 1 }) |reuse| {
+        for ([_]i32{ 0, 1 }) |shared| {
             const other = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
             defer sys.closeFd(other);
-            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, reuse);
+            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, shared);
             try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = slot.port }));
         }
     }
