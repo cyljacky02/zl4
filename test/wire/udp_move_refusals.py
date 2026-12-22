@@ -61,7 +61,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire_verdict as wv
 from control_retirement import NR_IO_URING_ENTER, Child, Supervisor, launch
 from udp_move_transactional import (FLOW_REASONS, MOVE_REASONS, Precondition, listen_tcp, lowest_free_fd, require,
-                                    stable_sockets)
+                                    rings_for, stable_sockets)
 
 LABEL = 'TEST-ADAPTER-172-movement'
 HOST = '127.0.0.1'
@@ -234,9 +234,10 @@ class Run:
             free = min(lowest_free_fd(self.pid) for _ in range(50))
             resource.prlimit(self.pid, resource.RLIMIT_NOFILE, (free, soft[1]))
             try:
+                # Before the attempt: one that evicts first frees a descriptor.
+                require(lowest_free_fd(self.pid) >= free, 'proxy not at its descriptor limit')
                 self.send(client, token)
                 self.pump(time.monotonic() + .12)
-                require(lowest_free_fd(self.pid) >= free, 'proxy not at its descriptor limit')
             finally:
                 resource.prlimit(self.pid, resource.RLIMIT_NOFILE, soft)
             return {'soft_limit': free}
@@ -339,9 +340,7 @@ class Run:
 
     def body(self):
         self.wait_log('1/1 workers running')
-        rings = [fd for fd in Path(f'/proc/{self.pid}/fd').iterdir() if os.readlink(fd) == 'anon_inode:[io_uring]']
-        require(len(rings) == 1, f'one worker ring: {rings}')
-        self.ring = Path(f'/proc/{self.pid}/fdinfo') / rings[0].name
+        self.ring, = rings_for(self.pid, 1)
         self.fillers = [self.client() for _ in FILLERS]
         for i, (c, to) in enumerate(zip(self.fillers, FILLERS)):
             require((self.exchange(c, b'open:filler:%d' % i, to) or '?')[0] == 'D', 'filler flow')
