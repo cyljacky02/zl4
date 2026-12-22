@@ -117,12 +117,15 @@ def mixed():
         return {int(t[2].split(':')[1], 16): int(t[1].split(':')[1], 16)
                 for line in Path('/proc/net/tcp').read_text().splitlines()[1:]
                 if (t := line.split())[3] == '02'}
+    # A check of a fast peer may be under way in the very moment of a look.
+    silent = {62100, 62105} if transient else {62100}
     result['silent_before'] = pending()
     observe(peers, .12)
     got = result['pressure'] = observe(peers, 1.1)
     result['silent_after'] = pending()
-    assert set(result['silent_before']) == ({62100, 62105} if transient else {62100})
-    assert result['silent_before'] == result['silent_after']
+    before, after = ({p: v for p, v in result[k].items() if p in silent} for k in ('silent_before', 'silent_after'))
+    assert set(before) == silent
+    assert before == after
     check('unfunded waiting' if transient else 'unfunded refused',
           not got[62104] and ('62104 health check not issued: no descriptor' in log.read_text()) != transient)
     ports = set()
@@ -130,7 +133,7 @@ def mixed():
         times = [0] + [t for t, addr in got[p]] + [1100]
         ports.update(addr[1] for t, addr in got[p])
         check(f'{p} at least 7, no gap over 240ms', len(got[p]) >= 7 and max(b-a for a, b in zip(times, times[1:])) <= 240)
-    check('shared one held port', len(ports) == 1 and ports.isdisjoint(result['silent_before'].values()))
+    check('shared one held port', len(ports) == 1 and ports.isdisjoint(before.values()))
     if transient:
         other_fill.close()
     fill.close()
