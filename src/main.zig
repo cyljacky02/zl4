@@ -486,7 +486,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null, shared.groups);
     stop_deadline.arm();
 
-    sys.receipt("shutting down: connections have {d} ms to finish (drain_timeout), and the process ends within {d} ms of the stop request (stop_timeout) whatever its threads do: status 0 once all has settled, 1 for a failure named below, {d} if main has to cut the stop, signal 9 if the kernel has to", .{ cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.cut_status });
+    sys.receipt("shutting down: connections have {d} ms to finish (drain_timeout), and the process ends within {d} ms of the stop request (stop_timeout) whatever its threads do: status 0 once all has settled, 1 for a failure named below, {d} if main has to cut the stop, signal 9 if main cannot (137 as PID 1)", .{ cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.cut_status });
     owned_workers.stopAndJoin();
     aux.join();
     const completion = owned_workers.finish();

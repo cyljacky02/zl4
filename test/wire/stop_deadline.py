@@ -70,6 +70,24 @@ def ms(a, b):
     return round((b - a) / 1e6, 2)
 
 
+def child_as_pid1():
+    """Forks a child that is PID 1 of a new PID namespace and holds no
+    capability after its exec. Needs CAP_SYS_ADMIN (stop_deadline.sh)."""
+    mine = os.open('/proc/self/ns/pid', os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if libc.unshare(0x20000000) != 0:  # CLONE_NEWPID: for children only
+            raise OSError(ctypes.get_errno(), 'unshare')
+        pid = os.fork()
+        if pid == 0:
+            if libc.prctl(47, 4, 0, 0, 0) != 0:  # PR_CAP_AMBIENT_CLEAR_ALL
+                os._exit(126)
+        elif libc.setns(mine, 0x20000000) != 0:
+            raise OSError(ctypes.get_errno(), 'setns')
+        return pid
+    finally:
+        os.close(mine)
+
+
 def ready(fd):
     """Until `fd` is readable. poll, not select: release_lag has many."""
     p = select.poll()
@@ -327,11 +345,11 @@ def ask(kind, port, timeout=0.02):
 # ---------------------------------------------------------------------------
 
 class Zl4:
-    def __init__(self, root, tag, cfg, notify=(), rule=lambda z, name, tid: None, inherit=None, stderr=None):
+    def __init__(self, root, tag, cfg, notify=(), rule=lambda z, name, tid: None, inherit=None, stderr=None, fork=os.fork):
         self.log = Path(root) / f'{tag}.log'
         mine, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         self.launched = now()
-        self.pid = os.fork()
+        self.pid = fork()
         if self.pid == 0:
             try:
                 out = os.open(self.log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -545,9 +563,9 @@ class Round:
         self.t0 = now()
         os.kill(z.pid, signal.SIGTERM)
 
-    def ended(self, z, how, t0=None, waiting=None):
+    def ended(self, z, how, t0=None, waiting=None, killed='signal 9'):
         """Waits for the end and judges it: 'clean' (0), 'failed' (1), 'cut'
-        (3, main) or 'killed' (signal 9, the kernel's timer)."""
+        (3, main) or 'killed' (signal 9, the kernel's timer; `killed` as PID 1)."""
         t0 = t0 or self.t0
         st = z.wait(self.stop_ms / 1000 + 3)
         took = ms(t0, z.t_exit) if st is not None else None
@@ -557,7 +575,7 @@ class Round:
         if st is None:
             z.kill()
             self.seen['killed_by_driver'] = True
-        early, want, words = self.stop_ms - LEAD_MS, dict(clean=0, failed=1, cut=CUT_STATUS, killed='signal 9')[how], 'stop cut at its deadline'
+        early, want, words = self.stop_ms - LEAD_MS, dict(clean=0, failed=1, cut=CUT_STATUS, killed=killed)[how], 'stop cut at its deadline'
         self.check('status', st == want, dict(got=st, want=want))
         if how in ('clean', 'failed'):
             self.check('settled before main would have cut it', took is not None and took < early, took)
@@ -894,6 +912,42 @@ def main_stopped(r):
     Stopped(z, z.pid)
     r.term(z)
     r.ended(z, 'killed')
+    r.successor(z)
+
+
+@case(3)
+def pid1_main_stopped(r):
+    """zl4 is PID 1 of a PID namespace, as in a container, and main is
+    stopped: the kernel gives such a process no SIGKILL of its own, and it
+    ends at its deadline all the same, with SIGKILL's status. A SIGALRM from
+    elsewhere is nothing to it, as without a handler, and costs it nothing."""
+    r.config()
+    z = r.serving(fork=child_as_pid1)
+    inner = re.search(r'^NSpid:.*\t(\d+)$', Path(f'/proc/{z.pid}/status').read_text(), re.M)
+    r.check('it is PID 1', inner is not None and inner[1] == '1', inner and inner[0])
+    os.kill(z.pid, signal.SIGALRM)
+    time.sleep(0.05)
+    r.check('it serves on after a SIGALRM', z.t_exit is None and all(first_replies(z).values()))
+    Stopped(z, z.pid)
+    r.term(z)
+    r.ended(z, 'killed', killed=137)
+    r.successor(z)
+
+
+@case(2)
+def pid1_cut_and_clean(r):
+    """As PID 1, a stop with a worker stopped is cut by main, and one that
+    settles is clean, as anywhere else."""
+    r.config()
+    if r.i % 2:
+        z = r.serving(fork=child_as_pid1)
+        Stopped(z, z.threads('enter', 2)[0])
+        r.term(z)
+        r.ended(z, 'cut', waiting='worker ')
+    else:
+        z = r.serving(fork=child_as_pid1)
+        r.term(z)
+        r.ended(z, 'clean')
     r.successor(z)
 
 

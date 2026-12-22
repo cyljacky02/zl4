@@ -264,7 +264,7 @@ SUITES = {
         client_io_reply''', driver='stats_endpoint.py'),
     'stop_deadline': runner('stop_deadline.sh', '''health_groups stop_during_polling silent_metrics idle_workers
         mixed_flows forced_close refused_submission withheld_submission delayed_completion worker_stopped
-        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped main_stopped_later
+        cut_not_postponed default_deadline worker_asleep main_stopped main_and_worker_stopped pid1_main_stopped pid1_cut_and_clean main_stopped_later
         main_asleep main_cannot_poll health_thread_stopped stats_thread_stopped blocked_replies
         blocked_and_stopped ring_failure staged_worker_never_ready staged_one_of_two staged_settles
         staged_stop_taken timers_refused borrowed_clean borrowed_cut cut_with_stalled_log other_signals restart_time

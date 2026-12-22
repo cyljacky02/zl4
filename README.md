@@ -1147,6 +1147,13 @@ request, once: a later signal neither shortens nor extends the stop.
   if that, and the policy socket path stays: the next start refuses it until
   someone removes it. The same status is what an operator's `kill -9` or the
   OOM killer leaves.
+  As PID 1 of its PID namespace, a container's entry point, zl4 cannot be
+  killed from inside: the kernel drops the signal. The timer then sends one
+  that any zl4 thread can take, and that thread exits with status 137. This
+  covers less than `SIGKILL`: it needs one thread that can run, so with every
+  thread stopped or asleep in the kernel the process stays until the container
+  runtime kills it from outside. Under an init (`docker run --init`) zl4 is
+  not PID 1 and has the full bound.
 
 The end of the process is not proof of a delivery or of a free port (see
 `start_wait` in *Build*). Nor can anything inside a process bound every stop:
@@ -1226,7 +1233,7 @@ main never reads it; another thread sees it, and the run serves on until
 | 1 | The start was refused (kernel, io_uring policy, endpoint claim, a socket still bound after `start_wait`, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
 | 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
 | 3 | A stop had not settled 250 ms before `stop_timeout` and main cut it; the log's `stop cut at its deadline` line says what it waited for and what was held. | treat the stop as failed: work was cut. A new start needs nothing cleaned up |
-| signal 9 (137) | Not zl4's own exit. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
+| signal 9 (137) | Not zl4's own exit, except 137 as PID 1 of a container. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
 
 Status 0 after a stop means everything settled: every connection finished or
 was closed at `drain_timeout`, which the log counts (`drain deadline reached,
