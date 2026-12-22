@@ -265,8 +265,11 @@ def scrape():
 
 
 def series_check(when, series):
-    """Exactly the documented health series for the configured servers."""
+    """Exactly the documented health series for the configured servers; the
+    series judged are kept in RUN_DIR."""
     lst = f'tcp/{ADDR}:{LISTEN}'
+    if os.environ.get('RUN_DIR'):
+        Path(os.environ['RUN_DIR'], f'{SCENARIO}-{ORDER}.series-{when.replace(" ", "_")}.json').write_text(json.dumps(series))
     problems = hj.series_problems(series, [(lst, [(addr(k), addr(k)) for k in ORDER])])
     check(f'series: exactly the documented set for {len(ORDER)} configured servers, {when}', not problems,
           problems or sum(1 for n, lab, _ in series if hj.is_health_series(n, lab)))
