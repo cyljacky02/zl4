@@ -1245,7 +1245,8 @@ refused with status 1 and an `[error]` line that names the facility and the
 errno:
 
 - the stop signals (`signalfd`, and the poll that waits for them) and the
-  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`);
+  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`,
+  `rt_sigpending`, `tgkill`);
 - `stats`: its socket and the memory for the largest document it can render,
   had before any worker is staged. A taken, privileged or absent address
   refuses the start; it is never "stats endpoint disabled". Then a test of

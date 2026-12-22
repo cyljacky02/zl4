@@ -110,7 +110,13 @@ pub fn prepare(timeout_ms: u64, counters: []const metrics.Stats) Error!void {
     // Signal 0 is sent to nobody: `onStop` passes a stop to main with this
     // call, and refused, the run would never drain.
     try require("tgkill", linux.tgkill(linux.getpid(), main_tid, @fromBackingInt(0)));
+    // `look` asks this while no other thread may be able to see a stop.
+    try require("rt_sigpending", sigpending(&set));
     stop_ms = timeout_ms;
+}
+
+fn sigpending(set: *linux.sigset_t) usize {
+    return linux.syscall2(.rt_sigpending, @intFromPtr(set), linux.NSIG / 8);
 }
 
 fn create(which: usize, event: Event) Error!void {
@@ -123,7 +129,7 @@ fn create(which: usize, event: Event) Error!void {
 fn require(comptime what: []const u8, rc: usize) Error!void {
     const e = linux.errno(rc);
     if (e == .SUCCESS) return;
-    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction, rt_sigprocmask and tgkill; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
+    sys.err("the stop deadline (stop_timeout) could not be prepared: {s} answered {s} (errno {d}); a stop could not be bounded, so the start is refused. Under a seccomp profile, allow timer_create, timer_settime, rt_sigaction, rt_sigprocmask, rt_sigpending and tgkill; EAGAIN from timer_create is RLIMIT_SIGPENDING", .{ what, sys.errnoName(e), @backingInt(e) });
     return error.StopDeadlineUnavailable;
 }
 
@@ -164,7 +170,7 @@ pub fn request(stop: *std.atomic.Value(bool)) void {
 pub fn look() void {
     if (stop_ms == 0) return;
     var set = linux.sigemptyset();
-    if (linux.errno(linux.syscall2(.rt_sigpending, @intFromPtr(&set), linux.NSIG / 8)) != .SUCCESS) return;
+    if (linux.errno(sigpending(&set)) != .SUCCESS) return;
     for (stops) |s| if (linux.sigismember(&set, s)) return arm();
 }
 

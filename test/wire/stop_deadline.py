@@ -82,8 +82,8 @@ def ready(fd):
 # ---------------------------------------------------------------------------
 
 AUDIT, NR = {
-    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110, tgkill=131)),  # ppoll: aarch64 has no poll
-    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223, tgkill=234)),
+    'aarch64': (0xC00000B7, dict(seccomp=277, poll=73, timer_create=107, timer_settime=110, tgkill=131, rt_sigpending=136)),  # ppoll: aarch64 has no poll
+    'x86_64': (0xC000003E, dict(seccomp=317, poll=7, timer_create=222, timer_settime=223, tgkill=234, rt_sigpending=127)),
 }.get(platform.machine(), (0, {}))
 NR.update(setup=425, enter=426)
 
@@ -1148,8 +1148,9 @@ def staged_stop_taken(r):
 @case(1)
 def timers_refused(r):
     """A host that refuses a call the deadline needs refuses the start: a run
-    whose stop cannot be bounded, or not be passed on to main, never serves."""
-    for call in ('timer_create', 'timer_settime', 'tgkill'):
+    whose stop cannot be bounded, seen while staged, or passed on to main,
+    never serves."""
+    for call in ('timer_create', 'timer_settime', 'tgkill', 'rt_sigpending'):
         r.config()
         z = r.start(tag=call, notify=(call,), rule=lambda z, name, tid: errno.EPERM)
         st = z.wait(5)
