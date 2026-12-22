@@ -21,7 +21,10 @@ a row is seen. The 2026-12-21 record and its verdict stay as they are.
   files, unchanged; the verifier compares them with the v3 manifest. Rows
   therefore still say `driver_version: v3`.
 - Each lane has its own verdict. Rows of two kernels are never pooled.
-- `udp_matched_cost_build_v4.sh` makes the binaries and the manifest.
+- `udp_matched_cost_build_v4.sh` makes the binaries and the manifest. The
+  detach and mutant patches are the frozen files. They are applied with one
+  line of context, because the source around them has moved, and the build
+  stops unless the lines that changed are exactly the patch's.
 - `udp_matched_cost_verify_v4.py` runs the v3 verifier's rule code. It
   requires that the manifest was committed exactly once, is unchanged, and was
   committed before the first counted row started. The manifest's commit must
@@ -86,6 +89,16 @@ default changes in any case.
   waits for an exit. A stop that needs all of it exits with a failure status
   or is killed, and both fail `exit`.
 - **Disk stop rule**: unchanged, 1,000,000 KiB free on `/`.
+
+## A difference between the guests
+
+Added after the uncounted smoke rows on `647c3da9`; it changes no rule. The
+6.12.115 guest has `rmem_max` and `wmem_max` 212,992, where the 6.18.68 guest
+has 4,194,304, as `wmem_max` was on 2026-12-21. The kernel therefore caps the
+4 MiB buffers that the driver asks for on its own clients and backends. No
+arm's `sndbuf` reaches that limit. A datagram lost to a full client buffer is
+counted as a receive error, as before; the smoke row had none. No setting is
+changed, and the lanes are not compared with each other.
 
 ## Not claimed
 

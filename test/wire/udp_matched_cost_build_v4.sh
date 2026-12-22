@@ -18,18 +18,23 @@ out=$(cd "$out" && pwd)
 cd "$out"
 [ ! -e manifest.txt ] || { echo "manifest.txt is there: builds kept" >&2; exit 0; }
 sha() { sha256sum "$1" | cut -d' ' -f1; }
+changes() { grep -E '^[-+]' | grep -vE '^(---|[+]{3}) '; }  # the lines a diff takes and gives, without context
 
 build() {  # build NAME [PATCH]: one private Zig cache for the three
-  local src=$out/src-$1 before
+  local src=$out/src-$1
   rm -rf "$src"
   mkdir "$src"
   tar -xzf "$tarball" -C "$src"
   if [ -n "${2:-}" ]; then
-    before=$(sha "$src/src/udp.zig")
-    # Not in a repository: git would silently skip a patch above its own root.
-    GIT_CEILING_DIRECTORIES=$out git -C "$src" apply --verbose "$2" > "patch-$1.log" 2>&1 ||
+    cp "$src/src/udp.zig" udp.zig.before
+    # The patches are frozen and the source around them is not: one line of
+    # context is enough, if what changed is then exactly the patch's lines.
+    # Outside any repository, or git would silently skip the patch.
+    GIT_CEILING_DIRECTORIES=$out git -C "$src" apply -C1 --verbose "$2" > "patch-$1.log" 2>&1 ||
       { echo "STOP patch $1" >&2; exit 2; }
-    [ "$(sha "$src/src/udp.zig")" != "$before" ] || { echo "STOP patch $1 changed nothing" >&2; exit 2; }
+    cmp <(git diff --no-index --no-color udp.zig.before "$src/src/udp.zig" | changes) <(changes < "$2") >&2 ||
+      { echo "STOP patch $1 did not change its own lines only" >&2; exit 2; }
+    rm udp.zig.before
   fi
   (cd "$src" && ZIG_GLOBAL_CACHE_DIR="$out/gcache" timeout 1200 "$zig" build -j1 --release \
     -Dcommit="$commit${2:+-detach-$1}") > "build-$1.log" 2>&1 || { echo "STOP build $1" >&2; exit 2; }
