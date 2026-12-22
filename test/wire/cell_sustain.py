@@ -436,7 +436,9 @@ class Plan:
         self.quiet_udp, self.quiet_tcp = udp(), socket.create_server((host, 0))
         self.backends = [udp() for _ in range(self.busy)]
         self.stuck = socket.create_server((host, 0))
-        text = f'workers 1\naffinity off\nstats {host}:{stats}\ntick 100ms\ndrain_timeout 3s\n'
+        # A port rests for a second, not the default minute (#187): a datagram for
+        # a flow that has ended waits unread that long, and is no backlog.
+        text = f'workers 1\naffinity off\nstats {host}:{stats}\ntick 100ms\ndrain_timeout 3s\nudp_reuse_after 1s\n'
         if self.g['size']:
             text += f'buffers {self.count}\nbuffer_size {self.g["size"]}\n'
         if on and self.busy:

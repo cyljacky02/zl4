@@ -40,7 +40,10 @@ shares it. One row is a geometry and a load:
 Everything else is the same in both. The busy cell has `max_buffers 112`,
 #184's `D`, and its listeners `sndbuf 1`. The busy flows' clients are behind
 one path shaped to 1,024 kbit/s, of which 112 datagrams are about a second.
-Each busy listener has 128 flows.
+Each busy listener has 128 flows. `udp_reuse_after` is its least, 1 s, not the
+default: the socket of an ended flow is held until its port has rested (#187),
+with a datagram that came too late unread in it, and the backlog bound is about
+what is still to be served.
 
 | Load | What is added to the quiet services |
 | --- | --- |
