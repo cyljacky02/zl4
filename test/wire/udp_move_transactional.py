@@ -130,7 +130,7 @@ def listen_tcp(addr):
     return s
 
 
-def rings_for(pid):
+def rings_for(pid, workers=2):
     root = Path(f'/proc/{pid}')
     rings = []
     for fd in (root/'fd').iterdir():
@@ -139,7 +139,7 @@ def rings_for(pid):
                 rings.append(root/'fdinfo'/fd.name)
         except FileNotFoundError:  # a concurrent health check ended
             continue
-    require(len(rings) == 2, f'expected two worker rings: {rings}')
+    require(len(rings) == workers, f'expected {workers} worker rings: {rings}')
     return sorted(rings)
 
 
