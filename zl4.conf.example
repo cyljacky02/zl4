@@ -114,6 +114,12 @@ log            info          # err | warn | info | debug
 #     protect    control
 #     min_checks 2
 # }
+#
+# A cell can also hold what replacing a UDP binding takes (#173): `min_moves
+# N` with `protect recovery` holds, on each worker, N session slots with a
+# guarded socket per address family of the cell's servers. This build moves
+# no flow (`recovery pinned` is the only policy), so nothing uses them yet.
+# See "Recovery capacity for replacements" in the README.
 
 # ---------------------------------------------------------------------------
 # TCP service
