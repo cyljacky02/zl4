@@ -438,9 +438,9 @@ def case_valid(root):
     return obs, checks
 
 
-def with_retry(root, name, bad, words, retry_text=None, **kw):
+def with_retry(root, name, bad, words, retry_text=None, retry_trace_poll=False, **kw):
     obs, checks, _ = refused(root, name, bad, words, **kw)
-    again = serves(root, name + '-retry', retry_text or conf())
+    again = serves(root, name + '-retry', retry_text or conf(), trace_poll=retry_trace_poll)
     checks.update({f'retry_{k}': v for k, v in served(again).items()})
     return dict(refused=obs, retry=again), checks
 
@@ -906,8 +906,9 @@ def stop_signal_polls(trace):
     """The main thread's two-descriptor polls whose first descriptor is its
     signalfd (the wait's shape, and #177's start-up probe of it), in order:
     the second descriptor, whether the other arguments are the wait's, and
-    the result; and the one-descriptor polls of any thread that
-    returned an error."""
+    the result (a call the kernel restarted, after ERESTARTNOHAND, shows the
+    time that was left, and is the same call); and the one-descriptor polls
+    of any thread that returned an error."""
     cs, _ = calls(trace)
     sfd = main = None
     for _, tid, n, text in cs:
@@ -923,7 +924,8 @@ def stop_signal_polls(trace):
         res = res.group(1) if res else None
         if re.match(rf'{POLL}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd=-?\d+[^\]]*\], 2, ', text) and tid == main:
             two.append(dict(second=int(re.search(r', \{fd=(-?\d+)', text).group(1)), result=res,
-                            wait_args=re.search(rf'\], {WAIT_ARGS[POLL]}', text) is not None))
+                            wait_args=re.search(rf'\], {WAIT_ARGS[POLL]}', text) is not None
+                            or bool(two) and (two[-1]['result'] or '').startswith('? ERESTARTNOHAND')))
         elif re.search(r'\], 1, ', text) and res and res.startswith('-1 E'):
             one_refused.append(text[:120])
     waits = [c for c in two if c['second'] != NEVER_OPEN]
@@ -950,7 +952,7 @@ def case_signals_wait_refused(root):
     need_poll()
     install = seccomp_arg('poll', RET_ERRNO | EPERM, arg=1, value=2)
     out, checks = with_retry(root, 'signals_wait_refused', conf(health=False), ['signalfd', 'poll', 'PERM'],
-                             retry_text=conf(health=False), preexec_fn=install, trace_poll=True)
+                             retry_text=conf(health=False), retry_trace_poll=True, preexec_fn=install, trace_poll=True)
     p = stop_signal_polls(Path(out['refused']['trace_file']).read_text())
     out['refused']['stop_signal_polls'] = p
     checks['probe_refused_in_trace'] = (p['two_fd_n'] == 1 and len(p['probes']) == 1 and p['same_args']
