@@ -10,7 +10,7 @@
 #   build     product and adapter binaries
 #   move      udp_move_transactional.sh --wildcard on the adapter, three orders
 #   pinned    the pinned control on the product
-#   refusals  udp_move_refusals.sh on the adapter, every case
+#   refusals  udp_move_refusals.sh on the adapter, every case, three rounds
 #   product   udp_move_refusals.sh on the product: must be refused as unlabelled
 #   mutant:NAME[:CASE,...]  one mutant built, and the named refusal cases
 #   retirement  control_retirement.sh on the product, one round
@@ -59,7 +59,8 @@ for phase in "$@"; do
     build) build product; build adapter ;;
     move) rows move.jsonl udp_move_transactional.sh zl4-adapter --wildcard full-first nonfull-first connect-failure ;;
     pinned) rows pinned.jsonl udp_move_transactional.sh zl4-product --wildcard --pinned ;;
-    refusals) rows refusals.jsonl udp_move_refusals.sh zl4-adapter ;;
+    refusals) c="socket memory descriptors submission pending"
+      rows refusals.jsonl udp_move_refusals.sh zl4-adapter $c $c $c ;;
     product) rows product-refused.jsonl udp_move_refusals.sh zl4-product socket ;;
     mutant:*)
       IFS=: read -r _ name cases <<< "$phase"

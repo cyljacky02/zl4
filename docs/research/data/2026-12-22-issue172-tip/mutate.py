@@ -14,7 +14,7 @@ CALL = "            found = replaceSession(w, old, len) catch |e| return reject(
 MUT = {
     # A refused move's flow credit is never given back, or is given back twice.
     'leak-claim': [(CLAIM, "")],
-    'release-twice': [(CLAIM, "    errdefer if (claim == .charged) {\n        budgets.releaseFlow(lid);\n        budgets.releaseFlow(lid);\n    }")],
+    'release-twice': [(CLAIM, "    errdefer if (claim == .charged) {\n        budgets.releaseFlow(lid);\n        budgets.releaseFlow(lid);\n    };")],
     # Its session slot is never given back.
     'leak-slot': [("    errdefer w.sessions.free(si);", "")],
     # No room for the replacement's submissions is asked for.
@@ -28,7 +28,7 @@ MUT = {
                 "    if (ud.op == .udp_send_up and s.state == .closing and bid != NILB) if (lookup(w, s.lid, s.key, &s.from)) |ni| {\n"
                 "        const off = payloadOffset(w.listeners[s.lid].reach);\n"
                 "        _ = linux.sendto(w.sessions.at(ni).fd_up, w.br.data(bid)[off..].ptr, expected, 0, null, 0);\n"
-                "    }\n    // An empty reply was sent without one (`reply`).\n")],
+                "    };\n    // An empty reply was sent without one (`reply`).\n")],
     # The trigger goes to the new binding twice.
     'send-twice': [("    s.inflight += 1;\n    s.last_ms = w.now;\n    w.stats.udp_packets_up.inc();",
                     "    if (len == 10 and s.backend == 1) _ = linux.sendto(s.fd_up, w.br.data(bid)[payload_off..].ptr, len, 0, null, 0);\n"
