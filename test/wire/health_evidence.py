@@ -74,6 +74,7 @@ TICK = 50  # the checker's longest sleep, ms: how late it can log staleness
 # that must then fail.
 FAULTS = {
     'fall_1': 'health_fall 1 configured, 2 expected: both `fall:` thresholds',
+    'fall_3': 'health_fall 3 configured, 2 expected: both `fall:` thresholds',
     'rise_1': 'health_rise 1 configured, 2 expected: the `rise:` and `recovery:` thresholds',
     'interval_275': 'health_interval 275 ms configured, so a 650 ms bound where 600 is expected: `stale:` for C',
     'b_unheld': "B's source ports are released as the window opens: B's turns are not all unknown",
@@ -378,7 +379,7 @@ def exchange(i, tag):
 def config(extra=''):
     servers = ''.join(f' server {addr(k)}\n' for k in ORDER)
     interval = 275 if FAULT == 'interval_275' else INTERVAL
-    fall, rise = 1 if FAULT == 'fall_1' else FALL, 1 if FAULT == 'rise_1' else RISE
+    fall, rise = {'fall_1': 1, 'fall_3': 3}.get(FAULT, FALL), 1 if FAULT == 'rise_1' else RISE
     return f'''workers 1
 affinity off
 max_conns 512
