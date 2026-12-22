@@ -16,8 +16,10 @@ first):
           queue drops the SYN) and 80 responsive, including the 257th; a quiet
           listener with one responsive backend and a short interval. Every
           responsive backend must be probed within the declared bound on every
-          sweep, the quiet listener must keep its cadence, and a settled probe
-          must be released at once.
+          sweep, and so must every silent one, each by its own listening
+          socket's count of dropped SYNs (no total over them can hide one
+          that is starved); the quiet listener must keep its cadence, and a
+          settled probe must be released at once.
   scarce  one listener, three silent and three responsive backends, and one
           free descriptor (RLIMIT_NOFILE lowered on the running process). No
           backend may be starved by its position; turns that run late are
@@ -39,6 +41,12 @@ first):
           at once, with no probe started after zl4 says it is shutting down.
           Without the quiet listener nothing else is due to wake the checker.
 
+The rules on the silent backends' turns are in health_judge.py, whose
+--selftest shows each of them failing. FAULT=starve_one is a negative control
+(`many` only): zl4 is configured with a spare silent backend in place of the
+last silent one, so that one never gets a turn while the total of dropped
+SYNs is unchanged; the row must fail, on both `turns: every silent` checks.
+
 Prints one JSON row and exits 1 if any check failed. A missing metric, a
 timeout or an unexpected exit is a failed check, never a skip.
 """
@@ -58,6 +66,10 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import health_judge as hj  # noqa: E402  the rules, shown to fail offline
+import wire_verdict as wv  # noqa: E402  strict /metrics
+
 if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
         os.readlink('/proc/self/ns/net') != os.environ.get('ISOLATED_NET'):
     raise SystemExit('nonroot isolated loopback required')
@@ -70,6 +82,8 @@ SERVERS = sys.argv[3] if len(sys.argv) > 3 else 'fwd'
 LISTENERS = sys.argv[4] if len(sys.argv) > 4 else 'BQ'
 assert SCENARIO in ('many', 'scarce', 'stop', 'late', 'cutoff', 'paused', 'greeting') and SERVERS in ('fwd', 'rev') and LISTENERS in ('BQ', 'QB', 'B')
 assert LISTENERS != 'B' or SCENARIO == 'stop'
+FAULT = os.environ.get('FAULT') or None
+assert FAULT is None or (FAULT, SCENARIO) == ('starve_one', 'many'), FAULT
 ADDR = '127.0.0.1'
 BUSY, QUIET, STATS = 61000, 61001, 61004
 BASE, QPORT, FILL = 50000, 51000, 20000
@@ -160,7 +174,9 @@ class Responsive:
 class Silent:
     """A listener whose accept queue is full, so the kernel drops every SYN:
     a probe towards it waits for its whole timeout. The verifying connect
-    proves the drop and is closed again, so no harness SYN is retransmitted."""
+    proves the drop and is closed again, so no harness SYN is retransmitted.
+    `turns` is when each later SYN was seen dropped, by this socket's own
+    count: this backend's receipts."""
 
     def __init__(self, port):
         self.port = port
@@ -171,6 +187,7 @@ class Silent:
         self.filler = explicit_client()
         self.filler.connect_ex((ADDR, port))
         self.verifier = None
+        self.seen, self.turns = None, []
 
     def start_verify(self):
         self.verifier = explicit_client()
@@ -182,7 +199,17 @@ class Silent:
         connected = v.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0 and _peer(v)
         linger0(v)
         v.close()
+        self.seen = self.syns()
         return _peer(self.filler) and not connected
+
+    def syns(self):
+        return hj.listener_drops(self.lsock)
+
+    def look(self):
+        """Dates the SYNs dropped since the last look."""
+        n = self.syns()
+        self.turns += [now()] * (n - self.seen)
+        self.seen = n
 
     def close(self):
         linger0(self.filler)
@@ -238,21 +265,30 @@ def listen_drops():
 
 
 def scrape():
+    """Every series on /metrics as (name, labels, value), read strictly: an
+    incomplete answer, a malformed line or a repeated series raises."""
     with socket.create_connection((ADDR, STATS), 2) as c:
         c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         c.settimeout(2)
-        body = b''
+        raw = b''
         while True:
             d = c.recv(1 << 20)
             if not d:
                 break
-            body += d
-    out = []
-    for s in body.decode().split('\r\n\r\n', 1)[-1].splitlines():
-        m = re.match(r'^(zl4_\w+)(?:\{(.*)\})? (-?\d+)$', s)
-        if m:
-            out.append((m.group(1), dict(re.findall(r'(\w+)="([^"]*)"', m.group(2) or '')), int(m.group(3))))
-    return out
+            raw += d
+    return [(name, dict(labels), int(v)) for (name, labels), v in wv.samples(wv.document(raw)).items()]
+
+
+def look_at(silent):
+    """While waiting: every silent backend's receipts, about every 20 ms."""
+    state = {'t': 0}
+
+    def look():
+        if now() - state['t'] > .02:
+            state['t'] = now()
+            for p in silent.values():
+                p.look()
+    return look
 
 
 def series(m, name, listener, server=None, **want):
@@ -344,15 +380,21 @@ def scenario_many():
     B_INT, B_TO, Q_INT, Q_TO = 1000, 700, 200, 100
     peers = make_peers(kinds, BASE)
     q = Responsive(QPORT)
-    verify_silent(peers)
-    blocks = {'B': listener_block(BUSY, [p.port for p in peers], B_INT, B_TO),
+    ports = [p.port for p in peers]
+    spare = []
+    if FAULT == 'starve_one':
+        spare = [Silent(BASE + len(kinds))]
+        ports[max(i for i, k in enumerate(kinds) if k == 'S')] = spare[0].port
+    verify_silent(peers + spare)
+    silent = {i: p for i, p in enumerate(peers) if isinstance(p, Silent)}
+    blocks = {'B': listener_block(BUSY, ports, B_INT, B_TO),
               'Q': listener_block(QUIET, [QPORT], Q_INT, Q_TO)}
     proc = launch(config([blocks[k] for k in LISTENERS]))
     bound = declared_bound(len(kinds) + 1, 2, max(B_TO, Q_TO))
     drops0 = listen_drops()
     t0 = started()
     W = 4.5
-    run_for(W)
+    run_for(W, look_at(silent))
     t1 = now()
     drops = listen_drops() - drops0
     resp = [(i, p) for i, p in enumerate(peers) if isinstance(p, Responsive)]
@@ -385,7 +427,22 @@ def scenario_many():
           {'busy_max_ms': max(held, default=None), 'quiet_max_ms': max(qheld, default=None)})
     n_silent = kinds.count('S')
     check(f'kernel witness: at least one SYN per silent backend dropped ({n_silent})', drops >= n_silent, drops)
+    limit_first = bound + slack * 1000
+    starved = hj.turn_problems({i: p.turns for i, p in silent.items()}, t0, t1, limit_first, limit)
+    counts = sorted(len(p.turns) for p in silent.values())
+    check(f'turns: every silent busy backend probed within the declared bound ({bound} ms) and on every sweep (its own dropped SYNs)',
+          not starved, {'starved': dict(list(starved.items())[:10]), 'n_starved': len(starved)} if starved else
+          {'backends': len(silent), 'syns_each': [counts[0], counts[-1]],
+           'last_first_turn_ms': max(round((min(p.turns) - t0) * 1000) for p in silent.values())})
+    before = {i: p.syns() for i, p in silent.items()}
     m = scrape()
+    after = {i: p.syns() for i, p in silent.items()}
+    # Less the verifying connect's own SYN.
+    before, after = ({i: n - 1 for i, n in d.items()} for d in (before, after))
+    sfails = {i: series(m, 'zl4_health_checks', BUSY, i, outcome='fail') for i in silent}
+    off = hj.fail_count_problems(sfails, before, after)
+    check('turns: every silent busy backend\'s fail count matches the SYNs its own listener dropped, at least one each',
+          not off, dict(list(off.items())[:10]) or {'fails_each': [min(sfails.values()), max(sfails.values())]})
     fails = {i: series(m, 'zl4_health_checks', BUSY, i, outcome='fail') for i, _ in resp}
     passes = {i: series(m, 'zl4_health_checks', BUSY, i, outcome='pass') for i, _ in resp}
     check('metrics: responsive backends only pass, and at least the probes their peers saw',
@@ -446,6 +503,11 @@ def scenario_scarce():
     # settle; measure only once every one of them has (interval + timeout).
     run_for((INT + TO + 100) / 1000)
     base = {i: len(p.probes) for i, p in enumerate(peers) if isinstance(p, Responsive)}
+    silent = {i: p for i, p in enumerate(peers) if isinstance(p, Silent)}
+    look = look_at(silent)
+    for p in silent.values():
+        p.look()
+        p.turns.clear()
     ts = now()
     W = 4.0
     nfd_max = [0]
@@ -454,6 +516,7 @@ def scenario_scarce():
         if now() - state['t'] > .005:
             state['t'] = now()
             nfd_max[0] = max(nfd_max[0], len(os.listdir(f'/proc/{proc.pid}/fd')))
+        look()
     run_for(W, sample)
     te = now()
     check('precondition: one descriptor free for probes (sampled table never above persistent + 1)',
@@ -464,6 +527,9 @@ def scenario_scarce():
           all(v >= 3 for v in got.values()), got)
     worst = {i: round(gaps([a for a, _ in p.probes], ts, te) * 1000) for i, p in resp.items()}
     check('rotation: no responsive backend waits more than 1.2 s for a probe', max(worst.values()) <= 1200, worst)
+    starved = hj.turn_problems({i: p.turns for i, p in silent.items()}, ts, te, 1200, 1200)
+    check('rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)', not starved,
+          starved or {i: len(p.turns) for i, p in silent.items()})
     check('no invented result: no responsive backend logged DOWN',
           not any(lines(rf'backend {ADDR}:{p.port} is DOWN') for p in resp.values()))
     # Back to the original limit before scraping: the stats thread needs a
@@ -762,7 +828,7 @@ def main():
     if os.environ.get('RUN_DIR'):
         Path(os.environ['RUN_DIR'], f'{SCENARIO}-{SERVERS}-{LISTENERS}.zl4.log').write_text(text)
     check('proxy exited 0 on SIGTERM', exit_code == 0, exit_code)
-    row = dict(scenario=SCENARIO, servers=SERVERS, listeners=LISTENERS, kernel=os.uname().release,
+    row = dict(scenario=SCENARIO, servers=SERVERS, listeners=LISTENERS, fault=FAULT, kernel=os.uname().release,
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                sha256=hashlib.sha256(EXE.read_bytes()).hexdigest(),
                version_line=next((s for s in text.splitlines() if re.search(r'zl4 \S+ \(', s)), ''),

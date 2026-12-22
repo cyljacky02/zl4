@@ -9,6 +9,9 @@
 # the driver and zl4 run as the calling user with no capabilities and
 # no_new_privs. These rows hold timing and pressure windows, so they take the
 # guest's exclusive timing lock. Exit status: 0 only if every row passed.
+#
+# FAULT=<name> runs the rows with one of the driver's controlled faults: a
+# negative control that must not pass. The identity and each row say so.
 set -euo pipefail
 exe=$(readlink -f "${1:?zl4 binary}")
 out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
@@ -18,10 +21,12 @@ scenarios=("$@")
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
-{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$here/health_judge.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
 # A caller already holding the guest lock can disable the nested acquisition.
 locked=(flock -x -w 1200 "$lock")
 [[ $lock != none ]] || locked=()
+fault=${FAULT:-}
+[[ -z $fault ]] || echo "ROLE: controlled fault $fault (negative control); must not pass" | tee -a "$out/identity.txt" >&2
 status=0
 for s in "${scenarios[@]}"; do
   name=${s%%:*} order=${s#*:}
@@ -34,8 +39,8 @@ for s in "${scenarios[@]}"; do
       sysctl -q -w net.ipv4.ip_local_port_range="40000 40031"
       cd "$1"
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-        env RUN_DIR="$5" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_evidence.py "$2" "$3" "$4"
-    ' _ "$here" "$name" "$exe" "$order" "$out" > "$row" 2> "$out/$name-$order.err" || rc=$?
+        env RUN_DIR="$5" FAULT="$6" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_evidence.py "$2" "$3" "$4"
+    ' _ "$here" "$name" "$exe" "$order" "$out" "$fault" > "$row" 2> "$out/$name-$order.err" || rc=$?
   # The shared judgement (wire_verdict.py) of the row the driver wrote: one
   # row for this scenario and order, explicit checks all ok, driver status 0.
   if wire_judge "$out/rows.jsonl" "" "$name-$order" "" "$rc" "$(cat "$row")" scenario="$name" order="$order"; then

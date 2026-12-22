@@ -10,6 +10,9 @@
 # and no_new_privs. The rows hold timing windows, so each takes the guest's
 # timing lock exclusively. ZL4_TIMING_LOCK=none when the caller already holds
 # it (never take it twice). Exit status: 0 only if every row passed.
+#
+# FAULT=<name> runs the rows with one of the driver's controlled faults: a
+# negative control that must not pass. The identity and each row say so.
 set -euo pipefail
 exe=$(readlink -f "${1:?zl4 binary}")
 out=$(mkdir -p "${2:?output directory}" && cd "$2" && pwd)
@@ -21,7 +24,9 @@ here=$(cd "$(dirname "$0")" && pwd)
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [[ $lock != none ]] || locked=()
-{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_turns.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_turns.py" "$here/health_judge.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+fault=${FAULT:-}
+[[ -z $fault ]] || echo "ROLE: controlled fault $fault (negative control); must not pass" | tee -a "$out/identity.txt" >&2
 status=0
 for r in "${rows[@]}"; do
   IFS=: read -r name servers listeners <<< "$r"
@@ -34,8 +39,8 @@ for r in "${rows[@]}"; do
       sysctl -q -w net.ipv4.ip_local_port_range="40000 40031"
       cd "$1"
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
-        env RUN_DIR="$6" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_turns.py "$2" "$3" "$4" "$5"
-    ' _ "$here" "$name" "$exe" "$servers" "$listeners" "$out" > "$row" 2> "${row%.json}.err" || rc=$?
+        env RUN_DIR="$6" FAULT="$7" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_turns.py "$2" "$3" "$4" "$5"
+    ' _ "$here" "$name" "$exe" "$servers" "$listeners" "$out" "$fault" > "$row" 2> "${row%.json}.err" || rc=$?
   # The shared judgement (wire_verdict.py) of the row the driver wrote: one
   # row for this scenario, explicit checks all ok, driver status 0.
   if wire_judge "$out/rows.jsonl" "" "$name-$servers-$listeners" "" "$rc" "$(cat "$row")" scenario="$name" servers="$servers" listeners="$listeners"; then

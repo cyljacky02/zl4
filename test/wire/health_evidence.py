@@ -8,14 +8,24 @@ zl4's metrics and log are compared against them, not trusted on their own.
     python3 -IuB health_evidence.py <scenario> <zl4> [order]
 
 Scenarios:
-  evidence     responding A, silent B, responding C whose every source port
-               is held (an unissuable probe); then release, rise, fall,
-               fail-open and recovery with no local pressure.
+  evidence     responding A, silent B (DOWN), responding C; every source port
+               towards B and C is held (unissuable probes): no false DOWN for
+               C, no false UP for B, stale false up to the documented bound
+               and true past it. Then release, rise, fall, fail-open and
+               recovery with no local pressure, each threshold counted
+               against the backend's own receipts.
   descriptors  the process runs out of descriptors (a real RLIMIT_NOFILE);
                the checker cannot open a socket.
   sendres      connect() returns ENOBUFS (send resources), injected at the
                syscall boundary by a seccomp user-notification supervisor
                (the one emulated shortage here; the others are real).
+
+Every scenario also requires exactly the documented health series for the
+configured servers, before and after the outcomes changed. The rules are in
+health_judge.py, whose --selftest shows each of them failing.
+
+FAULT=<name> (one of FAULTS) misconfigures the run or releases its pressure:
+a negative control that must fail, on the checks FAULTS names.
 
 Prints one JSON row and exits 1 if any check failed. A missing metric, a
 timeout or an unexpected exit is a failed check, never a skip.
@@ -39,6 +49,10 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import health_judge as hj  # noqa: E402  the rules, shown to fail offline
+import wire_verdict as wv  # noqa: E402  strict /metrics
+
 if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
         os.readlink('/proc/self/ns/net') != os.environ.get('ISOLATED_NET'):
     raise SystemExit('nonroot isolated loopback required')
@@ -55,6 +69,18 @@ PORT = {'A': 62101, 'B': 62102, 'C': 62103}
 INTERVAL, TIMEOUT, FALL, RISE = 250, 100, 2, 2
 # The documented freshness bound: one missed round (README, "Health checks").
 BOUND = 2 * INTERVAL + TIMEOUT
+TICK = 50  # the checker's longest sleep, ms: how late it can log staleness
+# Negative controls on the unmodified binary: what is changed, and the checks
+# that must then fail.
+FAULTS = {
+    'fall_1': 'health_fall 1 configured, 2 expected: both `fall:` thresholds',
+    'rise_1': 'health_rise 1 configured, 2 expected: the `rise:` and `recovery:` thresholds',
+    'interval_275': 'health_interval 275 ms configured, so a 650 ms bound where 600 is expected: `stale:` for C',
+    'b_unheld': "B's source ports are released as the window opens: B's turns are not all unknown",
+    'b_answers': "B's source ports are released as the window opens and B answers: B comes UP",
+}
+FAULT = os.environ.get('FAULT') or None
+assert FAULT is None or (FAULT in FAULTS and SCENARIO == 'evidence'), FAULT
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 
 checks = []
@@ -72,13 +98,14 @@ def linger0(s):
 class Peer:
     """A TCP backend. `responsive`: accepts, echoes data, counts probes (a
     connection that ends with no data). `silent`: a full accept queue, so
-    SYNs are dropped. `closed`: nothing listens, so connects are refused."""
+    SYNs are dropped, and counted by the listening socket. `closed`: nothing
+    listens, so connects are refused."""
 
     def __init__(self, name):
         self.name, self.port = name, PORT[name]
         self.lsock, self.mode = None, 'closed'
-        self.conns = {}  # sock -> [peer_port, got_data]
-        self.probes = []  # (t, peer_port) of probe connections
+        self.conns = {}  # sock -> [peer_port, got_data, accepted]
+        self.probes = []  # (accepted, peer_port) of probe connections
         self.tags = []
         self.fill = []
         self.exclude = set()  # harness-owned client ports
@@ -105,18 +132,34 @@ class Peer:
         self.lsock, self.mode = None, 'closed'
 
     def silence(self):
-        """Proves the silence: the last filler's SYN is not answered."""
-        self.close()
-        self.lsock, self.mode = self.listen(0), 'silent'
+        """From here on every SYN is dropped. A responsive backend keeps its
+        listening socket, so no connect is refused on the way. Proves the
+        silence: the last filler's SYN is not answered; that filler is closed
+        before it would send another."""
+        if self.mode == 'responsive':
+            self.dropped0 = hj.listener_drops(self.lsock)
+            self.lsock.listen(0)
+        else:
+            self.close()
+            self.lsock, self.dropped0 = self.listen(0), 0
+        self.mode = 'silent'
         for _ in range(8):
             c = socket.socket()
             c.setblocking(False)
             c.connect_ex((ADDR, self.port))
-            self.fill.append(c)
             _, w, _ = select.select([], [c], [], .2)
             if not w:
+                linger0(c)
+                c.close()
+                self.dropped0 += 1  # the harness's own SYN
                 return True
+            self.fill.append(c)
         return False
+
+    def syns(self):
+        """SYNs from others that reached this silent backend since it went
+        silent, by its own listening socket's count."""
+        return hj.listener_drops(self.lsock) - self.dropped0
 
     def sockets(self):
         out = list(self.conns)
@@ -131,13 +174,13 @@ class Peer:
             except BlockingIOError:
                 return
             c.setblocking(False)
-            self.conns[c] = [peer[1], False]
+            self.conns[c] = [peer[1], False, time.monotonic()]
             return
         try:
             data = s.recv(4096)
         except (ConnectionResetError, BlockingIOError):
             data = b''
-        port, got = self.conns[s]
+        port, got, accepted = self.conns[s]
         if data:
             self.conns[s][1] = True
             self.tags.append(data)
@@ -149,7 +192,7 @@ class Peer:
         del self.conns[s]
         s.close()
         if not got and port not in self.exclude:
-            self.probes.append((time.monotonic(), port))
+            self.probes.append((accepted, port))
 
 
 peers = {k: Peer(k) for k in 'ABC'}
@@ -206,23 +249,67 @@ def lines(pattern):
 
 
 def scrape():
-    """Every series on /metrics as (name, labels, value)."""
+    """Every series on /metrics as (name, labels, value), read strictly: an
+    incomplete answer, a malformed line or a repeated series raises."""
     with socket.create_connection((ADDR, STATS), 2) as c:
         c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         c.settimeout(2)
-        body = b''
+        raw = b''
         while True:
             d = c.recv(65536)
             if not d:
                 break
-            body += d
-    out = []
-    for s in body.decode().split('\r\n\r\n', 1)[-1].splitlines():
-        m = re.match(r'^(zl4_\w+)(?:\{(.*)\})? (-?\d+)$', s)
-        if m:
-            labels = dict(re.findall(r'(\w+)="([^"]*)"', m.group(2) or ''))
-            out.append((m.group(1), labels, int(m.group(3))))
-    return out
+            raw += d
+    return [(name, dict(labels), int(v)) for (name, labels), v in wv.samples(wv.document(raw)).items()]
+
+
+def series_check(when, series):
+    """Exactly the documented health series for the configured servers."""
+    lst = f'tcp/{ADDR}:{LISTEN}'
+    problems = hj.series_problems(series, [(lst, [(addr(k), addr(k)) for k in ORDER])])
+    check(f'series: exactly the documented set for {len(ORDER)} configured servers, {when}', not problems,
+          problems or sum(1 for n, lab, _ in series if hj.is_health_series(n, lab)))
+
+
+class Sampler:
+    """Scrapes /metrics about every 10 ms while the harness waits: each
+    server's up, age and stale from one document, and when it was read."""
+
+    def __init__(self):
+        self.t, self.rows, self.problems, self.n = 0, {k: [] for k in ORDER}, [], 0
+
+    def __call__(self):
+        if time.monotonic() - self.t < .01:
+            return
+        t0 = time.monotonic()
+        m = scrape()
+        self.t = t1 = time.monotonic()
+        self.n += 1
+        for k in ORDER:
+            e = evidence_of(m, k)
+            self.rows[k].append((t0, t1, e.get('age_ms'), e.get('stale'), e.get('up')))
+
+    def ages(self, k):
+        """(t0, t1, age_ms, stale); a sample without either fails the row."""
+        return [(t0, t1, -1 if a is None else a, s) for t0, t1, a, s, _ in self.rows[k]]
+
+    def near(self, k):
+        """The samples next to the bound, for the row; all go to RUN_DIR."""
+        return dict(samples=self.n, near_bound=[(a, s) for _, _, a, s in self.ages(k) if abs(a - BOUND) <= 60])
+
+    def save(self, **extra):
+        if os.environ.get('RUN_DIR'):
+            Path(os.environ['RUN_DIR'], f'{SCENARIO}-{ORDER}.samples.json').write_text(json.dumps(dict(
+                bound=BOUND, rows=self.rows, receipts={k: [t for t, _ in p.probes] for k, p in peers.items()}, **extra)))
+
+
+def stale_logged_at_bound(k):
+    """The log's own staleness line for `k`: one, past the bound, no later
+    than the checker's next looks (two ticks and the clock's coarseness)."""
+    stale = lines(rf'backend {addr(k)} health evidence is stale')
+    ages = [int(x) for x in re.findall(r'(\d+) ms ago', ''.join(stale))]
+    return check(f'stale: the log says {k} went stale once, just past the bound',
+                 len(stale) == 1 and len(ages) == 1 and BOUND < ages[0] <= BOUND + 2 * TICK + 20, stale)
 
 
 def evidence_of(series, k):
@@ -290,6 +377,8 @@ def exchange(i, tag):
 
 def config(extra=''):
     servers = ''.join(f' server {addr(k)}\n' for k in ORDER)
+    interval = 275 if FAULT == 'interval_275' else INTERVAL
+    fall, rise = 1 if FAULT == 'fall_1' else FALL, 1 if FAULT == 'rise_1' else RISE
     return f'''workers 1
 affinity off
 max_conns 512
@@ -302,10 +391,10 @@ listen tcp {ADDR}:{LISTEN} {{
  connect_timeout 300ms
  retries 2
  health on
- health_interval {INTERVAL}ms
+ health_interval {interval}ms
  health_timeout {TIMEOUT}ms
- health_fall {FALL}
- health_rise {RISE}
+ health_fall {fall}
+ health_rise {rise}
 {servers}}}
 {extra}'''
 
@@ -389,31 +478,50 @@ def settle():
               e.get('result') == res and e.get('transport') == 'tcp' and e.get('target') == addr(k)
               and e.get('stale') == 0 and e.get('unavailable') == 'none'
               and 0 <= e.get('age_ms', -1) <= INTERVAL + TIMEOUT + 150, e)
+    series_check('before the outcomes change', m)
     return m
 
 
-def hold_all_ports(dst):
-    """Hold every automatic source port towards `dst` until the kernel says
-    EADDRNOTAVAIL for 2.5 s. On loopback `tcp_tw_reuse` (2, the default) lets
-    a connect reuse a TIME_WAIT tuple once more than one whole second has
-    passed since its last timestamp, so up to 2 s after a probe closed it."""
-    held, last_new, saw = [], time.monotonic(), False
+def hold_all_ports(names, also):
+    """Hold every automatic source port towards each named backend until the
+    kernel says EADDRNOTAVAIL for all of them for 2.5 s. On loopback
+    `tcp_tw_reuse` (2, the default) lets a connect reuse a TIME_WAIT tuple
+    once more than one whole second has passed since its last timestamp, so
+    up to 2 s after a probe closed it. {name: held sockets} and whether each
+    ended exhausted."""
+    held, last_new, saw = {k: [] for k in names}, time.monotonic(), dict.fromkeys(names, False)
     while time.monotonic() - last_new < 2.5:
-        c = socket.socket()
-        c.setblocking(False)
-        rc = c.connect_ex((ADDR, dst))
-        if rc in (0, errno.EINPROGRESS):
-            held.append(c)
-            peers['C'].exclude.add(c.getsockname()[1])
+        took = False
+        for k in names:
+            c = grab(k, held[k])
+            took = took or c in (0, errno.EINPROGRESS)
+            saw[k] = saw[k] or c == errno.EADDRNOTAVAIL
+        if took:
             last_new = time.monotonic()
-        else:
-            c.close()
-            saw = saw or rc == errno.EADDRNOTAVAIL
-            run_for(.05)
+        run_for(.002 if took else .05, also)
+    return held, {k: saw[k] and grab(k, held[k]) == errno.EADDRNOTAVAIL for k in names}
+
+
+def grab(k, held):
+    """One harness connect towards `k` from an automatic port, kept if the
+    kernel gives it one: connect's errno."""
     c = socket.socket()
-    rc = c.connect_ex((ADDR, dst))
-    c.close()
-    return held, saw and rc == errno.EADDRNOTAVAIL
+    c.setblocking(False)
+    rc = c.connect_ex((ADDR, PORT[k]))
+    if rc in (0, errno.EINPROGRESS):
+        held.append(c)
+        if peers[k].mode == 'responsive':
+            peers[k].exclude.add(c.getsockname()[1])
+    else:
+        c.close()
+    return rc
+
+
+def release(socks):
+    for c in socks:
+        linger0(c)
+        c.close()
+    socks.clear()
 
 
 def tuples_to(dst, skip=()):
@@ -435,16 +543,24 @@ def tuples_to(dst, skip=()):
 def scenario_evidence():
     A, B, C = peers['A'], peers['B'], peers['C']
     settle()
-    # --- C: a responding peer that no probe can reach from this host ------
-    held, exhausted = hold_all_ports(PORT['C'])
+    # --- no probe can reach C (responding) or B (silent, DOWN) from here ---
+    sample = Sampler()
+    held, exhausted = hold_all_ports('BC', sample)
     probe_a = socket.socket()
     reach_a = probe_a.connect_ex((ADDR, PORT['A'])) in (0, errno.EINPROGRESS)
     linger0(probe_a)
     probe_a.close()
-    held_ports = {c.getsockname()[1] for c in held}
-    check('precondition: every source port towards C held, A still reachable',
-          exhausted and reach_a, {'held': len(held), 'width': HI - LO + 1,
-                                  'not_held': tuples_to(PORT['C'], held_ports)})
+    held_ports = {k: {c.getsockname()[1] for c in held[k]} for k in held}
+    check('precondition: every source port towards B and C held, A still reachable',
+          all(exhausted.values()) and reach_a,
+          {'exhausted': exhausted, 'held': {k: len(v) for k, v in held.items()}, 'width': HI - LO + 1,
+           'not_held': {k: tuples_to(PORT[k], held_ports[k]) for k in held}})
+    if FAULT in ('b_unheld', 'b_answers'):
+        release(held['B'])
+        if FAULT == 'b_answers':
+            B.respond()
+    b_before = evidence_of(scrape(), 'B')
+    up_from = len(sample.rows['B'])
     t0, c_before, a_before = time.monotonic(), len(C.probes), len(A.probes)
     log_t0 = len(log())
     regrabbed = []
@@ -455,22 +571,21 @@ def scenario_evidence():
         if time.monotonic() - state['t'] < .005:
             return
         state['t'] = time.monotonic()
-        c = socket.socket()
-        c.setblocking(False)
-        if c.connect_ex((ADDR, PORT['C'])) in (0, errno.EINPROGRESS):
-            held.append(c)
-            C.exclude.add(c.getsockname()[1])
-            regrabbed.append(round((time.monotonic() - t0) * 1000))
-        else:
-            c.close()
-    run_for(1.0, keep_holding)
+        for k in 'BC':
+            if (k == 'C' or FAULT is None) and grab(k, held[k]) in (0, errno.EINPROGRESS):
+                regrabbed.append((k, round((time.monotonic() - t0) * 1000)))
+
+    def during():
+        keep_holding()
+        sample()
+    run_for(1.0, during)
     echoes = [exchange(i, f'during-{i}'.encode()) for i in range(6)]
-    run_for(max(0, 2.2 - (time.monotonic() - t0)), keep_holding)
+    run_for(max(0, 2.2 - (time.monotonic() - t0)), during)
     m1 = scrape()
     ec, ea, eb = evidence_of(m1, 'C'), evidence_of(m1, 'A'), evidence_of(m1, 'B')
     check('unissuable: C received no probe (peer witness)', len(C.probes) == c_before,
           {'probes': len(C.probes) - c_before, 'ports': [p for _, p in C.probes[c_before:]],
-           'regrabbed_ms': regrabbed, 'not_held_end': tuples_to(PORT['C'], {c.getsockname()[1] for c in held})})
+           'regrabbed_ms': regrabbed, 'not_held_end': tuples_to(PORT['C'], {c.getsockname()[1] for c in held['C']})})
     check('unissuable: A kept being probed (peer witness)', len(A.probes) - a_before >= 6,
           len(A.probes) - a_before)
     check('unissuable: no false DOWN for C (log)', not lines(rf'backend {addr("C")} is DOWN'))
@@ -499,6 +614,21 @@ def scenario_evidence():
     check('unissuable: the log says the evidence went stale',
           len(in_episode(rf'backend {addr("C")} health evidence is stale')) == 1)
     episode_end = len(log())
+    b_ups = [u for *_, u in sample.rows['B'][up_from:]]
+    end_errno = grab('B', held['B'])
+    check('unissuable: every source port towards B still held at the end of the window',
+          end_errno == errno.EADDRNOTAVAIL, errno.errorcode.get(end_errno, end_errno))
+    b_problems = hj.held_down_problems(b_before, eb, b_ups)
+    check('unissuable: DOWN, silent B stays DOWN in every scrape, its turns all unknown: no pass, no new fail',
+          not b_problems and eb.get('stale') == 1, b_problems or {'samples': len(b_ups), 'before': b_before, 'after': eb})
+    c_problems = hj.stale_problems(sample.ages('C'), BOUND, [t for t, _ in C.probes])
+    check(f'stale: C (not issued) is stale past {BOUND} ms and not before, by the age and by C\'s last receipt',
+          not c_problems, c_problems or sample.near('C'))
+    a_problems = hj.never_stale_problems(sample.ages('A'), BOUND)
+    check('stale: A (still issued) is never stale in the same scrapes', not a_problems,
+          a_problems or {'samples': sample.n, 'max_age_ms': max(a for _, _, a, _ in sample.ages('A'))})
+    series_check('while B and C cannot be checked', m1)
+    sample.save(b_before=b_before, b_after=eb, up_from=up_from)
     check('unissuable: A fresh pass, B fail and still DOWN (no false UP)',
           ea.get('result') == 'pass' and ea.get('stale') == 0 and eb.get('result') == 'fail'
           and eb.get('up') == 0 and not lines(rf'backend {addr("B")} is UP'), [ea, eb])
@@ -506,9 +636,8 @@ def scenario_evidence():
           all(echoes) and sum(t.startswith(b'during-') for t in A.tags) == 6
           and not any(t.startswith(b'during-') for t in C.tags), echoes)
     # --- release ------------------------------------------------------------
-    for c in held:
-        linger0(c)
-        c.close()
+    for k in held:
+        release(held[k])
     # C sees the resets as connections without data; only then can zl4 reuse
     # those ports for probes that count.
     run_for(.1)
@@ -521,7 +650,14 @@ def scenario_evidence():
           and ec.get('age_ms', 9999) <= INTERVAL + TIMEOUT + 150, ec)
     check('released: the log says C is fresh again',
           log()[episode_end:].count(f'backend {addr("C")} health evidence is fresh again') == 1)
+    # The control for B: the same silent backend, its checks issued again.
+    wait(lambda: evidence_of(scrape(), 'B')['checks'].get('fail', 0) > eb['checks'].get('fail', 0), 2, 'B checked after release')
+    eb = evidence_of(scrape(), 'B')
+    check('released: B is checked again: a fresh fail, still DOWN',
+          eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('stale') == 0 and eb.get('unavailable') == 'none'
+          and not lines(rf'backend {addr("B")} is UP'), eb)
     # --- rise, fall, fail-open, recovery with no local pressure -------------
+    passes0 = eb['checks'].get('pass')
     b0 = len(B.probes)
     B.respond()
     wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP')
@@ -531,28 +667,46 @@ def scenario_evidence():
     check(f'rise: B UP after exactly {RISE} answered probes (peer witness)',
           len(B.probes) - b0 == RISE, len(B.probes) - b0)
     m = scrape()
-    check('rise: B up with a fresh pass', evidence_of(m, 'B').get('up') == 1
-          and evidence_of(m, 'B').get('result') == 'pass', evidence_of(m, 'B'))
-    c0 = len(C.probes)
+    eb = evidence_of(m, 'B')
+    check('rise: B up with a fresh pass', eb.get('up') == 1 and eb.get('result') == 'pass', eb)
+    off = hj.not_exactly(RISE, answered_at_B=len(B.probes) - b0, passes=eb['checks'].get('pass', -99) - passes0)
+    check(f'rise: B took exactly {RISE} passes, as B answered', not off, off)
+    # A refuses: the namespace's kernel counts each refused connect, and
+    # nothing else in it is refused meanwhile (B and C answer).
+    fails0, c0 = evidence_of(m, 'A')['checks'].get('fail'), len(C.probes)
+    snmp = lambda: hj.tcp_counters(Path('/proc/net/snmp').read_text())
+    r0 = snmp()
     A.close()
     wait(lambda: lines(rf'backend {addr("A")} is DOWN'), 3, 'A DOWN')
-    rounds = len(C.probes) - c0
-    check(f'fall: A DOWN after {FALL} refused rounds (C round clock)', FALL - 1 <= rounds <= FALL + 1, rounds)
+    r1 = snmp()
     ea = evidence_of(scrape(), 'A')
+    fell = dict(refused_connects=r1['AttemptFails'] - r0['AttemptFails'], fails=ea['checks'].get('fail', -99) - fails0)
+    check(f'fall: A DOWN after exactly {FALL} refused checks (kernel count)', not hj.not_exactly(FALL, **fell),
+          dict(fell, resets_sent=r1['OutRsts'] - r0['OutRsts'], c_rounds=len(C.probes) - c0))
     check('fall: A down, last result fail, fresh', ea.get('up') == 0 and ea.get('result') == 'fail'
           and ea.get('stale') == 0, ea)
     check('fail-open: not yet', fail_open(scrape()) == 0 and not lines('failing open'))
+    # C goes silent: its own listening socket counts every check it receives.
+    fails0 = evidence_of(scrape(), 'C')['checks'].get('fail')
+    check('precondition: C is silent (an unanswered SYN)', C.silence())
+    wait(lambda: lines(rf'backend {addr("C")} is DOWN'), 3, 'C DOWN')
+    fell = dict(syns_at_C=C.syns(), fails=evidence_of(scrape(), 'C')['checks'].get('fail', -99) - fails0)
+    check(f'fall: C DOWN after exactly {FALL} unanswered checks (C\'s receipts)', not hj.not_exactly(FALL, **fell), fell)
+    downs = len(lines(rf'backend {addr("B")} is DOWN'))
     B.close()
-    C.close()
-    wait(lambda: lines(rf'backend {addr("B")} is DOWN') and lines(rf'backend {addr("C")} is DOWN'), 3, 'B, C DOWN')
+    wait(lambda: len(lines(rf'backend {addr("B")} is DOWN')) > downs, 3, 'B DOWN')
     wait(lambda: lines('failing open'), 1, 'fail-open logged')
     check('fail-open: logged once, gauge 1', len(lines('failing open')) == 1 and fail_open(scrape()) == 1,
           lines('failing open'))
+    a0 = len(A.probes)
     A.respond()
     wait(lambda: len(lines(rf'backend {addr("A")} is UP')) >= 1, 3, 'A UP')
+    run_for(INTERVAL / 2500)
+    check(f'recovery: A UP after exactly {RISE} answered probes (peer witness)', len(A.probes) - a0 == RISE, len(A.probes) - a0)
     wait(lambda: lines('fail-open ended'), 1, 'fail-open end logged')
     check('recovery: fail-open ended, gauge 0', len(lines('fail-open ended')) == 1 and fail_open(scrape()) == 0)
     check('recovery: a client gets its exact echo from A', exchange(10, b'after') == b'after' and b'after' in A.tags)
+    series_check('after every outcome', scrape())
 
 
 def scenario_descriptors(proc):
@@ -602,10 +756,7 @@ def scenario_descriptors(proc):
     for k in 'AB':
         check(f'descriptors: the log names the reason for {k} once',
               len(lines(rf'backend {addr(k)} health check not issued: no descriptor')) == 1)
-        stale = lines(rf'backend {addr(k)} health evidence is stale')
-        age = [int(x) for x in re.findall(r'(\d+) ms ago', ''.join(stale))]
-        check(f'descriptors: the log says {k} went stale, with its real age', len(stale) == 1 and age and age[0] >= BOUND,
-              stale)
+        stale_logged_at_bound(k)
     for u in clients:
         u.close()
     wait(lambda: nfd() < limit - 4, 8, 'descriptors return after idle expiry')
@@ -618,6 +769,7 @@ def scenario_descriptors(proc):
           and ea['unissued'].get('descriptor', 0) >= 4, ea)
     check('relieved: B still DOWN with a fail', eb.get('up') == 0 and eb.get('result') == 'fail'
           and eb['unissued'].get('descriptor', 0) >= 4, eb)
+    series_check('after every outcome', m)
 
 
 def scenario_sendres(inj):
@@ -626,7 +778,8 @@ def scenario_sendres(inj):
     a0 = len(A.probes)
     inj.on = True
     n0 = inj.injected
-    run_for(2.2)
+    sample = Sampler()
+    run_for(2.2, sample)
     m = scrape()
     inj.on = False
     ea, eb = evidence_of(m, 'A'), evidence_of(m, 'B')
@@ -640,9 +793,18 @@ def scenario_sendres(inj):
     check('sendres: B down, fail kept, unavailable send_resource, stale',
           eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('unavailable') == 'send_resource'
           and eb.get('stale') == 1, eb)
+    for k, receipts in (('A', [t for t, _ in A.probes]), ('B', None)):
+        problems = hj.stale_problems(sample.ages(k), BOUND, receipts)
+        check(f'stale: {k} (not issued) is stale past {BOUND} ms and not before', not problems, problems or sample.near(k))
+        stale_logged_at_bound(k)
+    check('sendres: B DOWN in every scrape', sample.rows['B'] and all(u == 0 for *_, u in sample.rows['B']), sample.n)
+    series_check('while no check can be issued', m)
+    sample.save()
     wait(lambda: len(A.probes) > a0, 2, 'A probed after relief')
     run_for(.05)
-    ea = evidence_of(scrape(), 'A')
+    m = scrape()
+    series_check('after every outcome', m)
+    ea = evidence_of(m, 'A')
     check('relieved: A fresh pass, unknown counted as send_resource',
           ea.get('result') == 'pass' and ea.get('stale') == 0 and ea.get('unavailable') == 'none'
           and ea['unissued'].get('send_resource', 0) >= 4, ea)
@@ -701,7 +863,7 @@ def main():
     if os.environ.get('RUN_DIR'):
         Path(os.environ['RUN_DIR'], f'{SCENARIO}-{sys.argv[3] if len(sys.argv) > 3 else ORDER}.zl4.log').write_text(text)
     check('proxy exited 0 on SIGTERM', exit_code == 0, exit_code)
-    row = dict(scenario=SCENARIO, order=ORDER, kernel=os.uname().release,
+    row = dict(scenario=SCENARIO, order=ORDER, fault=FAULT and dict(name=FAULT, expect=FAULTS[FAULT]), kernel=os.uname().release,
                boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                sha256=hashlib.sha256(EXE.read_bytes()).hexdigest(), version_line=text.splitlines()[0] if text else '',
                ok=all(c['ok'] for c in checks), failed=[c['check'] for c in checks if not c['ok']],
