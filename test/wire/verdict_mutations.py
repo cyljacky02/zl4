@@ -64,6 +64,11 @@ NOT_RUN = {
     'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
     'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
 }
+# #184's matched-cost lanes: rows of their own form, judged offline by the
+# contracts' verifiers (udp_matched_cost_verify*.py), whose self-tests plant
+# the faults.
+NOT_RUN |= {f'udp_matched_cost{n}.sh': "#184's matched-cost lane, judged by its own verifiers"
+            for n in ('', '_build_v4', '_lane', '_lane_v2', '_lane_v3')}
 
 BOOL = dict(relayed=True, clean_exit=True)
 LIST = [dict(check='relayed', ok=True, detail=3), dict(check='clean exit', ok=True, detail=0)]
@@ -86,7 +91,6 @@ def ok_row(ident, checks):
 
 # name: (script, driver, argv(bin, out) -> list, how the result is kept, template row or None)
 #   dir: where in the tree the script and driver are, default test/wire.
-#   case_arg: the driver's option that carries the case, if not --case.
 #   kept: 'dir' (OUT/rows.jsonl written by the runner), 'file' (the runner
 #   appends to OUT/rows.jsonl), 'stdout' (the runner's stdout), 'ledger'.
 def specs(case_of):
@@ -146,7 +150,7 @@ def specs(case_of):
         'udp_port_reuse': rows_runner('udp_port_reuse.sh', 'udp_port_reuse.py', case_of('udp_port_reuse.py'), okmap(held=1)),
         'udp_retiring': dict(script='udp_retiring.sh', driver='udp_retiring.py', kept='file',
                              argv=lambda b, o: [b, f'{o}/rows.jsonl', 'pinned:control'], env={},
-                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'], case_arg='--label',
+                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'],
                              row=dict(issue=187, case='pinned:control', status=0, errors=[], checks=okmap(checks=1))),
         'udp_move_transactional': dict(script='udp_move_transactional.sh', driver='udp_move_transactional.py',
                                        kept='file', argv=lambda b, o: [b, f'{o}/rows.jsonl', 'full-first'], env={},
@@ -462,7 +466,7 @@ def main(argv):
         (mutdir / 'mode').write_text('ledger' if sp_['kept'] == 'ledger' else 'stdout')
         lists = []
         if 'all_cases' in sp_:
-            every = json.dumps(dict(sp_['row'], case=f'@ARG:{sp_.get("case_arg", "--case")}@')) + '\n'
+            every = json.dumps(dict(sp_['row'], case='@ARG:--case@')) + '\n'
             lists = list_mutations(listed(sp_['driver']), lambda cases: every, sp_['all_cases'])
         elif name == 'control_retirement':
             # Asked for every case, it runs its default of 5 rounds.

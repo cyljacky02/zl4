@@ -43,7 +43,8 @@
 //! timed. So what is kept is, for each backend the last connect found no port
 //! for, when it may be asked for again. Those times are given out
 //! `CONNECT_REST_MS` apart, in the order the backends were asked, so however
-//! many there are they cost one question every `CONNECT_REST_MS`, and the turn
+//! many there are they cost one question every `CONNECT_REST_MS`, the time the
+//! searches take not counted, and the turn
 //! that comes up belongs to the one asked longest ago. It keeps that turn until
 //! a connect to it comes: were the turn whoever's came first, a busy backend
 //! that stays without ports would take every one, and a quiet one whose ports
@@ -93,9 +94,31 @@ pub const Searches = struct {
 pub const CONNECT_REST_MS = 25;
 
 /// A worker's TCP connects to the backends without a port, together.
+///
+/// Turns are times on a clock that stands still while the kernel searches in
+/// vain. On the worker's own, a machine that takes half a rest for a search
+/// would search for half the time, and one that takes a whole one always.
 pub const Connects = struct {
-    /// The last turn given out, on the worker's millisecond clock.
+    /// The last turn given out.
     last_turn: u64 = 0,
+    /// How long searches that found no port have taken in all, and until when
+    /// on the worker's clock that is counted.
+    searched: u64 = 0,
+    counted_to: u64 = 0,
+
+    /// Whether a connect may ask for a port towards the backend whose next
+    /// turn is `ask_at`; one with ports has 0.
+    pub fn mayAsk(self: *const Connects, ask_at: u64, now_ms: u64) bool {
+        return now_ms -| self.searched >= ask_at;
+    }
+
+    /// A connect found no port, `took_ms` after it was given to the ring.
+    pub fn refused(self: *Connects, ask_at: *u64, took_ms: u64, now_ms: u64) void {
+        // Of searches in one enter each took the others' time too.
+        self.searched += @min(took_ms, now_ms -| self.counted_to);
+        self.counted_to = now_ms;
+        self.rest(ask_at, now_ms);
+    }
 
     /// Give a backend its next turn, in `ask_at`: a rest behind the last one
     /// given out. When the ring has taken a connect to one without a port,
@@ -103,8 +126,8 @@ pub const Connects = struct {
     /// its turn still to come keeps it. A connect the ring refused asked
     /// nothing, and its backend's turn stands.
     pub fn rest(self: *Connects, ask_at: *u64, now_ms: u64) void {
-        if (ask_at.* > now_ms) return;
-        self.last_turn = @max(self.last_turn, now_ms) + CONNECT_REST_MS;
+        if (!self.mayAsk(ask_at.*, now_ms)) return;
+        self.last_turn = @max(self.last_turn, now_ms -| self.searched) + CONNECT_REST_MS;
         ask_at.* = self.last_turn;
     }
 };
@@ -204,4 +227,35 @@ test "backends without a port are asked for in turn, a rest apart, and a busy on
     }
     try std.testing.expect(asked >= 38 and asked <= 40);
     try std.testing.expectEqual(@as(u64, 1050), quiet);
+}
+
+test "the rest between two connects that find no port is a rest however long a search takes" {
+    for ([_]u64{ 1, 15, 40 }) |search| {
+        var c: Connects = .{};
+        // Two backends, and clients for both at any time.
+        var ask_at: [2]u64 = @splat(0);
+        var now: u64 = 1000;
+        for (&ask_at) |*at| c.refused(at, 0, now);
+        var searching: u64 = 0;
+        var asked: [2]u32 = @splat(0);
+        while (now < 11_000) : (now += 1) {
+            for (&ask_at, &asked) |*at, *n| {
+                if (!c.mayAsk(at.*, now)) continue;
+                c.rest(at, now);
+                now += search;
+                c.refused(at, search, now);
+                searching += search;
+                n.* += 1;
+            }
+        }
+        // One search, one rest, and the clock's own milliseconds.
+        const most = 10_000 * search / (search + CONNECT_REST_MS);
+        try std.testing.expect(searching <= most + search and searching >= most * 9 / 10);
+        try std.testing.expect(asked[0] -| asked[1] <= 1 and asked[1] -| asked[0] <= 1);
+    }
+    // Four refusals of one enter: its time counts once.
+    var c: Connects = .{};
+    var at: [4]u64 = @splat(0);
+    for (&at) |*a| c.refused(a, 60, 2000);
+    try std.testing.expectEqual(@as(u64, 60), c.searched);
 }

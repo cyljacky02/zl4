@@ -38,7 +38,7 @@ init_range=$(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range)
 status=0 raw=$out.now
 for spec in "${cases[@]}"; do
   IFS=: read -r topology mode rest <<<"$spec"
-  args=(--topology "$topology" --mode "$mode" --label "$spec")
+  args=(--topology "$topology" --mode "$mode" --case "$spec")
   rate=256
   if [[ -n ${rest:-} ]]; then
     IFS=: read -ra kv <<<"$rest"

@@ -91,6 +91,8 @@ pub const Conn = struct {
     /// cannot say so once teardown has begun, and a connect the ring refused
     /// leaves a connection connecting with none.
     connect_armed: bool = false,
+    /// When it was given to the ring, the low bits of the worker's clock.
+    connect_ms: u16 = 0,
 
     last_ms: u64 = 0,
     peer: sys.Addr = .{},
@@ -306,7 +308,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     // one stalls every flow this worker has. It is asked again only now and
     // then, and a connect in between is refused as the kernel would have
     // refused it (port_search.zig).
-    if (w.now < l.sel.port_ask_at[bi]) return connectRefused(w, ci);
+    if (!w.connect_searches.mayAsk(l.sel.port_ask_at[bi], w.now)) return connectRefused(w, ci);
 
     const family = l.group.servers[bi].addr.family;
     const fd = sys.makeUpstreamSocket(family, true, .{
@@ -343,6 +345,7 @@ fn connectUpstream(w: *Worker, ci: u32) void {
         w.submitFor(c, ud, connect);
     if (!submitted) return;
     c.connect_armed = true;
+    c.connect_ms = @truncate(w.now);
     const ask_at = &l.sel.port_ask_at[c.backend];
     if (ask_at.* != 0) w.connect_searches.rest(ask_at, w.now);
 }
@@ -353,7 +356,7 @@ fn connectUpstream(w: *Worker, ci: u32) void {
 /// and each would search for a port in vain (port_search.zig).
 fn connectAgain(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
-    if (w.now >= w.listeners[c.lid].sel.port_ask_at[c.backend]) return connectUpstream(w, ci);
+    if (w.connect_searches.mayAsk(w.listeners[c.lid].sel.port_ask_at[c.backend], w.now)) return connectUpstream(w, ci);
     // No submission names it: the ring refused the only one that would have.
     sys.closeFd(c.fd_u);
     c.fd_u = -1;
@@ -396,7 +399,10 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
         // like any failure, but it is not a vote to eject the backend (#169).
         if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend);
         const ask_at = &l.sel.port_ask_at[c.backend];
-        if (cqe.err() == .ADDRNOTAVAIL) w.connect_searches.rest(ask_at, w.now) else ask_at.* = 0;
+        if (cqe.err() == .ADDRNOTAVAIL) {
+            const took = @as(u16, @truncate(w.now)) -% c.connect_ms;
+            w.connect_searches.refused(ask_at, took, w.now);
+        } else ask_at.* = 0;
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;
@@ -576,7 +582,8 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             c.last_ms = w.now;
             if (dir == 0) w.stats.bytes_up.add(n) else w.stats.bytes_down.add(n);
             kick(w, ci, dir);
-            if (d.send.queued >= w.listeners[c.lid].cfg.recv_high) pauseRecv(w, ci, dir);
+            const lc = w.listeners[c.lid].cfg;
+            if (d.send.queued >= lc.recv_high or d.send.held >= buffersHigh(w, lc)) pauseRecv(w, ci, dir);
         }
     } else if (cqe.res == 0) {
         d.flags.eof = true;
@@ -586,7 +593,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             else => |e| {
                 sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
@@ -612,6 +619,16 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_sequence = 0;
     }
     if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
+}
+
+/// The buffers at which a direction stops receiving, whatever is in them:
+/// four times what `recv_high` bytes fill. Bytes alone do not bound them
+/// (#185): each short message of a stream takes a buffer of its own, and one
+/// relay whose peer had stopped reading took a worker's whole arena with a
+/// few hundred kilobytes. Bulk data fills its buffers better than a quarter
+/// and meets the bound in bytes first, as before.
+fn buffersHigh(w: *const Worker, lc: *const @import("config.zig").Listener) u32 {
+    return @max(8, 4 * (lc.recv_high / w.br.bsize)); // config: at least two buffers of bytes
 }
 
 fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
@@ -717,7 +734,7 @@ fn maybeUnpause(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
     const lc = w.listeners[c.lid].cfg;
-    if (d.flags.paused and d.send.queued <= lc.recv_high / 2) {
+    if (d.flags.paused and d.send.queued <= lc.recv_high / 2 and d.send.held <= buffersHigh(w, lc) / 2) {
         d.flags.paused = false;
         armRecv(w, ci, dir);
     }
@@ -841,18 +858,59 @@ pub fn retry(w: *Worker, ci: u32) void {
     }
 }
 
+/// `idle_timeout` ends a relay whose peers are silent, not one that waits for
+/// zl4 (#185). The clock is not stopped while it waits: the deadline comes
+/// when it would have, and what it finds then decides. Kept, the relay is
+/// looked at again an `idle_timeout` later at most. Whatever ended the wait
+/// was activity and started the clock again, so after a wait a silent peer
+/// has one whole `idle_timeout`, as after any other byte.
+///
+/// Ended with bytes a peer has not taken, or that zl4 has not read, a stream
+/// is cut short. Both sockets are then reset, so no peer can take what it has
+/// for the whole. A relay with nothing left to pass on ends with a FIN.
 pub fn onTimeout(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .free or c.state == .closing) return;
     const lc = w.listeners[c.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
     const idle = w.now -| c.last_ms;
-    if (idle >= lc.idle_timeout_ms) {
+    if (idle < lc.idle_timeout_ms)
+        return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
+    if (!waitsForUs(w, ci)) {
         w.stats.timeouts.inc();
-        beginClose(w, ci);
-    } else {
-        w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
+    } else if (!holdsForPeer(c)) {
+        w.stats.local_waits.inc();
+        return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms);
+    } else w.stats.local_wait_closed.inc();
+    // Bytes left unread mean that it holds some too: without, it was kept.
+    if (holdsForPeer(c)) for ([_]sys.fd_t{ c.fd_c, c.fd_u }) |fd| {
+        if (fd >= 0) sys.resetOnClose(fd);
+    };
+    beginClose(w, ci);
+}
+
+/// Whether the relay waits for zl4 itself: for room in the ring to send what
+/// it has received, or for a buffer to read what a peer has sent, an end of
+/// stream included. The kernel says whether anything is there to read, so a
+/// relay whose peers said nothing is idle however short zl4 is. A paused
+/// direction waits for the peer that does not take what zl4 holds for it.
+fn waitsForUs(w: *Worker, ci: u32) bool {
+    const c = w.conns.at(ci);
+    for (&c.dirs, 0..) |*d, i| {
+        if (d.send.status() == .ready) return true;
+        if (d.flags.paused or d.flags.eof) continue;
+        if (sys.readable(srcFd(c, @intCast(i)))) return true;
     }
+    return false;
+}
+
+/// Whether the relay holds buffers for a peer: bytes the kernel has been
+/// given and the peer has not taken. Such a relay is not kept for what else
+/// waits. It is part of the shortage, and relays like it could otherwise hold
+/// the whole arena against each other for ever. One that is kept holds none.
+fn holdsForPeer(c: *const Conn) bool {
+    for (&c.dirs) |*d| if (d.send.queued > 0 and d.send.status() != .ready) return true;
+    return false;
 }
 
 // ---------------------------------------------------------------------------
@@ -861,8 +919,8 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
 
 test "Conn stays compact across supported zero-copy slot layouts" {
     const expected_size: usize = switch (ZC_SLOTS) {
-        4 => if (wrk.evidence_enabled) 224 else 152,
-        8 => if (wrk.evidence_enabled) 320 else 184,
+        4 => if (wrk.evidence_enabled) 232 else 160,
+        8 => if (wrk.evidence_enabled) 328 else 192,
         else => unreachable,
     };
     try comptime std.testing.expectEqual(expected_size, @sizeOf(Conn));
@@ -1238,6 +1296,37 @@ test "relay: a receive past recv_high is cancelled, and re-armed once the backlo
     try t.expectNoSqe();
 }
 
+// #185. Short messages that arrive one by one take a whole buffer each. With
+// bytes alone to bound them, a relay whose peer has stopped reading held every
+// buffer of the worker long before `recv_high`, and nothing else was served.
+test "relay: short messages behind a peer that does not read pause the receive by the buffers they hold" {
+    var t: TestWorker = undefined;
+    // Two buffers' worth of bytes, so eight buffers.
+    try t.init(.{ .recv_high = 2 * TestWorker.buffer_size });
+    defer t.deinit();
+    const r = try openRelay(&t);
+
+    const first = t.arrive(r.recv(0), "0", true);
+    const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(first)[0..1]);
+    for (0..6) |_| _ = t.arrive(r.recv(0), "m", true);
+    try t.expectNoSqe();
+    _ = t.arrive(r.recv(0), "m", true);
+    const cancel = try expectCancel(&t, r.recv(0));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].backpressure.get());
+    try std.testing.expectEqual(@as(u32, 8), t.w.br.held);
+    t.complete(cancel.user_data, 0, 0);
+    t.fail(r.recv(0), .CANCELED, 0);
+    try t.expectNoSqe();
+
+    // The peer reads: one buffer back is not yet half, all of them are.
+    t.complete(s.user_data, 1, 0);
+    const rest = try t.expectSqe(.SENDMSG);
+    try t.expectNoSqe();
+    t.complete(rest.user_data, 7, 0);
+    try std.testing.expectEqual(r.recv(0), (try t.expectSqe(.RECV)).user_data);
+    try std.testing.expectEqual(@as(u32, 0), t.w.br.held);
+}
+
 test "relay: closing cancels each operation by its user_data, closes both sockets, and frees after the last completion" {
     var t: TestWorker = undefined;
     try t.init(.{});
@@ -1262,6 +1351,30 @@ test "relay: closing cancels each operation by its user_data, closes both socket
     try completeClose(&t, r, &queued);
     try t.expectReleased(&.{bid});
     try t.expectNoSqe();
+}
+
+// #185. io_uring waits for a full socket by polling it, and gives up after 128
+// wakes that led to nothing: the send, or the receive, then ends EAGAIN with
+// nothing moved. Taken for a socket error, that closed a relay with a healthy,
+// slow peer and cut its stream short.
+test "relay: a send or a receive the kernel gives back with EAGAIN is asked for again, and the relay stays" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const bid = t.arrive(r.recv(0), "data", true);
+    const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+    t.fail(s.user_data, .AGAIN, 0);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    const again = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+    try t.expectReleased(&.{});
+    t.fail(r.recv(1), .AGAIN, 0);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    try std.testing.expectEqual(r.recv(1), (try t.expectSqe(.RECV)).user_data);
+    t.complete(again.user_data, 4, 0);
+    try t.expectReleased(&.{bid});
+    try t.expectNoSqe();
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].io_errors.get());
 }
 
 // ADR-0006, #21: a zero-copy send carries its slot in its user_data, so the
@@ -1514,4 +1627,168 @@ test "relay: a quiet backend without a source port is asked for though a busy on
     // Half the turns each, and no more than one a rest together.
     try std.testing.expect(asked[1] >= 4);
     try std.testing.expect(asked[0] + asked[1] <= 11);
+}
+
+/// Give a relay's two sockets real peers, so that what the kernel would
+/// report of them is real: `peers[0]` the client's end, `peers[1]` the
+/// backend's.
+fn connectPeers(r: TestRelay) ![2]sys.fd_t {
+    var peers: [2]sys.fd_t = .{ -1, -1 };
+    errdefer for (peers) |fd| sys.closeFd(fd);
+    for ([_]sys.fd_t{ r.client, r.backend }, &peers) |fd, *peer| {
+        var pair: [2]sys.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair)));
+        defer sys.closeFd(pair[0]);
+        peer.* = pair[1];
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(pair[0], fd)));
+    }
+    return peers;
+}
+
+/// Hold every buffer that is free, as other relays' sends behind a slow peer
+/// would. Returns how many of `bids` it filled.
+fn holdFreeBuffers(t: *TestWorker, bids: *[TestWorker.buffers]u16) !usize {
+    var n: usize = 0;
+    while (t.w.br.available() > 0) : (n += 1) {
+        bids[n] = t.nextFill();
+        try std.testing.expect(t.w.br.noteConsumed(bids[n]));
+        t.w.br.take(bids[n], 0, 0);
+    }
+    return n;
+}
+
+/// The worker's tick `ms` later, as its timeout completes.
+fn tickAfter(t: *TestWorker, ms: u64) void {
+    t.w.now += ms;
+    t.fail((UD{ .op = .tick }).pack(), .TIME, 0);
+}
+
+// #185. A receive with no buffer to take waits for zl4, not for its peer. The
+// peer's bytes, or its end of stream, sit in the socket meanwhile, and a relay
+// closed then as idle is a stream cut short that nothing reports.
+test "relay: idle_timeout does not end a relay whose peer's bytes or end of stream wait for a buffer" {
+    for ([_]enum { bytes, end }{ .bytes, .end }) |waits| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .idle_timeout_ms = 1000 });
+        defer t.deinit();
+        const r = try openRelay(&t);
+        const peers = try connectPeers(r);
+        defer for (peers) |fd| sys.closeFd(fd);
+
+        var bids: [TestWorker.buffers]u16 = undefined;
+        const held = try holdFreeBuffers(&t, &bids);
+        t.fail(r.recv(0), .NOBUFS, 0);
+        try t.expectNoSqe();
+        switch (waits) {
+            .bytes => try std.testing.expectEqual(@as(usize, 4), linux.write(peers[0], "held", 4)),
+            .end => try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(peers[0], linux.SHUT.WR))),
+        }
+        for (0..12) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
+        try std.testing.expectEqual(@as(u64, 3), t.shared.stats[0].local_waits.get());
+
+        // The buffers come back: the receive is submitted, and what waited is
+        // relayed.
+        for (bids[0..held]) |bid| t.w.br.release(bid);
+        t.w.publishBuffers();
+        const rearmed = while (try t.nextSqe()) |s| {
+            if (s.opcode == .RECV) break s; // past the ticks' own entries
+        } else return error.TestExpectedSubmission;
+        try std.testing.expectEqual(r.recv(0), rearmed.user_data);
+        if (waits == .end) {
+            t.complete(r.recv(0), 0, 0);
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 0), linux.read(peers[1], &byte, 1));
+            continue;
+        }
+        var got: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 4), linux.read(r.client, &got, got.len));
+        const bid = t.arrive(r.recv(0), got[0..4], true);
+        const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+        try std.testing.expectEqualStrings("held", sentBytes(s));
+        t.complete(s.user_data, 4, 0);
+
+        // The clock runs from there again: a whole idle_timeout, no more.
+        for (0..3) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        for (0..2) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.closing, r.state(&t));
+        try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    }
+}
+
+// The same shortage excuses nobody whose peers said nothing: their relay ends
+// when it would have without one.
+test "relay: a relay with nothing waiting ends at idle_timeout though its receives wait for buffers" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+
+    var bids: [TestWorker.buffers]u16 = undefined;
+    _ = try holdFreeBuffers(&t, &bids);
+    for ([_]u1{ 0, 1 }) |dir| t.fail(r.recv(dir), .NOBUFS, 0);
+    for (0..3) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    for (0..2) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].local_waits.get());
+    // Nothing is missing from either stream: they end as streams do.
+    try expectResetOnClose(r, false);
+}
+
+/// Whether closing the relay's two sockets resets their peers.
+fn expectResetOnClose(r: TestRelay, want: bool) !void {
+    for ([_]sys.fd_t{ r.client, r.backend }) |fd| {
+        var now: sys.Linger = .{ .seconds = -1 };
+        var len: linux.socklen_t = @sizeOf(sys.Linger);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), &len)));
+        try std.testing.expectEqual(want, now.onoff != 0 and now.seconds == 0);
+    }
+}
+
+// The peer that reads on after `idle_timeout` would find an end of stream
+// behind what the kernel had taken, and the rest missing without a word.
+test "relay: a relay ended by idle_timeout with bytes its peer has not taken resets both peers" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+    const stuck = t.arrive(r.recv(1), "stuck", true);
+    _ = try expectSend(&t, .SEND, r, 1, 0xFFFF, t.w.br.data(stuck)[0..5]);
+    for (0..5) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    try expectResetOnClose(r, true);
+}
+
+// A relay that holds buffers itself is part of the shortage. Were it kept for
+// the bytes it still waits to read, relays whose peers take nothing could hold
+// the whole arena against each other for ever.
+test "relay: a relay whose peer took nothing for idle_timeout ends though its other side waits for a buffer" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+
+    const stuck = t.arrive(r.recv(0), "stuck", true);
+    _ = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(stuck)[0..5]);
+    var bids: [TestWorker.buffers]u16 = undefined;
+    _ = try holdFreeBuffers(&t, &bids);
+    t.fail(r.recv(1), .NOBUFS, 0);
+    try std.testing.expectEqual(@as(usize, 4), linux.write(peers[1], "held", 4));
+    for (0..5) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    // Said for what it was, not as an idle peer.
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].local_wait_closed.get());
+    try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
+    try expectResetOnClose(r, true);
 }

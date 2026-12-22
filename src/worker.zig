@@ -3605,6 +3605,111 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
 }
 
+// #185. A datagram zl4 sheds for a budget of its own is one its peer sent:
+// a flow that only loses datagrams to the cell's overload is not silent, and
+// ending it as idle would hand its next datagram to a new flow.
+test "a UDP flow whose datagrams are shed for its cell's budget does not idle out" {
+    try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, shedIsNotIdle);
+}
+
+fn shedIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+    const s = w.sessions.at(0);
+    s.asked = true; // the request has been sent; its completion is still out
+    const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
+
+    // The request holds the cell's one buffer: a reply, then another request,
+    // are shed, each 80 ms after the last thing heard.
+    w.now += 80;
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, s.state);
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 2, client, "more")), F_MORE | F_BUFFER | (2 << shift)));
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, s.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+
+    // Silent since: it ends on time.
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+}
+
+// #185 and #187 read one time: what is shed keeps the flow from idling out,
+// and its port rests from the last datagram seen, never from an earlier one.
+const LastSeen = enum { shed_reply, shed_request, late_send };
+
+test "the port of a flow that idles out rests from its last datagram, one shed or sent late included" {
+    inline for (comptime std.enums.values(LastSeen)) |last| {
+        try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, struct {
+            fn scenario(fx: *Fixture) !void {
+                try restsFromLastSeen(fx, last);
+            }
+        }.scenario);
+    }
+}
+
+fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
+    const w = &fx.w;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    fx.lc.idle_timeout_ms = 100;
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports);
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    var seen = w.now;
+    switch (last) {
+        .shed_reply => {
+            w.dispatch(posted(request, 4, 0));
+            w.now += 80;
+            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+            w.now += 80;
+            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (2 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
+            seen = w.now;
+        },
+        .shed_request => {
+            w.now += 80;
+            const client = try sys.Addr.parse("127.0.0.1:4000");
+            w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 1, client, "more")), F_MORE | F_BUFFER | (1 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+            w.dispatch(posted(request, 4, 0));
+            seen = w.now;
+        },
+        .late_send => {},
+    }
+    w.now += 90;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, w.sessions.at(0).state);
+    w.now += 90;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+    if (last == .late_send) {
+        // The kernel had held the request back.
+        w.now += 5_000;
+        w.dispatch(posted(request, 4, 0));
+        seen = w.now;
+    }
+    if (last == .shed_reply) w.dispatch(posted(.{ .op = .udp_send_cli, .idx = recv.idx, .gen = recv.gen, .aux = 1 }, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    w.now = seen + 59_990;
+    udp.freePorts(w, 2);
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
+    w.now = seen + 60_020;
+    udp.freePorts(w, 2);
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
+}
+
 // What a refused flow costs in the kernel is the wire suite's to show
 // (udp_admission_pressure). Here: a flow refused without asking is counted as
 // one the kernel refused and holds nothing, and only its own address family's
@@ -4105,6 +4210,37 @@ fn refusedSendRetries(fx: *Fixture) !void {
     w.finishLap();
     try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
     try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 7, .aux = 0xFFFF }) != null);
+}
+
+// #185. Bytes zl4 has and the ring will not take wait for zl4: the peer that
+// sent them is not idle, however long the ring refuses.
+test "idle_timeout does not end a relay whose bytes the ring refuses to send" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSendIsNotIdle);
+}
+
+fn refusedSendIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 9, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1], .last_ms = w.now };
+    w.conn_wheel.push(w.conns.items, ci, 100);
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+    fx.ringRefuses();
+    tcp.kick(w, ci, 0);
+    w.now += 150;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.local_waits.get());
+
+    try fx.ringAccepts();
+    w.finishLap();
+    try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 9, .aux = 0xFFFF }) != null);
+    // Taken by the ring, they wait for the peer that does not read them.
+    w.now += 150;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.closing, c.state);
 }
 
 // The failed send has no notification debt. Its handler re-kicks against a

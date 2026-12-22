@@ -309,6 +309,7 @@ def main():
     ROW['config'] = f'''workers 1
 affinity off
 stats {STATS[0]}:{STATS[1]}
+{'udp_reuse_after 1s' if CASE == 'unknown' else ''}
 buffers 128
 tick 20ms
 buffer_size {4096 if CASE == 'cohort' else 65600}
@@ -348,6 +349,11 @@ listen udp {endpoint(VIP)} {{
                     break
                 except OSError:
                     time.sleep(.02)
+            if CASE == 'unknown':
+                # Without getsockopt zl4 cannot tell which network namespace
+                # it is in, nor so which ports an earlier run used: it opens
+                # no flow for `udp_reuse_after` (#187).
+                time.sleep(1.2)
             run(client, server)
             ROW['after'] = settled()
         finally:
