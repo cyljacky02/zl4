@@ -1328,6 +1328,7 @@ OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', '
 
 # Error series the README names that these cases' proxies never publish.
 NOT_PUBLISHED_HERE = {'zl4_cell_flows_refused': 'only with an enforced cell', 'zl4_control_acquire_refused': 'only with control slots',
+                      'zl4_recovery_acquire_refused': 'only with Recovery reservations, which the product refuses',
                       'zl4_listener_fail_open': 'only with health checks'}
 
 
