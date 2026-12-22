@@ -210,12 +210,12 @@ pub const Ports = struct {
         quiet(fd);
         // What came and was never received is a use too, made just now.
         const last = if (heard(fd)) freshMs() else last_ms + slack_ms;
-        if (self.rule.table) |t| if (portOf(fd)) |port| t.ended(port, freshMs() -| last);
         const due = last + self.rule.after_ms;
         if (due <= now_ms) {
-            sys.closeFd(fd);
+            self.free(fd);
             return false;
         }
+        if (self.rule.table) |t| if (portOf(fd)) |port| t.ended(port, freshMs() -| last);
         self.push(.{ .due_ms = due, .fd = fd, .lid = lid });
         return true;
     }
@@ -240,8 +240,14 @@ pub const Ports = struct {
             self.push(.{ .due_ms = freshMs() + self.rule.after_ms, .fd = r.fd, .lid = r.lid });
             return .again;
         }
-        sys.closeFd(r.fd);
+        self.free(r.fd);
         return .{ .freed = r.lid };
+    }
+
+    /// `fd`'s port has rested. The table says so before anyone can have it.
+    fn free(self: *Ports, fd: sys.fd_t) void {
+        if (self.rule.table) |t| if (portOf(fd)) |port| t.rested(port);
+        sys.closeFd(fd);
     }
 
     /// `fd` is a new flow's socket, connected to `addr` on the port the kernel
@@ -330,7 +336,7 @@ pub const Table = extern struct {
     _: [4096 - 60]u8,
     ports: [65536]Stamp,
 
-    /// 0: never used. `in_use`: by a flow, of a run that lives or did.
+    /// 0: never used, or rested. `in_use`: by a flow, of a run that lives or did.
     /// Otherwise the moment of the last use in tenths of a second since boot,
     /// rounded up, so that a rest read from it is never too short.
     const Stamp = std.atomic.Value(u32);
@@ -351,6 +357,10 @@ pub const Table = extern struct {
 
     fn inUse(t: *Table, port: u16) void {
         t.ports[port].store(in_use, .release);
+    }
+
+    fn rested(t: *Table, port: u16) void {
+        t.ports[port].store(0, .release);
     }
 
     fn ended(t: *Table, port: u16, ago_ms: u64) void {
@@ -644,10 +654,13 @@ test "a run turns down the ports an earlier one used too recently or never gave 
         try testing.expect(!try Lab.free(port));
         sys.closeFd(fd);
     }
-    // Rested, both are free, and the table lets them go.
+    // Rested, both are free, and the table lets them go at once.
     try testing.expectEqual(Ports.Turn.idle, next.turn(sys.nowMs() + 58_000));
     try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
     try testing.expectEqual(Ports.Turn{ .freed = Ports.none }, next.turn(sys.nowMs() + 61_000));
+    try testing.expectEqual(@as(u64, 0), t.restLeft(young, 60_000));
+    try testing.expectEqual(@as(u64, 0), t.restLeft(lost, 60_000));
+    // Nobody saw this one rest: its stamp says how long it has.
     t.ended(young, 1_000);
     try testing.expectEqual(@as(u64, 0), t.restLeft(young, 500));
 
