@@ -80,7 +80,7 @@ RANGES = {'small': (40000, 40031), 'actual': (32768, 60999)}
 PLAIN = ('udp_sessions_opened', 'udp_sessions_active', 'udp_sessions_moved', 'udp_moves_attempted', 'udp_moves_deferred',
          'udp_moves_failed', 'udp_dropped', 'conns_rejected', 'connect_failed', 'udp_source_unavailable', 'io_errors',
          'sq_full', 'cq_overflow', 'stale_gen', 'stale_free')
-REASONS = tuple(MOVE_REASONS) + ('cell_flows', 'budget', 'recovery')
+REASONS = tuple(MOVE_REASONS) + ('cell_flows', 'budget')
 PAIRS = [f'{o}-{r}' for r in RANGES for o in ('AB', 'BA')]
 DIAGONAL = ['AB-small', 'BA-actual']
 PRODUCT = ['product']
@@ -92,14 +92,20 @@ COUNTEREXAMPLES = [f'unfunded-{p}' for p in PAIRS]
 Sock = collections.namedtuple('Sock', 'inode family port peer connected queued drops')
 
 
-def udp_table():
-    """Every UDP socket of this namespace, from the kernel."""
-    out = []
-    for family, table in ((4, 'udp'), (6, 'udp6')):
-        for line in Path('/proc/net', table).read_text().splitlines()[1:]:
-            f = line.split()
-            out.append(Sock(int(f[9]), family, int(f[1].rsplit(':', 1)[1], 16), int(f[2].rsplit(':', 1)[1], 16),
-                            f[3] == '01', int(f[4].split(':')[1], 16), int(f[12])))
+def udp_table(but=()):
+    """This namespace's UDP sockets, from the kernel, but those on the ports
+    `but`: inode -> Sock. The kernel hands a long table out in pieces and can
+    skip a socket when another one closes meanwhile, so it is read three
+    times; what each socket is comes from the last read that had it."""
+    out = {}
+    for _ in range(3):
+        for family, table in ((4, 'udp'), (6, 'udp6')):
+            for line in Path('/proc/net', table).read_text().splitlines()[1:]:
+                port = int(line.split(None, 2)[1].rsplit(':', 1)[1], 16)
+                if port not in but:
+                    f = line.split()
+                    out[int(f[9])] = Sock(int(f[9]), family, port, int(f[2].rsplit(':', 1)[1], 16), f[3] == '01',
+                                          int(f[4].split(':')[1], 16), int(f[12]))
     return out
 
 
@@ -120,23 +126,21 @@ class ConnectGate(Supervisor):
         return errno.ENETUNREACH
 
 
-class Backend:
-    """A UDP server: answers data at once while `answers`, and a check too.
-    Every receipt is kept."""
+class Backend(threading.Thread):
+    """A UDP server on a thread of its own: answers data at once while
+    `answers`, and a check too. Every receipt is kept."""
 
     def __init__(self, name, host):
-        self.name, self.host, self.port, self.answers = name, host, PORTS[name], True
+        super().__init__(daemon=True)
+        self.host, self.port, self.answers = host, PORTS[name], True
         self.sock = socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((host, self.port))
-        self.sock.setblocking(False)
         self.data, self.probes = [], []
+        self.start()
 
-    def take(self):
+    def run(self):
         while True:
-            try:
-                data, peer = self.sock.recvfrom(4096)
-            except BlockingIOError:
-                return
+            data, peer = self.sock.recvfrom(4096)
             (self.probes if data == PROBE else self.data).append((time.monotonic(), data, peer[1]))
             if self.answers:
                 self.sock.sendto(data if data == PROBE else b'R' + data, peer)
@@ -201,11 +205,11 @@ class Run:
     # --- peers -----------------------------------------------------------------
     def pump(self, seconds, enough=lambda: False):
         end = time.monotonic() + seconds
-        socks = [b.sock for b in self.backends.values()] + [f['sock'] for f in self.flows]
+        poll = select.poll()
+        for f in self.flows:
+            poll.register(f['sock'], select.POLLIN)
         while not enough() and (left := end - time.monotonic()) > 0:
-            select.select(socks, [], [], min(left, .005))
-            for b in self.backends.values():
-                b.take()
+            poll.poll(min(left, .005) * 1000)
             for f in self.flows:
                 while True:
                     try:
@@ -270,15 +274,14 @@ class Run:
         range's ports that nothing lasting holds. A check's own socket comes
         and goes with the check and is neither: it is connected and never
         carried a flow."""
-        before = self.inodes()
-        table = [s for s in udp_table() if s.port in self.span]
-        own = before | self.inodes()
+        table = udp_table(self.holder.socks)
+        own = self.inodes()
         data = {f['port'] for f in self.flows}
-        mine = {s.inode: s for s in table if s.inode in own}
+        mine = {i: s for i, s in table.items() if i in own and s.port in self.span}
         self.bindings |= {i for i, s in mine.items() if s.connected and s.port in data}
         passing = {i for i, s in mine.items() if s.connected} - self.bindings
-        return ({i: s for i, s in mine.items() if i not in passing},
-                set(self.span) - {s.port for s in table if s.inode not in passing})
+        lasting = {i: s for i, s in mine.items() if i not in passing}
+        return lasting, set(self.span) - self.holder.socks.keys() - {s.port for s in lasting.values()}
 
     def held(self):
         return {i: s for i, s in self.look()[0].items() if not s.connected}
@@ -294,11 +297,12 @@ class Run:
         """Another program takes every automatic port but `n`. One a check is
         using is had when the check has settled."""
         for _ in range(60):
-            self.holder.take(self.look()[1])
-            if not self.look()[1]:
+            left = self.look()[1]
+            if not left:
                 break
-            self.pump(.05)
-        require(not self.look()[1], 'the other program could not take every free port')
+            self.holder.take(left)
+            self.pump(.03)
+        require(not left, 'the other program could not take every free port')
         self.holder.give(n)
         free = self.look()[1]
         require(len(free) == n, f'{len(free)} free ports, want {n}')
@@ -314,6 +318,7 @@ class Run:
         out.update({f'refused.{r}': wv.value(series, 'zl4_udp_moves_refused', reason=r) for r in REASONS})
         out['early'] = wv.value(series, 'zl4_udp_rejected', direction='down', reason='early')
         if self.moves:
+            out['refused.recovery'] = wv.value(series, 'zl4_udp_moves_refused', reason='recovery')
             for state in ('requested', 'held', 'outstanding'):
                 out[f'recovery.{state}'] = wv.value(series, 'zl4_recovery_reservations', cell='rec', state=state)
             for name in ('granted', 'returned'):
@@ -387,7 +392,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
     def restore(self, name):
         self.backends[name].answers = True
         if not self.udp_checks:
-            self.checks[name] = listen_tcp((self.backends[name].host, CHECK_PORTS[name]))
+            self.checks[name] = listen(self.backends[name].host, CHECK_PORTS[name])
         self.wait_log(f':{PORTS[name]} is UP', self.downs[name])
 
     def open_flows(self, n):
@@ -566,7 +571,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
             socks, now = self.refuse(tag, f)
             self.check('refused.no_socket_left', set(socks) == set(now), before=len(socks), after=len(now))
         port, = self.holder.give(1)
-        self.wait_for('Recovery to take the port given back', 3, lambda: len(self.held()) == 1)
+        self.pump(3, lambda: len(self.held()) == 1)
         self.holds('returned.port_is_held', 1, 0, port)
         self.move(f, 'A', 1)
         self.check('returned.moved_through_it', f['port'] == port, port=port)
@@ -624,8 +629,11 @@ listen udp {VIP[0]}:{VIP[1]} {{
         self.check('held.drops_what_arrives', (now.drops - was.drops, now.queued) == (4, 0), dropped=now.drops - was.drops, queued=now.queued)
         f = self.on('B')[0]
         self.move(f, 'A', 1)
-        self.check('held.none_reaches_a_client', self.scrape()['early'] == 0 and
-                   not [d for got in self.replies.values() for d, _ in got if b'early' in d or not d])
+        strays = [d.decode() for got in self.replies.values() for d, _ in got if b'early' in d or not d]
+        self.check('held.none_reaches_a_client', not strays, got=strays)
+        # Nor did any get as far as the look before the first request.
+        early = self.scrape()['early']
+        self.check('held.none_left_for_the_request', early == 0, seen=early)
         self.unrelated([f])
 
     def case_rollback(self):
@@ -646,8 +654,9 @@ listen udp {VIP[0]}:{VIP[1]} {{
 
     def case_families(self):
         held = self.held()
-        self.check('start.one_socket_per_family', sorted(s.family for s in held.values()) == [4, 6] and
-                   len({s.port for s in held.values()}) == 2, held=[(s.family, s.port) for s in held.values()])
+        if not self.check('start.one_socket_per_family', sorted(s.family for s in held.values()) == [4, 6] and
+                          len({s.port for s in held.values()}) == 2, held=[(s.family, s.port) for s in held.values()]):
+            return
         self.open_flows(4)
         self.leave_free(self.free)
         f = self.on('B')[0]
@@ -682,7 +691,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
             why = [x for x in text.splitlines() if 'min_moves 1 is not supported: this build moves no flow' in x]
             said[how] = {'exit': p.returncode, 'why': why}
             self.check(f'refused.{how}_exits_2_and_says_why', p.returncode == 2 and len(why) == 1 and 'cell rec' in why[0], **said[how])
-        self.check('refused.nothing_bound', not [s for s in udp_table() if s.port == VIP[1]])
+        self.check('refused.nothing_bound', not [s for s in udp_table().values() if s.port == VIP[1]])
         self.start()
         self.open_flows(6)
         self.check('serves.holds_nothing', not self.held(), held=len(self.held()))

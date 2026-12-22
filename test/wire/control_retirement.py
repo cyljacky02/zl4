@@ -418,8 +418,9 @@ class Child:
         """Reap within `timeout` s. Returns (status or None, seconds)."""
         start = time.monotonic()
         if self.status is None:
-            ready, _, _ = select.select([self.pidfd], [], [], timeout)
-            if ready:
+            poll = select.poll()  # select() takes no descriptor above 1023
+            poll.register(self.pidfd, select.POLLIN)
+            if poll.poll(timeout * 1000):
                 _, self.status = os.waitpid(self.pid, 0)
         return self.status, time.monotonic() - start
 
