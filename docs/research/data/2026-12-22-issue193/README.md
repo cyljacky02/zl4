@@ -69,6 +69,11 @@ is about the quiet services. `nginx-alt` in `run.py smoke` is the other setting.
 Socket buffers are the kernel's defaults for every contender, except that
 `zl4`'s busy UDP listeners have `sndbuf 1`, which is part of the profile.
 
+Every zl4 process has a `udp_reuse_dir` of its own, empty at the start of each
+cell. `zl4-2p` needs that: with the default directory for both, the second
+process finds the first one's record in use and opens no UDP flow for
+`udp_reuse_after`.
+
 ### One account for all
 
 What a proxy says of itself is kept in each row and decides nothing.

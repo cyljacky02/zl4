@@ -247,8 +247,12 @@ class Zl4(Contender):
     def write(self, g):
         o = self.opt
         buffers = o.get("buffers", BUFFERS)
+        reuse = f"/dev/shm/zl4-193-{o.get('part', 'one')}"  # of its own, and empty: another run's would close its ports to this one
+        shutil.rmtree(reuse, ignore_errors=True)
+        os.mkdir(reuse, 0o700)
+        shutil.chown(reuse, USER, USER)
         t = [f"workers {self.w}", "affinity on", f"max_conns {o.get('max_conns', SESSION_CAP)}", f"buffers {buffers}", f"stats 127.0.0.1:{o.get('stats', 9600)}",
-             "drain_timeout 10s"]
+             "drain_timeout 10s", f"udp_reuse_dir {reuse}"]
         busy = [lp for p, lp, _ in self.sv if p == "udp" and lp not in self.QUIET] if self.cells else []
         if busy:
             t += ["cell busy {", "    guarantee enforced", "    overload shed", f"    max_buffers {buffers * 7 // 8}", "}"]
