@@ -37,7 +37,8 @@ Run it through udp_admission_pressure.sh: a fresh network namespace with only
 
 Steps: no offer, then each rate, then no offer. `share` is a step's
 exchanges per second over the mean of the two steps without an offer; the
-declared floor is 0.5 for the UDP flow and for the TCP relay at every rate.
+declared floor is 0.5 for the UDP flow and for the TCP relay at every rate, in
+the churn cases at every rate that refuses flows.
 Recovery: while new flows are still offered and refused, the holder closes 64
 ports (16 in the small range); the first flow must open within 250 ms of that
 and the ports must be used, and used again as flows end.
@@ -540,10 +541,13 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 s['udp_share'] = round(s['udp_per_s'] / max(1, base['udp_per_s']), 3)
                 s['tcp_share'] = round(s['tcp_per_s'] / max(1, base['tcp_per_s']), 3)
             floor = 0.0 if case == 'contended' else FLOOR
-            check('the established UDP flow keeps its share', all(s['udp_share'] >= floor for s in offers),
-                  shares=[s['udp_share'] for s in offers], floor=floor)
-            check('the established TCP relay keeps its share', all(s['tcp_share'] >= floor for s in offers),
-                  shares=[s['tcp_share'] for s in offers], floor=floor)
+            # A churn step that refused nothing had a port for every flow. What
+            # it cost is the price of serving them: recorded, not judged.
+            judged = [s for s in offers if not churn or s['zl4']['udp_flows_refused{reason="source"}']]
+            check('the established UDP flow keeps its share', judged and all(s['udp_share'] >= floor for s in judged),
+                  shares=[s['udp_share'] for s in offers], floor=floor, judged=[s['rate'] for s in judged])
+            check('the established TCP relay keeps its share', judged and all(s['tcp_share'] >= floor for s in judged),
+                  shares=[s['tcp_share'] for s in offers], floor=floor, judged=[s['rate'] for s in judged])
             if workers == 2:  # both workers have some of them
                 least = (steps[0]['slowest_flow'] + steps[-1]['slowest_flow']) / 2
                 check('no established flow is left behind', all(s['slowest_flow'] >= 0.25 * least for s in offers),
