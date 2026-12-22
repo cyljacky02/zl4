@@ -46,15 +46,16 @@ Cases:
                       sockets included; each upstream adjustment is named
                       once per run however many flows; SIGTERM exits 0.
                       Control: `nodelay` (default on) and `keepalive on` are
-                      asked on every TCP flow's upstream socket and the
-                      kernel takes them, so no line names them and no
-                      `[error]` line is written.
+                      asked on every TCP flow's upstream socket, and so is
+                      IP_LOCAL_PORT_RANGE as 1 to 65535; the kernel takes
+                      them, so no line names them and no `[error]` line is
+                      written.
   upstream_refused    `log err`, in-range `rcvbuf`/`sndbuf`/`notsent_lowat`
                       and `keepalive on` on a TCP listener; after startup
                       every setsockopt is refused (strace inject): every flow
                       still relays, and each refused upstream kernel option
-                      (the three knobs, TCP_NODELAY, SO_KEEPALIVE and the
-                      three keepalive timers) is named once, with its errno,
+                      (the three knobs, TCP_NODELAY, SO_KEEPALIVE, the three
+                      keepalive timers and IP_LOCAL_PORT_RANGE) is named once, with its errno,
                       not per flow, and as not applied: no line says or
                       implies any part took effect; no `[error]` line is
                       written.
@@ -890,9 +891,10 @@ def udp_trip(tag, timeout=1.0):
 TUNED = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (SO_RCVBUF|SO_SNDBUF|TCP_NOTSENT_LOWAT), \[(-?\d+)\], 4\) = (-?\d+)')
 # The best-effort options zl4 asks on each TCP flow's upstream socket, with
 # what `nodelay on` and `keepalive on` ask (the keepalive timers' defaults).
-UPSTREAM_OPTS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT', 'TCP_NODELAY', 'SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT')
+# IP_LOCAL_PORT_RANGE is asked whatever the settings: 1 to 65535.
+UPSTREAM_OPTS = ('SO_RCVBUF', 'SO_SNDBUF', 'TCP_NOTSENT_LOWAT', 'TCP_NODELAY', 'SO_KEEPALIVE', 'TCP_KEEPIDLE', 'TCP_KEEPINTVL', 'TCP_KEEPCNT', 'IP_LOCAL_PORT_RANGE')
 FLOW_ASKS = dict(TCP_NODELAY=1, SO_KEEPALIVE=1, TCP_KEEPIDLE=60, TCP_KEEPINTVL=10, TCP_KEEPCNT=3)
-ANY_OPT = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP), (' + '|'.join(UPSTREAM_OPTS) + r'), \[(-?\d+)\], 4\) = (-?\d+)')
+ANY_OPT = re.compile(r'setsockopt\(\d+, (?:SOL_SOCKET|SOL_TCP|IPPROTO_TCP|SOL_IP), (' + '|'.join(UPSTREAM_OPTS) + r'), \[(-?\w+)(?: /\*[^*]*\*/)?\], 4\) = (-?\d+)')
 
 
 def errors(out):
@@ -928,7 +930,8 @@ def case_upstream_tuning(exe, root):
     # Successful control: TCP_NODELAY (listener 1, each flow 1) and the
     # keepalive options (each flow 1), asked as `on` asks and taken.
     flow = [m.groups() for m in map(ANY_OPT.search, log.read_text().splitlines()) if m and m.group(1) in FLOW_ASKS]
-    obs = dict(up=up, tcp=tcp, udp=udp, asked={k: sorted(set(v)) for k, v in asked.items()}, counts={k: len(v) for k, v in asked.items()},
+    ranges = [m.group(2, 3) for m in map(ANY_OPT.search, log.read_text().splitlines()) if m and m.group(1) == 'IP_LOCAL_PORT_RANGE']
+    obs = dict(up=up, tcp=tcp, udp=udp, port_ranges=ranges[:8], asked={k: sorted(set(v)) for k, v in asked.items()}, counts={k: len(v) for k, v in asked.items()},
                refused=[c for c in calls if c[2] != '0'], upstream_lines=upstream, panic=[l for l in out.splitlines() if ' panic: ' in l][:1],
                flow_asked={o: sorted({int(v) for k, v, _ in flow if k == o}) for o in FLOW_ASKS},
                flow_counts={o: sum(k == o for k, _, _ in flow) for o in FLOW_ASKS}, flow_refused=[c for c in flow if c[2] != '0'],
@@ -943,6 +946,7 @@ def case_upstream_tuning(exe, root):
                   and all('3221225472` adjusted' in l and '2147483647' in l for l in upstream),
                   flow_options_taken=all(obs['flow_asked'][o] == [v] for o, v in FLOW_ASKS.items()) and not obs['flow_refused']
                   and obs['flow_counts']['TCP_NODELAY'] >= 1 + n and all(obs['flow_counts'][o] >= n for o in FLOW_ASKS),
+                  every_port_searched=len(ranges) >= n and all(r == ('0xffff0001', '0') for r in ranges),
                   no_errors=not obs['errors'],
                   stops=stop['exited_in_window'] and stop['rc'] == 0)
     return obs, checks

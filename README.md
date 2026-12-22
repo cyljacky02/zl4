@@ -583,7 +583,15 @@ shorter as free ports collect. Until the kernel first finds none, every flow
 is asked for, whatever its search costs.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
-range), but their ports are taken per destination. After a connect to a backend
+range), but their ports are taken per destination, and it is slow long before
+the end: the kernel tries every port of one parity first, so with more than
+half the range connected to one backend each further connect took 0.3 to
+0.6 ms instead of 5 us. zl4 has the kernel search all ports at once
+(`IP_LOCAL_PORT_RANGE` 1 to 65535 on each TCP upstream socket, which leaves
+the namespace's `ip_local_port_range` in force); a connect then stays near
+5 us until the last few hundred ports. What that gives up is the parity the
+kernel keeps free for programs that bind port 0. A kernel that refuses the
+option is named once, and the search stays as it was. After a connect to a backend
 found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
 the backends in that state, all of them together, until one finds a port;
 connects in between go to another backend or fail as the kernel's refusal
@@ -1185,7 +1193,8 @@ upstream socket, the same way; an adjustment or refusal there is named once
 per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
 per flow. So is a refusal of what `nodelay on` and `keepalive on` ask on each
 TCP flow's upstream socket, once per kernel option (`TCP_NODELAY`,
-`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), for example
+`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), and of the
+`IP_LOCAL_PORT_RANGE` every TCP upstream socket asks (see "UDP"), for example
 ``upstream sockets: `nodelay on` not applied: setsockopt TCP_NODELAY refused
 with NOPROTOOPT (errno 92); ...``; the flow goes on without it.
 "Once per run" is two process-wide atomic flags per upstream kernel option

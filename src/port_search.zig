@@ -37,11 +37,12 @@
 //!
 //! TCP has the same search and the same harm: 1.7 ms to find no port on a
 //! range of 28,232 (Linux 6.12), and 400 refused connects a second took an
-//! established relay to a seventh of its rate. But its ports are taken per
-//! destination, and the ring makes the connect, where it cannot be timed. So
-//! what is kept is which backends the last connect found no port for, and
-//! those, however many, share one question every `CONNECT_REST_MS`. A
-//! backend with ports left is never held for another's, and one that a port
+//! established relay to a seventh of its rate. (Long before the end it is slow
+//! for another reason, which `sys.searchEveryPort` removes.) But its ports are
+//! taken per destination, and the ring makes the connect, where it cannot be
+//! timed. So what is kept is which backends the last connect found no port
+//! for, and those, however many, share one question every `CONNECT_REST_MS`.
+//! A backend with ports left is never held for another's, and one that a port
 //! is found for is asked freely again.
 
 const std = @import("std");

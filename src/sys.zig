@@ -970,8 +970,9 @@ fn tuningInt(value: u32) i32 {
 
 /// The best-effort options upstream sockets take from their listener (#178),
 /// one per kernel option: `nodelay on` asks TCP_NODELAY, `keepalive on` asks
-/// SO_KEEPALIVE and the three keepalive timers.
-const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt };
+/// SO_KEEPALIVE and the three keepalive timers. `port_range` is no setting:
+/// every TCP upstream socket asks it (`searchEveryPort`).
+const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt, port_range };
 
 /// Whether this run has named an upstream knob's adjustment or refusal.
 const UpstreamSaid = struct {
@@ -1014,12 +1015,40 @@ fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: Upstrea
             .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` timer not applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows go on without this timer setting (best-effort tuning; named once per run)", .{
                 v, errnoName(e), @backingInt(e),
             }),
+            .port_range => comptime unreachable, // searchEveryPort
         };
         return;
     }
     if (value > std.math.maxInt(i32) and firstTime(&said.adjusted))
         deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} is asked; the kernel may limit it further (best-effort tuning; named once per run)", .{
             value, v,
+        });
+}
+
+/// IP_LOCAL_PORT_RANGE, uapi/linux/in.h (Linux 6.3): the low port in the low
+/// half, the high port in the high half. An IPv6 socket takes it too, at
+/// IPPROTO_IP.
+const IP_LOCAL_PORT_RANGE: u32 = 51;
+const EVERY_PORT: u32 = 65535 << 16 | 1;
+
+/// Have a TCP socket's connect look for its source port among all of them at
+/// once. By default the kernel tries every port of one parity before the
+/// first of the other, so once more than half the range has a connection to
+/// one backend, each further connect to it first walks the full half: 0.3 to
+/// 0.6 ms at 14,500 connections on a range of 28,232, against 5 us, inside
+/// the worker's own io_uring_enter, and every flow the worker has waits.
+/// A socket with a range of its own is searched port by port from a random
+/// start instead, whatever that range is. The kernel ignores an end outside
+/// the namespace's `ip_local_port_range`, so 1 to 65535 leaves that range in
+/// force, as it is at each connect. Best-effort: a refusal is named once and
+/// costs time only. What is lost is the parity itself, which the kernel keeps
+/// free for programs that bind port 0.
+fn searchEveryPort(fd: fd_t) void {
+    var v = EVERY_PORT;
+    const e = linux.errno(linux.setsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&v), @sizeOf(u32)));
+    if (e != .SUCCESS and firstTime(&upstream_said[@backingInt(UpstreamKnob.port_range)].refused))
+        deviation("upstream sockets: the search of every source port at once not applied: setsockopt IP_LOCAL_PORT_RANGE refused with {s} (errno {d}); a connect takes longer once half the port range is in use towards its backend (best-effort tuning; named once per run)", .{
+            errnoName(e), @backingInt(e),
         });
 }
 
@@ -1040,6 +1069,7 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     const fd = try socket(family, stype, 0);
     errdefer closeFd(fd);
     if (stream) {
+        searchEveryPort(fd);
         if (opts.nodelay) upstreamTune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, .nodelay, "TCP_NODELAY");
         if (opts.keepalive) {
             upstreamTune(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1, .keepalive, "SO_KEEPALIVE");
@@ -1189,6 +1219,18 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "a TCP upstream socket has its source port searched among all of them, a UDP one as the kernel likes" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    for ([_]u16{ Addr.AF_INET, Addr.AF_INET6 }) |family| for ([_]bool{ true, false }) |stream| {
+        const fd = try makeUpstreamSocket(family, stream, .{});
+        defer closeFd(fd);
+        var range: u32 = undefined;
+        var len: linux.socklen_t = @sizeOf(u32);
+        try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.getsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&range), &len)));
+        try std.testing.expectEqual(@as(u32, if (stream) 0xffff0001 else 0), range);
+    };
 }
 
 test "an address is read from kernel form at any offset, aligned or not" {
