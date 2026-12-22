@@ -281,7 +281,7 @@ SUITES = {
     'policy_send_refusal': runner('policy_send_refusal.sh', 'send_refusal', lists=False),
     'selector_state': runner('selector_state.sh', 'excluded_health dormant_weights fail_open_publication concurrent_flip'),
     'cell_wire': runner('cell_wire.sh', '''cells_serve default_cell cells_scopes cells_ephemeral cells_capacity
-        cells_with_health deadline_impossible dup_cell empty_cell guarantee_enforced implicit_shed min_over_max
+        cells_with_health caps_bound_nothing caps_leave_nothing deadline_impossible dup_cell empty_cell guarantee_enforced implicit_shed min_over_max
         minima_over_capacity overload_unapproved recovery_move refuse_new_shed reserve_implicit reserve_nonconsenting
         reserved_default two_cells undefined_cell deadline_declared deadline_unknown receipts_slots receipts_nofile
         receipts_ports receipts_blind receipts_aux'''),

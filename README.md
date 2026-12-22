@@ -242,6 +242,13 @@ a `best_effort` cell (except consent to a sibling's reserve) or on a
 listener outside an enforced one; a zero send or buffer cap, a
 buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
 `flow_max_pending` above 64, and reserves summing to more than the arena.
+Refused too: send or buffer limits that would leave a cell beside them no
+relay buffer (#185). That is limits whose sum over the other enforced cells
+reaches the arena, and limits that bound no number of buffers at all, such as
+`max_bytes` alone, since an empty request holds a buffer too. `max_buffers`
+or `max_pending` below the arena bounds them, and so does `max_flows` times
+`flow_max_pending`. A cell with `min_buffers` has its own reserve and needs
+none of this from its neighbours.
 
 The stats endpoint adds, only when some cell is enforced:
 `zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
@@ -253,6 +260,68 @@ enforced cell; `zl4_cell_shed` per cell; and `zl4_listener_buffers_held`,
 `zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
 levels sum workers; send and buffer peaks are per-worker maxima. Labels are
 configuration names and fixed enumerations, never a client.
+
+#### Isolating a quiet service from a busy one (#185)
+
+zl4 isolates **listeners in different cells**, when the busy one is a UDP
+listener in an enforced cell whose budgets leave the others their buffers.
+Nothing does this by default. The profile, opt-in:
+
+```
+buffers     128
+buffer_size 4k
+cell bulk {
+    guarantee    enforced
+    overload     shed
+    max_buffers  112        # 16 of the 128 stay for everybody else
+}
+listen udp 0.0.0.0:5301 { cell bulk sndbuf 1 server 10.0.0.9:5301 }
+listen udp 0.0.0.0:5302 { cell bulk sndbuf 1 server 10.0.0.9:5302 }
+listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
+listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
+```
+
+- **The cap does the isolating.** Replies to slow clients hold relay buffers
+  until the kernel takes them. At 112 the cell sheds, and the quiet listeners
+  still have 16. Leave more where they receive larger bursts.
+- **`sndbuf 1` keeps the queue where zl4 counts it.** The kernel raises the
+  request to its floor, 4,608 bytes per listening socket (`tb` in
+  `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
+  waits beyond it waits in relay buffers, under the cap. The kernel's queue
+  is not charged to any budget: count it with the arena.
+- **Size the cap by time, not by memory.** 112 datagrams of 1,200 bytes are
+  about a second of a 1 Mbit/s path. A larger cap delivers more datagrams
+  late, not more in time.
+
+`max_bytes 96000` in the cell beside `max_buffers 112` is the variant called
+`Dd` in #184's comparison, where the profile above is `D`. In all four blocks
+of that comparison `D` delivered more useful bytes, 8% more in total, and `Dd`
+more useful datagrams, 11% more, with a third fewer late ones (1,206 against
+1,888). Both kept every quiet message inside 50 ms, and neither won outright.
+Take `Dd` where small datagrams matter more than volume. (Record:
+`docs/research/data/2026-12-21-issue184-matched-cost-v3/README.md`; one arm64
+guest, a 1 Mbit/s shaped path.)
+
+The bound this profile is held to is that of the
+[acceptance contract](docs/research/2026-12-22-issue185-contract.md). While
+the busy listeners are offered more than their path carries, every message of
+the quiet UDP and TCP listeners is answered whole, 99.9% of them within 50 ms,
+and none is shed. Within 1 s of the overload's end all are on time again, and
+within 10 s nothing is held, pending or parked. It is measured on arm64
+laboratory guests. It is not a deadline on your hardware.
+
+**Not provided**, and no setting asks for it:
+
+- **Isolation between clients of one UDP listener.** They share its socket,
+  and with it one kernel send queue: a client behind a slow path delays the
+  replies to every other client of that listener, and can cost them some.
+  `flow_max_pending` and `flow_max_bytes` limit what one flow holds, not that.
+  Give clients that need isolation a listener of their own, in another cell.
+- **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
+  Each relay is bounded by `recv_high` per direction, in payload bytes, so
+  size `recv_high` and the number of relays to leave the others their buffers.
+- **Isolation of CPU time.** Listeners of one worker share its thread. Offers
+  that saturate a worker slow every listener on it.
 
 Each listener's line names its effective cell (`cell=dns`). The stats
 endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.

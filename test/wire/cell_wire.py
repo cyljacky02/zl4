@@ -434,6 +434,10 @@ REFUSE = {
     'reserve_nonconsenting': (BASE + cell('alpha', 'guarantee enforced', 'overload shed', 'min_buffers 8') +
                               cell('beta', 'overload refuse_new') + one('udp', 'cell alpha') +
                               one('udp', 'cell beta', port=P + 1), ['cell beta', 'overload shed']),
+    'caps_leave_nothing': (BASE + cell('alpha', 'guarantee enforced', 'overload shed', 'max_buffers 256') +
+                           one('udp', 'cell alpha') + one('udp', port=P + 1), ['cell default', 'left no relay buffer', '256']),
+    'caps_bound_nothing': (BASE + cell('alpha', 'guarantee enforced', 'overload shed', 'max_bytes 4k') +
+                           one('udp', 'cell alpha') + one('udp', port=P + 1), ['cell alpha', 'bound no number', 'max_pending']),
     'recovery_move': (BASE + cell('alpha', 'recovery move') + one('udp', 'cell alpha'),
                       ['cell alpha', 'recovery move', 'not supported']),
     # 323 x 1200 B in 500 ms on a declared 1024 kbit/s link (#167 prior art):
@@ -443,7 +447,7 @@ REFUSE = {
 }
 REFUSE_PROBES = {k: [('udp', P)] + ([('tcp', P + 1)] if k == 'minima_over_capacity' else []) for k in REFUSE}
 
-for name in ('reserve_implicit', 'reserve_nonconsenting'):
+for name in ('reserve_implicit', 'reserve_nonconsenting', 'caps_leave_nothing', 'caps_bound_nothing'):
     REFUSE_PROBES[name].append(('udp', P + 1))
 
 OBJECTIVE = {
