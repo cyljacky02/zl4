@@ -43,6 +43,18 @@ import threading
 import time
 import urllib.request
 
+# Every case there is. release-gate.py requires the manifest to name exactly
+# these, and reads them from here: keep this a literal.
+CASES = (
+    "udp/exact-recipient",
+    "tcp/bytes-and-eof",
+    "udp/established-under-port-exhaustion",
+    "control/planted-wrong-recipient",
+    "control/planted-altered-payload",
+    "control/planted-missing-pressure",
+    "control/planted-absent-workload",
+)
+
 LO = "127.0.0.1"
 UDP_LISTEN, TCP_LISTEN, STATS = 31001, 31002, 31900
 UDP_A, UDP_B, UDP_TAMPER, TCP_A, TCP_B = 32001, 32002, 32003, 32011, 32012
@@ -137,6 +149,8 @@ def proc_status(pid):
 def main(argv):
     candidate, suite, case, attempt, revision, record = argv[1:7]
     name = f"{suite}/{case}"
+    if name not in CASES:
+        sys.exit(f"wire_case.py: no case {name}")
     # A watchdog or failed writer leaves a partial, unsealable record on
     # the shared attempt volume rather than only in the guest's /tmp.
     progress = open(record, "x", buffering=1)

@@ -4,6 +4,12 @@
 for the connected workflows, stricter accounting and new live receipts.
 The scope limitations below describe this original run.
 
+**Since then the gate requires a release's full coverage:** exactly the
+kernels in `test.yml`, every case `wire_case.py` runs, and the four planted
+controls. Recounted today, every receipt here also fails for its lanes. The
+exit 0 results below and in the follow-up are what the gate of that revision
+said; they never qualified a release.
+
 What #192 asks: a release decision that depends on complete, attributable
 outcomes of the candidate binary itself, never on aggregate counts, a
 successful wrapper, a source revision alone, or a historical recount.
@@ -102,3 +108,14 @@ lane 6.18.68 (`lab-6.18.68.tsv`). That is a lab lane, not the required
   EOF, and an established UDP flow under port exhaustion. They are not the
   #167 matrix. A recount of this directory by `release-gate-test.sh` is a
   consistency check. It is not a product test.
+- **The committed negative is archived evidence.** The binary that made
+  `live/neg-mutant` is not in the repository. Recounted as captured, under
+  another candidate, every attempt also fails for its binary, so that exit 1
+  says nothing about the defect. The self-tests therefore also file the same
+  records, and the sound proxy's, under one build's identity, never touching
+  what the peers saw or the outcome. `release-gate-test.sh` changes only the
+  revision, digest and version lines; the other two also relabel the kernel,
+  and the packaging test the architecture. The sound records pass, and the
+  defective proxy's fail for what its peers received. That shows the
+  gate, `wire-lane.sh` and the packaging command act on a genuine negative.
+  It runs no proxy and authorizes nothing.
