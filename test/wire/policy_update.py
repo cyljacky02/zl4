@@ -2546,7 +2546,9 @@ def selftest():
             ('list_reworded', True, readme.replace(into, 'splits losses into ')),
             ('series_dropped', True, readme.replace('`zl4_peer_resets`', 'resets'))):
         if text == readme:
-            raise RuntimeError(f'readme.{name}: nothing was planted; the README changed, update this control')
+            results.append(False)
+            print('FAIL', f'readme.{name}', 'nothing was planted: the README is missing or reworded, update this control')
+            continue
         expect(f'readme.{name}', refused, lambda text=text: readme_agrees(text))
 
     # The arm64 instructions a held borrow trapped on (1f48e6f), and near misses.
