@@ -46,22 +46,41 @@ Scenarios (every one prints one JSON row; see `verdict`):
              reuse   the head is a TCP relay's receive; the relay expires in a
                      pool of 16 that is full, so the next connection takes
                      its slot, and its receives park at the tail
-             refuse  B0 is the head. As the credit returns, 64 connections
+             refuse  B2 is the head, then B1 and B0: against the order of
+                     the listeners, so that a waiter put back by any scan
+                     of them shows. Served, they must come in the order
+                     they parked. As the credit returns, 64 connections
                      arrive in the same lap and fill the queue with their
-                     connects and deadlines, and the next 5 enters that only
-                     submit are refused (worker_trace.py): those that would
-                     make room for the idle receive's turn, for B0's turn and
-                     for the no-op after each, and the lap's own between them.
-                     The queue then empties before B1's turn
-             refuse_long  the same, with every such enter refused for 150 ms:
-                     the refusal lasts longer than the queue of waiters
+                     connects and deadlines, and the next 5 enters that offer
+                     entries are refused (worker_trace.py). A worker that
+                     takes a turn before it has room spends A's idle
+                     receive's turn and B2's on them, and the queue empties
+                     before B1's
+             refuse_long  the same, refused for --refuse-ms (150): longer
+                     than the queue of waiters. 72 connections arrive, more
+                     than the queue has room for, so connects are refused
+                     too, and each must reach its server within the same
+                     bound. --refusal says which enters.
+                     all (default): every one that offers entries, as a
+                     kernel out of memory does, so nothing can be served
+                     until it ends. At most 300 ms: soon after, the worker
+                     gives the ring up and the process stops, which is
+                     control_retirement.py's `withhold`. submit: only those
+                     that do not also wait, for as long as asked. The worker
+                     waits every lap, so the queue empties all the same and
+                     the refusal must cost the waiters nothing
            The FREE credits then return and nothing else does: A keeps its
            buffers and no client sends again. Every waiter behind the head
            must reach its backend within --bound ms, which is far less than
            the tick (2 s), and the return is timed right after a tick, so a
-           tick cannot be what saved it. Under a refusal the bound runs from
-           its end. B0, whose own turn was refused, comes by the next tick,
-           as documented. The retired receive must deliver nothing.
+           tick cannot be what saved it. Under a refusal of every enter the
+           bound runs from its end, and the head, whose turn was refused, is
+           held to it like the others. While a refusal lasts the worker must
+           not spin: at most 2 enters a millisecond and 5% of a CPU, beyond
+           what the connections cost. The retired receive must deliver
+           nothing. `--tick 250ms`, the default of a deployment, is for
+           refuse_long alone: a refusal longer than the tick, which proves
+           nothing about what saved the waiters.
            `--pressure off` is the control: the same steps with every buffer
            free, nothing parked, each request there within the bound of its
            send. `--plant withhold` never returns the credit and must fail
@@ -111,6 +130,8 @@ ap.add_argument('--tick', default=None, help='worker tick (5s; strand 2s); long 
 ap.add_argument('--cause', choices=('none', 'retire', 'reset', 'reuse', 'refuse', 'refuse_long'), default='none', help='strand')
 ap.add_argument('--pressure', choices=('on', 'off'), default='on', help='strand: off is the control')
 ap.add_argument('--bound', type=float, default=250, help='strand: ms from the credit to the last waiter')
+ap.add_argument('--refusal', choices=('all', 'submit'), default='all', help='strand refuse_long: which enters')
+ap.add_argument('--refuse-ms', type=int, default=150, help='strand refuse_long: for how long')
 ap.add_argument('--plant', choices=('withhold',), default=None, help='strand: a fault that must fail')
 ap.add_argument('--window', type=float, default=1.1, help='seconds observed before relief')
 ap.add_argument('--label', default='')
@@ -139,8 +160,12 @@ if args.free is None:
     args.free = {'credit': 7, 'fair': 3, 'zero': 0, 'nopress': count, 'strand': 3}[args.scenario]
 strand = args.scenario == 'strand'
 args.tick = args.tick or ('2s' if strand else '5s')
-if strand and (large or not 0 < args.free < count // 8 or args.tick != '2s'):
-    invalid('strand: small geometry, 0 < free < count/8, tick 2s')
+refuse_long = args.cause == 'refuse_long'
+if strand and (large or not 0 < args.free < count // 8 or args.tick not in ('2s', '250ms')[:1 + refuse_long]):
+    invalid('strand: small geometry, 0 < free < count/8, tick 2s (or, for refuse_long, 250ms)')
+if not refuse_long and (args.refusal, args.refuse_ms) != ('all', 150) or args.refuse_ms <= 0 \
+        or args.refusal == 'all' and args.refuse_ms > 300:
+    invalid('--refusal and --refuse-ms are for refuse_long; all of them for 300 ms at most')
 if not strand and (args.cause != 'none' or args.pressure != 'on' or args.plant):
     invalid('--cause, --pressure and --plant are for strand')
 if args.plant and (args.pressure == 'off' or args.cause.startswith('refuse')):
@@ -273,6 +298,8 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            paced=args.paced, burst=args.burst, first=args.first if args.scenario == 'fair' else None,
            waiters=args.waiters if args.scenario == 'fair' or bulk else None, stream=args.stream, rate=args.rate if args.stream else None, batch=args.batch if args.stream else None, window_s=args.window, label=args.label)
 if strand:
+    if refuse_long:
+        row.update(refusal=args.refusal, refuse_ms=args.refuse_ms)
     row.update(cause=args.cause, pressure=args.pressure, bound_ms=args.bound, plant=args.plant,
                role='requirement' if args.pressure == 'on' and args.cause != 'none' else 'control')
 row['checks'] = {}
@@ -346,8 +373,10 @@ def press(dev, sock, dsts, target):
 def run_strand():
     """The `strand` scenario, from sessions opened to its rules."""
     cause, pressed = args.cause, args.pressure == 'on'
-    tick_s = 2.0
+    tick_s = {'2s': 2.0, '250ms': .25}[args.tick]
     socks = []       # TCP sockets to close before the stop
+    crowd = {'refuse': 64, 'refuse_long': 72}.get(cause, 0)
+    taken = []       # when the server took each of them
     w = row['witness'] = {}
 
     def reached(pred, timeout):
@@ -451,7 +480,7 @@ def run_strand():
             park('relay T client receive', 1, lambda: head.sendall(b'u'))
             if cause == 'reset':
                 park('relay T server receive', 1, lambda: far.sendall(b'd'))
-        for n in names:
+        for n in reversed(names) if crowd else names:
             park(f'listener {n}', 1, lambda: send_one(n, 0))
             if not pressed:
                 drain(time.monotonic() + args.bound / 1000, lambda: got[n])
@@ -500,7 +529,18 @@ def run_strand():
                 (tid,) = worker_trace.worker_tids(row['pid'], 1)
                 tracer = worker_trace.WorkerTracer(tid).attach()
                 tracer.hold('entry')
-            socks.extend(socket.create_connection((host, T_PORT), 2) for _ in range(64))
+
+            def serve():
+                while len(taken) < crowd:
+                    try:
+                        socks.append(tsrv.accept()[0])
+                    except OSError:   # closed at the end, or nothing for 2 s
+                        return
+                    taken.append(rel(time.time_ns()))
+
+            threading.Thread(target=serve, daemon=True).start()
+            crowd_ms = rel(time.time_ns())
+            socks.extend(socket.create_connection((host, T_PORT), 2) for _ in range(crowd))
         else:
             next_tick()
         # --- the credit, and nothing else ------------------------------------------
@@ -511,17 +551,32 @@ def run_strand():
         if pressed and not args.plant:
             cmd('tc qdisc del dev slow2 root')
         if tracer:
+            def spent_ns():
+                return int(Path(f'/proc/{p.pid}/task/{tid}/schedstat').read_text().split()[0])
+
             tracer.refuse_next = 5 if cause == 'refuse' else None
-            tracer.mode = 'refuse_submit'
+            tracer.mode = 'refuse_submit' if args.refusal == 'submit' else 'refuse_all'
             tracer.release()
-            if cause == 'refuse_long':
-                time.sleep(.15)
-                if any(got[n] for n in names) or select.select(list(by_backend), [], [], 0)[0]:
-                    invalid('a request was submitted while the enters were refused')
+            deadline = time.monotonic() + 1
+            if refuse_long:
+                # From the first one refused: the lap that takes the
+                # connections is a long one, traced.
+                while not tracer.refused['enter'] and time.monotonic() < deadline:
+                    time.sleep(.0005)
+                began, enters, cpu = time.monotonic(), tracer.enters, spent_ns()
+                time.sleep(args.refuse_ms / 1000)
+                enters, cpu = tracer.enters - enters, spent_ns() - cpu
+                lasted = (time.monotonic() - began) * 1000
+                w['refusal'] = dict(ms=round(lasted, 1), enters=enters, cpu_ms=round(cpu / 1e6, 3))
+                # Seating the connections comes on top: 150 enters, 8 ms.
+                rule('strand.refusal_does_not_spin', enters <= 2 * lasted + 150 and cpu / 1e6 <= .05 * lasted + 8,
+                     f'the worker entered the ring {enters} times and ran {cpu / 1e6} ms in a refusal of {lasted} ms')
+                if args.refusal == 'all':
+                    if any(got[n] for n in names) or select.select(list(by_backend), [], [], 0)[0]:
+                        invalid('a request was submitted while the enters were refused')
+                    credit_ms = rel(time.time_ns())
                 tracer.mode = 'pass'
-                credit_ms = rel(time.time_ns())
             else:
-                deadline = time.monotonic() + 1
                 while tracer.refused['enter'] < 5 and time.monotonic() < deadline:
                     time.sleep(.0005)
                 credit_ms = rel(time.time_ns())
@@ -530,25 +585,28 @@ def run_strand():
             w['sq_full'] = metrics()['sq_full']
             if not w['refused_enters'] or not w['sq_full']:
                 invalid(f'the ring refused nothing: {w}')
-        spent = names[:1] if tracer else []   # its turn went to a full queue
-        behind = [n for n in names if n not in spent]
-        drain(time.monotonic() + args.bound / 1000 + .05, lambda: all(got[n] for n in behind))
+        drain(time.monotonic() + args.bound / 1000 + .05, lambda: all(got[n] for n in names))
         after = metrics(STRAND_KEYS)
         row['ages_ms'] = {n: round(got[n][0] - (credit_ms if pressed else sent_at[n][0]), 3) if got[n] else None
                           for n in names}
-        for n in behind:
+        for n in names:
             age = row['ages_ms'][n]
             rule(f'strand.{n}_served_within_bound', age is not None and age <= args.bound,
                  f'{n}: {age} ms after {"the credit returned" if pressed else "its send"}, bound {args.bound}')
-        if spent and not args.plant:
-            if got['B0']:
-                invalid('B0 was served with the others: its turn was not refused')
+        if tracer:
+            order = sorted((n for n in names if got[n]), key=lambda n: got[n][0])
+            rule('strand.served_in_parking_order', order == names[::-1], f'served {order}, parked {names[::-1]}')
+        if refuse_long:
+            since = credit_ms if pressed else crowd_ms
+            while len(taken) < crowd and rel(time.time_ns()) <= since + args.bound:
+                time.sleep(.002)
+            row['connections'] = dict(offered=crowd, served=len(taken), last_ms=round(max(taken, default=0) - since, 3))
+            rule('strand.connections_served_within_bound', len(taken) == crowd and max(taken) - since <= args.bound,
+                 f'{row["connections"]}, bound {args.bound}')
+        if tracer and bad:
             drain(time.monotonic() + tick_s + .1, lambda: all(got[n] for n in names))
-            # When each came after all, a waiter past the bound included.
+            # When a waiter past the bound came after all.
             row['ages_by_next_tick_ms'] = {n: round(got[n][0] - credit_ms, 3) if got[n] else None for n in names}
-            age = row['ages_by_next_tick_ms']['B0']
-            rule('strand.refused_head_served_by_next_tick', age is not None and age <= tick_s * 1000 + args.bound,
-                 f'B0, its turn refused: {age} ms, want its retry at the next tick')
         w['held_after'] = after['bufs_held']
         if pressed and not args.plant and after['bufs_held'] != held_target:
             invalid(f'A\'s pressure changed: held {after["bufs_held"]}, not {held_target}')
