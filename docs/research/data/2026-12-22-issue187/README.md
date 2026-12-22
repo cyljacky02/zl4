@@ -15,7 +15,7 @@ are new, on the source with #173 merged.
 
 | file | what |
 |---|---|
-| `mutate.py` | eleven negative controls, one mutation of the source each |
+| `mutate.py` | thirteen negative controls, one mutation of the source each |
 | `lane.sh` | builds and runs everything below from a `git archive`, on a lab guest |
 | `cost.py`, `cost.sh` | worker CPU, kernel memory and descriptors per new flow |
 
@@ -35,7 +35,7 @@ Rows are `test/wire/udp_port_reuse.py` (P) and `test/wire/udp_retiring.py` (R;
 | Active, retiring and allocatable apart | R, every row: against receipts at the client that prove a generation still owes replies | `early-release` |
 | Each claim released at its terminal event | R (slot, credit); P `stop`, `cell` and R's final account (the port, at the end of its rest) | `early-release`, `rest-is-session`, `no-cell-limit` |
 | A failed replacement is never published | R: a deferred move leaves no new connected socket and one refusal | #172's and #173's records |
-| A late reply is never attributed to a different client: within `udp_reuse_after` | P `late`, `distance`, `restart`, `killed`, `beside`, `untrusted`; R's late datagram to generation 0, now unconditional | `no-rest`, `deaf`, `no-lookup`, `trust-lost`, `no-wait` |
+| A late reply is never attributed to a different client: within `udp_reuse_after` | P `late`, `distance`, `restart`, `killed`, `beside`, `heard-stop`, `heard-cut`, `heard-kill`, `untrusted`; R's late datagram to generation 0, now unconditional | `no-rest`, `deaf`, `no-lookup`, `trust-lost`, `no-wait`, `blind-end`, `rest-unmarked` |
 | Both peers, an unaffected VIP; reordering is not migration; no reliance on generation numbers | R: backend, source port and socket table identify a binding, never reply order; the sibling VIP keeps its port | as above |
 | A flow that has rested costs nothing more | P `silent` | `from-close` |
 | Recovery (#173) takes no port others share while the old one rests | `recovery_capacity.py`, every move | `refill-early` |

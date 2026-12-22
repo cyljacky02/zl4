@@ -28,8 +28,13 @@ the automatic port range the case needs, no root.
              clients at once, and on none of the ports used too recently
   killed     the same after SIGKILL with flows open: nobody recorded their
              end, so their ports rest from their discovery
-  beside     the same with no successor: two runs serve side by side, and one
+  beside     as `killed` with no successor: two runs serve side by side, and one
              is killed; the other takes none of its ports before they rested
+  heard-stop one automatic port. While it rests, one late datagram reaches it,
+             and the run stops before it has looked: its successor lets the
+             port carry a flow only after the distance from that datagram
+  heard-cut  the same with the worker stopped, so that main cuts the stop
+  heard-kill the same with SIGKILL
   untrusted  a table that other users could have written: no new flow for the
              distance after the start, which the log says, and then all
   cell       one cell's backend is gone, so its flows end as fast as they are
@@ -58,7 +63,10 @@ import sys
 import tempfile
 import time
 
-CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'beside', 'untrusted', 'cell', 'stop')
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from stop_deadline import NR, Stopped  # noqa: E402
+
+CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'beside', 'heard-stop', 'heard-cut', 'heard-kill', 'untrusted', 'cell', 'stop')
 H = '127.0.0.1'
 VIP, OTHER, STATS, BACK, GONE, STATS2 = ((H, 2801 + i) for i in range(6))
 now = time.monotonic
@@ -410,6 +418,53 @@ def successor(a, td, row, check, kill, beside=False):
     check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
 
 
+def heard(a, td, row, check, end):
+    q = 4.0
+    conf = 'workers 1\nudp_reuse_after 4s\ndrain_timeout 0\nstop_timeout 1s\n' + listener('300ms')
+    z = Zl4(a, td, conf)
+    port = PORTS[0]
+    require(port == PORTS[1], 'one automatic port')
+    p = Peers()
+    first = p.client()
+    p.ask(first)
+    require(p.answered(first), 'the first flow is served')
+    until(lambda: scrape()['udp_ports_resting'] == 1, 2, 'the flow ends and its port rests')
+    if end == 'cut':
+        z.pid = z.p.pid
+        tids = [t for t in map(int, os.listdir(f'/proc/{z.pid}/task'))
+                if Path(f'/proc/{z.pid}/task/{t}/syscall').read_text().split()[0] == str(NR['enter'])]
+        require(len(tids) == 1, f'one worker waits in its ring: {tids}')
+        Stopped(z, tids[0])
+    time.sleep(max(0, p.last_use(port) + 2.5 - now()))
+    before = bound(port)
+    require(len(before) == 1, f'zl4 holds the port: {before}')
+    # Planted: a reply to the first client that comes after its flow.
+    p.back.sendto(b'late', (H, port))
+    planted = now()
+    hit = bound(port)
+    require(len(hit) == 1 and hit[0][0] > before[0][0], f'the late datagram arrived on the port: {before} {hit}')
+    rc, took = z.stop(signal.SIGKILL if end == 'kill' else signal.SIGTERM)
+    require(rc == dict(stop=0, cut=3, kill=-9)[end], f'the run ended as asked: {rc}')
+    until(lambda: not bound(port), 2, 'the port is nobody\'s')
+    require(now() < planted + 1.4, 'the run ended before the port had rested without the late datagram')
+    z = Zl4(a, td, conf)
+    k = p.client()
+
+    def served():
+        p.ask(k)
+        return p.answered(k, 0.05)
+    until(served, 3 * q, 'the port serves again')
+    silent = next(s[2] for s in p.seen if s[1] == k) - planted
+    row.update(end_ms=took, start_ms=z.start_ms)
+    check('the next run\'s flow has the port only after the distance from the late datagram', p.port_of(k) == port and silent >= q,
+          silent_s=round(silent, 3), port=p.port_of(k))
+    # What an orderly end saw is written down; after another, the port rests
+    # from when the next run finds it.
+    check('and no later than the rule asks', silent <= q + (0.5 if end == 'stop' else 1.5), silent_s=round(silent, 3))
+    row['exit'] = z.stop()
+    check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
+
+
 def untrusted(a, td, row, check):
     q = 2.0
     shm = Path('/dev/shm') / f'zl4-reuse-test-{os.getpid()}'
@@ -538,7 +593,8 @@ def main():
             try:
                 dict(late=late, silent=silent, distance=distance, untrusted=untrusted, cell=cell, stop=stop,
                      restart=lambda *x: successor(*x, kill=False), killed=lambda *x: successor(*x, kill=True),
-                     beside=lambda *x: successor(*x, kill=True, beside=True))[a.case](a, td, row, check)
+                     beside=lambda *x: successor(*x, kill=True, beside=True),
+                     **{f'heard-{e}': (lambda *x, e=e: heard(*x, end=e)) for e in ('stop', 'cut', 'kill')})[a.case](a, td, row, check)
             finally:
                 sp.run(['pkill', '-KILL', '-P', str(os.getpid())])
                 row['log'] = [ln for f in sorted(Path(td).glob('log*')) for ln in f.read_text(errors='replace').splitlines()

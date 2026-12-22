@@ -22,7 +22,12 @@ MUT = {
     # The next run does not look at what the last one used.
     'no-lookup': ('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n"),
     # A port still marked in use by a run that is gone counts as rested.
-    'trust-lost': ('reuse', "            t.ports[port].store(stampAt(now), .release);\n            return after_ms;\n", "            return 0;\n"),
+    'trust-lost': ('reuse', "        if (was == in_use) return after_ms;\n", "        if (was == in_use) return 0;\n"),
+    # A run that ends in order does not look at what rests.
+    'blind-end': ('reuse', "self.free(r.fd, if (heard(r.fd)) freshMs() else ", "self.free(r.fd, if (false) freshMs() else "),
+    # A resting port is entered as last used when its rest began.
+    'rest-unmarked': ('reuse', "            self.free(fd, last);\n            return false;\n        }\n",
+                      "            self.free(fd, last);\n            return false;\n        }\n        if (self.rule.table) |t| if (portOf(fd)) |port| t.used(port, last);\n"),
     # A table that cannot be trusted is no reason to wait.
     'no-wait': ('reuse', "    if (wait > 0) rule.opens_at_ms = freshMs() + wait;\n", ""),
     # A reservation takes a port at the retirement, while the old one rests.
@@ -40,6 +45,8 @@ MUT = {
 }
 # What a mutation above needs changed with it.
 ALSO = {
+    # The table would turn the port down in this run too.
+    'no-rest': [('reuse', "        if (left == 0) return port;\n", "        if (left == 0 or left > 0) return port;\n")],
     'early-release': [('udp', "        w.shared.budgets.retired(&w.shared.budgets.ledgers[w.id], s.lid);\n        w.shared.budgets.ledgers[w.id].detach(si);\n",
                        "        w.shared.budgets.ledgers[w.id].detach(si);\n"),
                       ('udp', "    w.stats.udp_sessions_retiring.add(-1);\n", "")],

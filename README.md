@@ -648,16 +648,19 @@ ended because it was idle that long gives its port back at once.
 * A resting port is no session: it is not in `zl4_udp_sessions_*`, holds no
   slot and no flow credit, and neither a drain nor a stop waits for it.
 * The next run keeps the rule. The last use of each port is kept in shared
-  memory, a file of 260 kB named after the user and the network namespace in
+  memory, a file of 530 kB named after the user and the network namespace in
   `udp_reuse_dir` (`/dev/shm`; any directory on tmpfs), which survives the
   process however it ends. The next run serves new flows at once and turns
-  down only the ports still too young. A port that a killed run had in use
-  rests from the moment it is found. If the file cannot be had or trusted
-  (another owner or mode, not on tmpfs, not this version's, left empty or half
-  written), no new UDP flow is opened until `udp_reuse_after` past the start,
-  and the start says so. A run that has no file leaves no record either: the
-  next one, if it has a file again, does not know what that run used. Runs side
-  by side share the file.
+  down only the ports still too young. An orderly end looks at each resting
+  port once more, so a datagram that came until then counts. After a kill, or
+  a stop cut at its deadline, nobody can say what came last: a port that was
+  in use or resting then rests anew, from the moment the next run finds it; if
+  that was every port, new flows wait as long. If the file cannot be had or
+  trusted (another owner or mode, not on tmpfs, not this version's, left empty
+  or half written), no new UDP flow is opened until `udp_reuse_after` past the
+  start, and the start says so. A run that has no file leaves no record either:
+  the next one, if it has a file again, does not know what that run used. Runs
+  side by side share the file.
 
 Why the sockets are held and no port is chosen: the kernel is the only one who
 knows which ports other programs, other workers and
@@ -672,6 +675,9 @@ buffer 1 us and nothing.
 
 What this does not cover:
 
+* **The moment between the last look at a resting socket and its close.** They
+  are two steps of one thread, which can be held up between them. A datagram
+  that lands there is dropped and starts no rest.
 * **A reply later than `udp_reuse_after`.** After that much silence the port
   may be another client's, and a datagram the backend then sends for the first
   one is delivered to the second. The rule makes that rarer the longer the

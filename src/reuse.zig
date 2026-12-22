@@ -28,19 +28,24 @@
 //!
 //! Across runs. The last use of each port, and which are in use, are in a
 //! small table in shared memory, a file on tmpfs that outlives the process
-//! however it ends. It is written when a flow opens and ends, not per
-//! datagram. A run looks up the port the kernel gave it. Too young, its
-//! socket rests for what is left; still marked in use although the kernel
-//! gave it away, its user is gone without a word, so it rests for Q from now.
-//! Either way the kernel is asked again and does not offer that port again.
+//! however it ends. It is written when a flow opens and when its port has
+//! rested, not per datagram: in between the port is marked in use, for what
+//! reaches it while it rests is known only once somebody looks. A run that
+//! ends in order looks at each resting socket once more and writes down when
+//! its port was last used. A run looks up the port the kernel gave it. Too
+//! young, its socket rests for what is left; still marked in use although the
+//! kernel gave it away, its user is gone without a word, so it rests for Q
+//! from now. Either way the kernel is asked again and does not offer that port
+//! again.
 //! Runs side by side share the table: a port one of them holds is never given
 //! to another, so no entry has two writers. A run that has no table it can
 //! trust opens no new UDP flow until Q after its start.
 //!
 //! Not covered: a reply later than Q; what other programs do with a port
 //! before or after zl4; address translation behind zl4; a run of another
-//! user, on another tmpfs, or before a reboot; and a datagram that lands in
-//! the microseconds between the last look at a socket and its close.
+//! user, on another tmpfs, or before a reboot; and a datagram that lands
+//! between the last look at a socket and its close, two steps between which
+//! the thread can be held up.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -182,9 +187,11 @@ pub const Ports = struct {
         if (rule.after_ms > 0) try self.resting.ensureTotalCapacityPrecise(std.heap.page_allocator, room);
     }
 
-    /// The run is over: its table says when each port was last used.
+    /// The run is over. What rests is looked at once more, and the table then
+    /// says when its port was last used. A run that ends without this leaves
+    /// them marked in use.
     pub fn deinit(self: *Ports) void {
-        for (self.resting.items) |r| sys.closeFd(r.fd);
+        for (self.resting.items) |r| self.free(r.fd, if (heard(r.fd)) freshMs() else r.due_ms - self.rule.after_ms);
         self.resting.deinit(std.heap.page_allocator);
         self.* = .{};
     }
@@ -212,10 +219,9 @@ pub const Ports = struct {
         const last = if (heard(fd)) freshMs() else last_ms + slack_ms;
         const due = last + self.rule.after_ms;
         if (due <= now_ms) {
-            self.free(fd);
+            self.free(fd, last);
             return false;
         }
-        if (self.rule.table) |t| if (portOf(fd)) |port| t.ended(port, freshMs() -| last);
         self.push(.{ .due_ms = due, .fd = fd, .lid = lid });
         return true;
     }
@@ -238,17 +244,17 @@ pub const Ports = struct {
         if (r.due_ms > now_ms) return .idle;
         _ = self.resting.pop();
         if (heard(r.fd)) {
-            if (self.rule.table) |t| if (portOf(r.fd)) |port| t.ended(port, 0);
             self.push(.{ .due_ms = freshMs() + self.rule.after_ms, .fd = r.fd, .lid = r.lid });
             return .again;
         }
-        self.free(r.fd);
+        self.free(r.fd, r.due_ms - self.rule.after_ms);
         return .{ .freed = .{ .lid = r.lid, .fd = r.fd } };
     }
 
-    /// `fd`'s port has rested. The table says so before anyone can have it.
-    fn free(self: *Ports, fd: sys.fd_t) void {
-        if (self.rule.table) |t| if (portOf(fd)) |port| t.rested(port);
+    /// Give `fd`'s port back, last used at `last_ms`. The table says so before
+    /// anyone can have it.
+    fn free(self: *Ports, fd: sys.fd_t, last_ms: u64) void {
+        if (self.rule.table) |t| if (portOf(fd)) |port| t.used(port, last_ms);
         sys.closeFd(fd);
     }
 
@@ -285,6 +291,7 @@ pub const Ports = struct {
         };
         const left = t.restLeft(port, self.rule.after_ms);
         if (left == 0) return port;
+        t.inUse(port); // resting here from now on
         quiet(fd);
         self.push(.{ .due_ms = freshMs() + left, .fd = fd, .lid = none });
         return null;
@@ -344,61 +351,59 @@ pub const Table = extern struct {
     /// reboots, and the boot. A file of another is started afresh.
     netns: u64,
     boot: [40]u8,
-    /// Uses before this are unknown (`stampNow` units).
-    unknown_until: u32,
-    _: [4096 - 60]u8,
+    /// Uses before this are unknown (`bootNs`).
+    unknown_until: u64,
+    _: [4096 - 64]u8,
     ports: [65536]Stamp,
 
-    /// 0: never used, or rested. `in_use`: by a flow, of a run that lives or did.
-    /// Otherwise the moment of the last use in tenths of a second since boot,
-    /// rounded up, so that a rest read from it is never too short.
-    const Stamp = std.atomic.Value(u32);
-    const in_use = std.math.maxInt(u32);
-    const unit_ms = 100;
+    /// 0: never used. `in_use`: by a flow, or resting after one, of a run that
+    /// lives or did. Otherwise the last use (`bootNs`), rested since or not:
+    /// the next run's distance may be longer than this one's.
+    const Stamp = std.atomic.Value(u64);
+    const in_use = std.math.maxInt(u64);
     /// Its last bytes are the version of this layout, as is the file's name.
-    const the_magic: u64 = 0x7a6c_3470_6f72_7431; // "zl4port1"
+    const the_magic: u64 = 0x7a6c_3470_6f72_7432; // "zl4port2"
 
-    fn bootMs() u64 {
+    /// Nanoseconds since boot, time suspended included.
+    fn bootNs() u64 {
         var ts: linux.timespec = undefined;
         _ = linux.clock_gettime(.BOOTTIME, &ts);
-        return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
-    }
-
-    fn stampAt(boot_ms: u64) u32 {
-        return @intCast(@min(boot_ms / unit_ms + 1, in_use - 1));
+        return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 
     fn inUse(t: *Table, port: u16) void {
         t.ports[port].store(in_use, .release);
     }
 
-    fn rested(t: *Table, port: u16) void {
-        t.ports[port].store(0, .release);
-    }
-
-    fn ended(t: *Table, port: u16, ago_ms: u64) void {
-        t.ports[port].store(stampAt(bootMs() -| ago_ms), .release);
+    /// `port` was last used at `last_ms` on the workers' millisecond clock.
+    fn used(t: *Table, port: u16, last_ms: u64) void {
+        // The clocks in this order: a thread held up between them writes a
+        // later use, not an earlier one.
+        const ago = sys.nowNs() -| last_ms * std.time.ns_per_ms;
+        t.ports[port].store(bootNs() -| ago, .release);
     }
 
     /// How long `port`, which the kernel has just given to this run, must
     /// still rest. One marked in use has lost its user: found now, it rests
-    /// from now, and the table says so to whoever comes next.
-    fn restLeft(t: *Table, port: u16, after_ms: u32) u64 {
+    /// from now.
+    fn restLeft(t: *const Table, port: u16, after_ms: u32) u64 {
         const was = t.ports[port].load(.acquire);
         if (was == 0) return 0;
-        const now = bootMs();
-        if (was == in_use) {
-            t.ports[port].store(stampAt(now), .release);
-            return after_ms;
-        }
-        return @min(@as(u64, was) * unit_ms + after_ms -| now, after_ms);
+        if (was == in_use) return after_ms;
+        return left(was, after_ms);
+    }
+
+    /// Milliseconds until `after_ms` have passed since `since`.
+    fn left(since: u64, after_ms: u32) u64 {
+        const ns = since + @as(u64, after_ms) * std.time.ns_per_ms -| bootNs();
+        return @min(@divCeil(ns, std.time.ns_per_ms), after_ms);
     }
 
     /// How long no flow may be opened, because an earlier run's uses are
     /// unknown: what is left since the start that found that out.
     fn closedFor(t: *const Table, after_ms: u32) u64 {
         if (t.unknown_until == 0) return 0;
-        return @min(@as(u64, t.unknown_until) * unit_ms + after_ms -| bootMs(), after_ms);
+        return left(t.unknown_until, after_ms);
     }
 
     const Opened = struct {
@@ -417,7 +422,7 @@ pub const Table = extern struct {
     fn open(dir: []const u8, path: []u8) Opened {
         var st: linux.Statx = undefined;
         const nsrc = linux.errno(linux.statx(linux.AT.FDCWD, "/proc/self/ns/net", 0, .{ .INO = true }, &st));
-        const name = std.mem.printSentinel(path, "{s}/zl4-udp-ports-1-{d}-{d}", .{ dir, linux.geteuid(), if (nsrc == .SUCCESS) st.ino else 0 }, 0) catch
+        const name = std.mem.printSentinel(path, "{s}/zl4-udp-ports-2-{d}-{d}", .{ dir, linux.geteuid(), if (nsrc == .SUCCESS) st.ino else 0 }, 0) catch
             return no(dir, "the path is too long");
         if (nsrc != .SUCCESS) return no(name, "the network namespace could not be identified");
         const cookie = netnsCookie() orelse return no(name, "the network namespace could not be identified");
@@ -491,7 +496,7 @@ pub const Table = extern struct {
         for (&t.ports) |*p| p.store(0, .monotonic);
         t.netns = cookie;
         t.boot = boot;
-        t.unknown_until = if (broken) stampAt(bootMs()) else 0;
+        t.unknown_until = if (broken) bootNs() else 0;
         // Last: a run killed anywhere above leaves a file that is unknown.
         @atomicStore(u64, &t.magic, the_magic, .release);
         return .{ .path = path, .table = t, .why = if (broken) "it was left empty or half written" else null };
@@ -687,23 +692,72 @@ test "a run turns down the ports an earlier one used too recently or never gave 
         try testing.expect(!try Lab.free(port));
         sys.closeFd(fd);
     }
-    // Rested, both are free, and the table lets them go at once.
+    // Rested, both are free, and the table still says when they were used.
     try testing.expectEqual(Ports.Turn.idle, next.turn(sys.nowMs() + 58_000));
-    try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
-    try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
-    try testing.expectEqual(@as(u64, 0), t.restLeft(young, 60_000));
-    try testing.expectEqual(@as(u64, 0), t.restLeft(lost, 60_000));
-    // Nobody saw this one rest: its stamp says how long it has.
-    t.ended(young, 1_000);
+    for ([_]u16{ young, lost }) |_| try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
+    for ([_]u16{ young, lost }) |port| try testing.expect(t.restLeft(port, 60_000) > 50_000);
+    t.used(young, sys.nowMs() - 1_000);
     try testing.expectEqual(@as(u64, 0), t.restLeft(young, 500));
 
     // Every port too young: a flow is turned away after a bounded search,
     // with no socket, and what it was offered rests.
-    for (&t.ports) |*p| p.store(Table.stampAt(Table.bootMs()), .monotonic);
+    for (&t.ports) |*p| p.store(Table.bootNs(), .monotonic);
     var fd = try lab.flow();
     try testing.expectEqual(@as(?u16, null), next.settle(&fd, lab.addr, .{}));
     try testing.expectEqual(@as(sys.fd_t, -1), fd);
     try testing.expectEqual(@as(u32, Ports.tries), next.count());
+}
+
+test "a port rests as long for the next run, whether this one ends in order or not, and a late datagram counts for both" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
+    const rule = Rule{ .after_ms = 10_000, .table = t };
+    // Both ports were last used 9 s ago; since then something reached one.
+    var run = Ports{};
+    try run.init(&rule);
+    var ports: [2]u16 = undefined;
+    for (&ports) |*port| {
+        const fd = try lab.flow();
+        port.* = portOf(fd).?;
+        run.use(port.*);
+        const now = sys.nowMs();
+        try testing.expect(run.keep(fd, 0, now - 9_000, now));
+    }
+    try lab.late(ports[1], "late");
+    // Killed now, the run could not have said so: both rest from discovery.
+    for (ports) |port| try testing.expectEqual(@as(u64, 10_000), t.restLeft(port, 10_000));
+    // Ended in order, it looks again.
+    run.deinit();
+    const quiet_left = t.restLeft(ports[0], 10_000);
+    try testing.expect(quiet_left > 0 and quiet_left <= 1_000 + slack_ms);
+    try testing.expect(t.restLeft(ports[1], 10_000) > 9_000);
+}
+
+test "a port that has rested is this run's to use at once, and still young to a run with a longer distance" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
+    const rule = Rule{ .after_ms = 1, .table = t };
+    var run = Ports{};
+    try run.init(&rule);
+    defer run.deinit();
+    // By the real clocks, and right when it is due, whatever they round to.
+    for (0..50) |_| {
+        const fd = try lab.flow();
+        const port = portOf(fd).?;
+        run.use(port);
+        const now = sys.nowMs();
+        if (run.keep(fd, 0, now, now)) while (run.turn(sys.nowMs()) == .idle) {};
+        try testing.expectEqual(@as(u64, 0), t.restLeft(port, rule.after_ms));
+        try testing.expect(t.restLeft(port, 60_000) > 59_000);
+    }
 }
 
 test "a table is trusted only as this version wrote it for this namespace; otherwise it is started afresh, or the run waits" {
