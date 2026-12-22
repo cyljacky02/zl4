@@ -8,6 +8,7 @@
 # the driver's raw stdout to OUT.jsonl.raw. Exit 0 only for a pass.
 set -euo pipefail
 bin=$(realpath "$1")
+out=$2
 here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
@@ -29,4 +30,4 @@ sudo -n timeout -k 5 50 unshare -n --fork bash -ec '
   exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
     python3 -IuB "$1/udp_accounting.py" "$2" "$3"
 ' _ "$here" "$bin" "$c" > "$raw" || rc=$?
-wire_judge "$2" "$2.raw" "$c" "" "$rc" "$raw"
+wire_judge "$out" "$out.raw" "$c" "" "$rc" "$raw"
