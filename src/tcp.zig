@@ -341,7 +341,9 @@ fn connectUpstream(w: *Worker, ci: u32) void {
         w.submitForWithDeadline(c, ud, connect, &w.shared.connect_ts[c.lid])
     else
         w.submitFor(c, ud, connect);
-    if (submitted) c.connect_armed = true;
+    if (!submitted) return;
+    c.connect_armed = true;
+    w.connect_searches.asked(l.sel.portless[c.backend], w.now);
 }
 
 /// Ask again for a connect the ring refused, on the socket and to the backend

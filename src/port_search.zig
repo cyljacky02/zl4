@@ -92,13 +92,16 @@ pub const Connects = struct {
     ask_at: u64 = 0,
 
     /// Whether a connect may be made to a backend the last one found a port
-    /// for, or none (`portless`). A true answer for one without is the
-    /// question itself: the next comes a rest later, whatever this finds.
-    pub fn mayAsk(self: *Connects, portless: bool, now_ms: u64) bool {
-        if (!portless) return true;
-        if (now_ms < self.ask_at) return false;
-        self.ask_at = now_ms + CONNECT_REST_MS;
-        return true;
+    /// for, or none (`portless`).
+    pub fn mayAsk(self: *const Connects, portless: bool, now_ms: u64) bool {
+        return !portless or now_ms >= self.ask_at;
+    }
+
+    /// The ring took a connect to such a backend, which is the question: the
+    /// next comes a rest later, whatever this one finds. One the ring refused
+    /// asked nothing and takes nobody's turn.
+    pub fn asked(self: *Connects, portless: bool, now_ms: u64) void {
+        if (portless) self.ask_at = now_ms + CONNECT_REST_MS;
     }
 
     /// The kernel found no port for a connect.
@@ -181,7 +184,10 @@ test "backends without a port share one question a rest; one with ports is never
     try std.testing.expect(!c.mayAsk(true, 1000));
     try std.testing.expect(!c.mayAsk(true, 1024));
     try std.testing.expect(c.mayAsk(true, 1025));
-    // The next, for this backend or another, in the same lap.
+    // The next, for this backend or another, in the same lap: allowed until
+    // the ring has taken one.
+    try std.testing.expect(c.mayAsk(true, 1025));
+    c.asked(true, 1025);
     try std.testing.expect(!c.mayAsk(true, 1025));
     try std.testing.expect(c.mayAsk(false, 1025));
     try std.testing.expect(c.mayAsk(true, 1050));

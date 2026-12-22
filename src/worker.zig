@@ -4037,6 +4037,32 @@ fn refusedConnectsShareTheRest(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.connect_failed.get());
 }
 
+test "a connect whose turn to ask for a port the ring refused still has it on the next lap" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedConnectKeepsItsTurn);
+}
+
+fn refusedConnectKeepsItsTurn(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.retries = 0;
+    // A first connect finds no source port.
+    tcp.onAccept(w, 0, fx.pair[0]);
+    w.dispatch(posted(.{ .op = .tcp_connect, .idx = 0, .gen = w.conns.at(0).gen }, negErrno(.ADDRNOTAVAIL), 0));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.connect_failed.get());
+    // A rest later the next one may ask, and the ring takes nothing.
+    w.now += @import("port_search.zig").CONNECT_REST_MS;
+    fx.ringRefuses();
+    tcp.onAccept(w, 0, fx.pair[1]);
+    const c = w.conns.at(1);
+    try std.testing.expect(c.state == .connecting and c.refused and !c.connect_armed);
+    // The ring has room again within that rest.
+    w.now += 1;
+    try fx.ringAccepts();
+    w.finishLap();
+    try std.testing.expectEqual(tcp.State.connecting, c.state);
+    try std.testing.expect(queuedFor(w, .{ .op = .tcp_connect, .idx = 1, .gen = c.gen }) != null);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.connect_failed.get());
+}
+
 test "a pause whose cancel the ring refuses is cancelled on the next lap" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedPauseCancelRetries);
 }
