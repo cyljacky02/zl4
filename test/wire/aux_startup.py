@@ -561,7 +561,8 @@ def decision_polls(trace, name=None):
                 injected_ordinals.append(ordinal)
         if sfd is not None and tid == main and probe is None and \
                 re.match(rf'{name}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd={NEVER_OPEN}, events=POLLIN\}}\], {WAIT_ARGS[name]}', text):
-            probe = dict(injected=inj, ordinal=ordinal,
+            res = re.search(r'\)\s+= (.*)$', text.rstrip())
+            probe = dict(injected=inj, ordinal=ordinal, result=res.group(1) if res else None,
                          at_once=re.search(rf'\)\s+= 1 \(\[\{{fd={NEVER_OPEN}, revents=POLLNVAL\}}\]', text) is not None)
             continue
         if sfd is None or tid != main or not text.startswith(f'{name}([{{fd={sfd}, events=POLLIN}}], 1, '):
@@ -752,6 +753,24 @@ def case_signal_staged(root):
     obs, checks, _ = refused(root, 'signal_staged', conf(), [], stop_signal_at=0.7,
                              strace_args=['-e', 'inject=clone:delay_enter=1500000:when=2'])
     return obs, checks
+
+
+def case_signal_at_probe(root):
+    """SIGTERM queued while the start's probe of the stop signals is held
+    1.5 s (at its calibrated ordinal): the probe sees it, takes nothing, and
+    the activation decision finds it, so the run stops before serving."""
+    cal, _, checks = calibrate(root, 'signal_at_probe')
+    k = cal['decision']['probe']['ordinal']
+    obs, more, _ = refused(root, 'signal_at_probe', conf(), [], stop_signal_at=0.7,
+                           strace_args=['-e', f'inject={POLL}:delay_enter=1500000:when={k}'])
+    checks.update(more)
+    d = obs['decision']
+    sfd, pr, p = d['signalfd'], d['probe'] or {}, d['polls']
+    checks['held_probe_saw_the_signal'] = (pr.get('ordinal') == k and (pr.get('result') or '').endswith('(DELAYED)')
+                                           and pr['result'].startswith(f'2 ([{{fd={sfd}, revents=POLLIN}}, '))
+    checks['decision_found_it_still_queued'] = (len(p) == 1 and p[0]['zero']
+                                                and (p[0]['result'] or '').startswith(f'1 ([{{fd={sfd}, revents=POLLIN}}]'))
+    return dict(stopped=obs, calibration=cal['decision']), checks
 
 
 def case_thread_spawn(root):
@@ -1094,7 +1113,7 @@ CASES = dict(valid=case_valid, stats_taken=case_stats_taken, stats_absent=case_s
              signals_refused=case_signals_refused, thread_spawn=case_thread_spawn,
              transparent=case_transparent, tuning_denied=case_tuning_denied,
              decision_poll_fault=case_decision_poll_fault, decision_poll_unreadable=case_decision_poll_unreadable,
-             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged,
+             decision_poll_eintr=case_decision_poll_eintr, signal_staged=case_signal_staged, signal_at_probe=case_signal_at_probe,
              signals_wait_refused=case_signals_wait_refused, signals_wait_fault=case_signals_wait_fault,
              health_connect_denied=case_health_connect_denied, start_time=case_start_time)
 EXE = None
