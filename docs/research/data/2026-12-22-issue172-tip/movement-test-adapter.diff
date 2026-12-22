@@ -12,7 +12,7 @@ index e389fca..f499019 100644
      // build is fast or, with `-Drelease=false`, debug.
      if (optimize == .debug) version = b.fmt("{s} -Drelease=false", .{version});
 diff --git a/src/config.zig b/src/config.zig
-index 0dbef12..5040653 100644
+index 1cac5dd..ea61344 100644
 --- a/src/config.zig
 +++ b/src/config.zig
 @@ -44,6 +44,15 @@ pub const Health = struct {
@@ -31,7 +31,7 @@ index 0dbef12..5040653 100644
  };
  
  /// What a cell promises when its declared limits bind. `best_effort` (the
-@@ -804,6 +813,10 @@ fn parseListenerBlock(
+@@ -808,6 +817,10 @@ fn parseListenerBlock(
              l.health.rise = try parseSmall(u8, val);
          } else if (std.mem.eql(u8, tok, "health_fall")) {
              l.health.fall = try parseSmall(u8, val);
@@ -151,10 +151,10 @@ index 37ae1e8..9b09eb8 100644
      const earliest = if (window) |w| w.earliest else probe.issued_ms;
      if (seen <= probe.deadline_ms) return .{ .outcome = .pass, .at_ms = earliest };
 diff --git a/src/metrics.zig b/src/metrics.zig
-index ed6b525..2536f81 100644
+index 4cf1b5e..950ce09 100644
 --- a/src/metrics.zig
 +++ b/src/metrics.zig
-@@ -308,6 +308,9 @@ pub const Stats = struct {
+@@ -309,6 +309,9 @@ pub const Stats = struct {
      /// message. Also in `udp_dropped`. Counted apart because the remedy is a
      /// larger `buffer_size`, not less load (udp.zig).
      udp_oversized: Counter = .{},
@@ -164,24 +164,24 @@ index ed6b525..2536f81 100644
      /// Moves of an open UDP flow to a new binding that its listener's policy
      /// asked for (`udp.replaceSession`). Each attempt ends in exactly one of
      /// the three below, so `attempted = moved + deferred + failed`.
-@@ -470,14 +473,14 @@ pub const Stats = struct {
+@@ -480,14 +483,14 @@ pub const Stats = struct {
      /// Counter nor a Gauge, so the summed series below never include it.
      zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
  
--    // 94 words (43 scalar counter/gauge fields, the histogram's 18 counter
-+    // 95 words (44 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
+-    // 96 words (45 scalar counter/gauge fields, the histogram's 18 counter
++    // 97 words (46 scalar counter/gauge fields with the test adapter's udp_refused, the histogram's 18 counter
      // words, the 9 flow refusal reasons, #172's 4 move counters and its 12
      // move refusal reasons, #182 adding `cell_flows` to both and `budget`
      // to moves, #187 adding three gauges, a counter, `retiring` to moves
      // and `reuse_distance` to both, #173 adding `recovery` to moves) plus the two
      // directional ledgers. Keep both
      // builds on whole cache lines; the size tests below guard the count.
--    _pad: [(64 - ((94 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
-+    _pad: [(64 - ((95 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+-    _pad: [(64 - ((96 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
++    _pad: [(64 - ((97 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
  
      pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
          return &self.udp_work[@backingInt(direction)];
-@@ -996,10 +999,12 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
+@@ -1006,10 +1009,12 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
                      .eligible => !seen or out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
                          name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(eligible_at.isSet(base[gi] + i)),
                      }),
@@ -199,7 +199,7 @@ index ed6b525..2536f81 100644
                      .age => result == .none or out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
                          name, lst, i, now -| ev.result_ms.load(.monotonic),
 diff --git a/src/plan.zig b/src/plan.zig
-index 402e4b4..6a965ca 100644
+index f4a4ba9..daa330e 100644
 --- a/src/plan.zig
 +++ b/src/plan.zig
 @@ -362,6 +362,7 @@ pub const Plan = struct {
@@ -211,10 +211,10 @@ index 402e4b4..6a965ca 100644
              g.setLabel(l);
              g.policy = pol;
 diff --git a/src/recovery.zig b/src/recovery.zig
-index 82b0c06..18cbd77 100644
+index 5f7df08..dc81384 100644
 --- a/src/recovery.zig
 +++ b/src/recovery.zig
-@@ -99,7 +99,8 @@ pub const SQ_ENTRIES = 4;
+@@ -106,7 +106,8 @@ pub const SQ_ENTRIES = 4;
  /// Whether this build has something that moves a flow, and so a use for
  /// reservations. The plan refuses `min_moves` without it. The movement test
  /// adapter (#172) sets it with the caller it adds; the product has neither.
@@ -225,10 +225,10 @@ index 82b0c06..18cbd77 100644
  /// Why a reservation is not whole.
  pub const Shortage = enum(u8) {
 diff --git a/src/udp.zig b/src/udp.zig
-index a898cbd..d2b597e 100644
+index 6515b4f..9e93048 100644
 --- a/src/udp.zig
 +++ b/src/udp.zig
-@@ -338,7 +338,13 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
+@@ -339,7 +339,13 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
      }
      const len = total - payload_off;
  
@@ -241,9 +241,9 @@ index a898cbd..d2b597e 100644
 +            found = replaceSession(w, old, len) catch |e| return reject(w, .up, bid, if (e == error.Budget) .budget else .move);
 +    }
      if (found) |idx| {
+         w.sessions.at(idx).last_ms = w.now;
          if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
-     }
-@@ -842,6 +848,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
+@@ -863,6 +869,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
              // ECONNREFUSED on a connected UDP socket means an ICMP port
              // unreachable came back: the backend is not listening.
              .CONNREFUSED => {
@@ -252,7 +252,7 @@ index a898cbd..d2b597e 100644
                  closeSession(w, si);
              },
 diff --git a/src/upstream.zig b/src/upstream.zig
-index 1d0cef0..5c62726 100644
+index 505cbb5..06a05cb 100644
 --- a/src/upstream.zig
 +++ b/src/upstream.zig
 @@ -292,6 +292,8 @@ pub const Group = struct {
@@ -264,7 +264,7 @@ index 1d0cef0..5c62726 100644
      /// `proto/address` of the listener, for the log and metrics.
      label_buf: [72]u8 = @splat(0),
      label_len: u8 = 0,
-@@ -713,6 +715,14 @@ pub const Selector = struct {
+@@ -714,6 +716,14 @@ pub const Selector = struct {
          return null;
      }
  
