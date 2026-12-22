@@ -25,10 +25,13 @@ MUT = {
     'trust-lost': ('reuse', "            t.ports[port].store(stampAt(now), .release);\n            return after_ms;\n", "            return 0;\n"),
     # A table that cannot be trusted is no reason to wait.
     'no-wait': ('reuse', "    if (wait > 0) rule.opens_at_ms = freshMs() + wait;\n", ""),
+    # A reservation takes a port at the retirement, while the old one rests.
+    'refill-early': ('recovery', "            if (rests) |fd| {\n", "            if (rests != null and w.id == 9999) {\n                const fd = rests.?;\n"),
     # A cell's limit of resting ports is not asked.
     'no-cell-limit': ('budget', "        return led.cells[cell].ports.now < m;\n", "        return led.cells[cell].ports.now < m or true;\n"),
     # A resting port keeps its session.
-    'rest-is-session': ('udp', "    if (s.fd_up >= 0) restPort(w, s);\n", "    if (s.fd_up >= 0) restPort(w, s);\n    if (w.ports.count() > 0) return;\n"),
+    'rest-is-session': ('udp', "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n",
+                        "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n    if (w.ports.count() > 0) return;\n"),
     # The retiring claim ends when closing begins, not at the last completion.
     'early-release': ('udp', "    w.stats.udp_sessions_retiring.add(1);\n    if (s.budgeted) w.shared.budgets.retire(&w.shared.budgets.ledgers[w.id], s.lid);\n",
                       "    if (s.budgeted) {\n        w.shared.budgets.retire(&w.shared.budgets.ledgers[w.id], s.lid);\n        w.shared.budgets.retired(&w.shared.budgets.ledgers[w.id], s.lid);\n    }\n"),

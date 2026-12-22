@@ -52,7 +52,7 @@ MUT = {
     # With no reservation left it takes Data's capacity instead.
     'r-borrow': [('recovery', "        return error.NoneFree;", "        return null;")],
     # What the old binding held goes to Data, not back to the reservation.
-    'r-no-refill': [('recovery', "            if (p.closed) return false;", "            if (p.closed or true) return false;")],
+    'r-no-refill': [('recovery', "            if (p.closed) {", "            if (p.closed or true) {")],
     # A held socket takes in what reaches it.
     'r-no-guard': [('recovery', "    if (!guard(fd) or !enableReplies(fd) or !guard(fd)) return error.socket;",
                     "    if (!guard(fd) or !enableReplies(fd)) return error.socket;"),
