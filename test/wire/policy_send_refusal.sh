@@ -19,15 +19,16 @@
 # Each answer (status and the namespace's rules) goes to ack.<n>. The
 # driver and proxy run as the calling user without capabilities, under a
 # watchdog. Nothing outside the namespace is touched; the namespace ends
-# with the case. Rows go to <dir>/rows.jsonl (one per run, judged by
-# plan_wire.validate_row), identity to <dir>/identity.txt, raw driver output
-# to <dir>/raw-send_refusal-<i>.out. Exit 1 if any row is not a pass.
+# with the case. Rows go to <dir>/rows.jsonl (one per run, as wire_verdict.py
+# judges it), identity to <dir>/identity.txt, raw driver output to
+# <dir>/raw-send_refusal-<i>.out. Exit 1 if any row is not a pass.
 set -euo pipefail
 bin=$(realpath "$1")
 out=$2
 label=${3:-}
 runs=${4:-1}
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver="$here/policy_update.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -36,7 +37,7 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   ip -V
-  sha256sum "$bin" "$driver" "$here/policy_send_refusal.sh" "$here/plan_wire.py"
+  sha256sum "$bin" "$driver" "$here/policy_send_refusal.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 fail=0
@@ -75,12 +76,8 @@ for i in $(seq 1 "$runs"); do
       done
       wait "$drv"
     ' "$driver" --bin "$bin" --case send_refusal --label "$label" 2>> "$out/stderr.log") || rc=$?
-  printf '%s\n' "$raw" > "$out/raw-send_refusal-$i.out"
-  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate send_refusal "$label" "$rc")
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+  # One judgement for every runner (wire_verdict.py).
+  wire_judge "$out/rows.jsonl" "$out/raw-send_refusal-$i.out" send_refusal "$label" "$rc" "$raw" || fail=1
 done
-n=$(wc -l < "$out/rows.jsonl")
-[ "$n" -eq "$runs" ] || { echo "rows.jsonl has $n rows for $runs runs" >&2; fail=1; }
+wire_rows "$out/rows.jsonl" "$runs" || fail=1
 exit $fail
