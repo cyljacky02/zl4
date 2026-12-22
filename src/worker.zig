@@ -3956,6 +3956,41 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     try std.testing.expectEqual(socket, c.fd_u);
 }
 
+// #171 with #183. One lap asks again for every connect a refusal held back.
+// Where the backend's source ports ran out meanwhile, each would cost the
+// kernel a search for a port there is none of, inside one enter.
+test "connects the ring refused share one question to a backend whose source ports ran out meanwhile" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedConnectsShareTheRest);
+}
+
+fn refusedConnectsShareTheRest(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.retries = 0;
+    fx.ringRefuses();
+    for (fx.pair) |client| tcp.onAccept(w, 0, client);
+    for (0..2) |i| {
+        const c = w.conns.at(@intCast(i));
+        try std.testing.expect(c.state == .connecting and c.refused and !c.connect_armed);
+    }
+    // The last connect made before them found no port, a rest ago.
+    fx.listeners[0].sel.portless[0] = true;
+    w.connect_searches.refused(w.now);
+    w.now += @import("port_search.zig").CONNECT_REST_MS;
+
+    try fx.ringAccepts();
+    w.finishLap();
+    var asked: u32 = 0;
+    for (0..2) |i| {
+        const c = w.conns.at(@intCast(i));
+        if (queuedFor(w, .{ .op = .tcp_connect, .idx = @intCast(i), .gen = c.gen }) != null) {
+            asked += 1;
+            try std.testing.expect(c.state == .connecting and c.fd_u >= 0);
+        } else try std.testing.expect(c.state == .closing and c.fd_u < 0);
+    }
+    try std.testing.expectEqual(@as(u32, 1), asked);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.connect_failed.get());
+}
+
 test "a pause whose cancel the ring refuses is cancelled on the next lap" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedPauseCancelRetries);
 }
@@ -4127,6 +4162,28 @@ fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     w.finishLap();
     try std.testing.expect(s.arm.inFlight());
     try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }) != null);
+}
+
+// #171 with #183. The flow is open and its receive armed a lap later, but no
+// request of it has been sent: what waited on its socket is no reply.
+test "a datagram that waited on a flow's socket while the ring refused its first request is early" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedFirstRequestStaysUnasked);
+}
+
+fn refusedFirstRequestStaysUnasked(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.ringRefuses();
+    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
+    const s = w.sessions.at(0);
+    try std.testing.expect(s.refused and !s.asked);
+    try fx.ringAccepts();
+    w.finishLap();
+    try std.testing.expect(s.arm.inFlight());
+    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }, 5, F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.early));
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_packets_down.get());
+    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
 }
 
 test "a session teardown the ring refuses keeps its socket until the next lap closes it" {

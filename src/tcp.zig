@@ -328,7 +328,7 @@ fn startConnect(w: *Worker, ci: u32) void {
 /// connect deadline rides along as a linked timeout, so a black-holed backend
 /// costs no timer bookkeeping of our own. The pair is all or nothing (#54): a
 /// ring that cannot seat both leaves the socket and the choice as they are,
-/// and the next lap connects them (`retry`) rather than choosing anew.
+/// and the next lap connects them (`connectAgain`) rather than choosing anew.
 fn connectUpstream(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     std.debug.assert(c.fd_u >= 0 and !c.connect_armed);
@@ -342,6 +342,19 @@ fn connectUpstream(w: *Worker, ci: u32) void {
     else
         w.submitFor(c, ud, connect);
     if (submitted) c.connect_armed = true;
+}
+
+/// Ask again for a connect the ring refused, on the socket and to the backend
+/// it chose, unless source ports towards that backend ran out meanwhile and
+/// are being rested for: one lap asks for every connect a refusal held back,
+/// and each would search for a port in vain (port_search.zig).
+fn connectAgain(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (w.connect_searches.mayAsk(w.listeners[c.lid].sel.portless[c.backend], w.now)) return connectUpstream(w, ci);
+    // No submission names it: the ring refused the only one that would have.
+    sys.closeFd(c.fd_u);
+    c.fd_u = -1;
+    connectRefused(w, ci);
 }
 
 /// Errnos with which this host, not the backend, refused a connect.
@@ -812,7 +825,7 @@ pub fn retry(w: *Worker, ci: u32) void {
     switch (c.state) {
         .free => {},
         .closing => teardown(w, ci),
-        .connecting => if (!c.connect_armed) connectUpstream(w, ci),
+        .connecting => if (!c.connect_armed) connectAgain(w, ci),
         .active => for (0..2) |i| {
             // A kick that finishes the relay begins closing it.
             if (c.state != .active) break;
