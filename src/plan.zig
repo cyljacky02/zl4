@@ -305,7 +305,7 @@ pub const Plan = struct {
             sys.info("contention: cells are declared, not enforced: every cell shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{});
             return;
         }
-        sys.info("contention: {d} enforced cell(s) hold their buffers and UDP sends within their budgets on each worker and their flows within max_flows; best_effort cells are bounded by no budget of their own. Every cell still shares each worker's connection and session slots and submission queue, the process's descriptors and the network namespace's automatic source ports, and the kernel's hash picks each flow's worker; a buffer the kernel picks for a datagram that is then shed is back at the next flush; kernel socket and queue memory is not charged", .{enforced});
+        sys.info("contention: {d} enforced cell(s) hold their buffers and UDP sends within their budgets on each worker and their flows within max_flows; best_effort cells are bounded by no budget of their own, nor is a cell with no send or buffer limit. Isolation is between listeners of different cells: clients of one UDP listener share its socket and can delay or lose each other's replies. Every cell still shares each worker's connection and session slots and submission queue, the process's descriptors and the network namespace's automatic source ports, and the kernel's hash picks each flow's worker; a buffer the kernel picks for a datagram that is then shed is back at the next flush; kernel socket and queue memory is not charged", .{enforced});
         if (reserve > 0)
             sys.info("contention: reserves keep {d} of each worker's {d} relay buffers for the cells that declared min_buffers: every UDP holder explicitly allows whole-datagram prequeue shedding, including established traffic in best_effort cells", .{ reserve, cfg.buffers });
     }
@@ -940,7 +940,68 @@ fn budgetsHold(cfg: *const config.Config, declared: []const config.Cell) bool {
             break;
         }
     }
+    if (!limitsLeaveRoom(cfg, declared)) ok = false;
     return ok;
+}
+
+/// Whether the enforced cells' limits leave every cell beside them a relay
+/// buffer on each worker (#185); logs why not. The limits are what the other
+/// cells rely on: a cell that may hold the whole arena can stop every one of
+/// them, enforced or not. A cell with `min_buffers` relies on its own reserve
+/// instead, and one that asks for no send or buffer limit promises none.
+fn limitsLeaveRoom(cfg: *const config.Config, declared: []const config.Cell) bool {
+    var ok = true;
+    for (0..declared.len + 1) |beside| {
+        if (beside < declared.len and declared[beside].min_buffers > 0) continue;
+        for (cfg.listeners) |*l| {
+            if (l.cell_index == beside) break;
+        } else continue;
+        const name = if (beside < declared.len) declared[beside].name else implicit_cell;
+        var taken: u64 = 0;
+        for (declared, 0..) |*c, i| {
+            if (i == beside or c.guarantee != .enforced or !limitsSends(cfg, c, i)) continue;
+            taken += mostBuffers(cfg, c, i) orelse {
+                sys.err("cell {s}: its limits bound no number of relay buffers, so it could hold all {d} of a worker and leave cell {s} none: a datagram holds a buffer whatever its size. Give it max_buffers or max_pending below that, or give cell {s} min_buffers", .{ c.name, cfg.buffers, name, name });
+                return false;
+            };
+        }
+        if (taken >= cfg.buffers) {
+            sys.err("cell {s} would be left no relay buffer: the enforced cells beside it may hold {d} on each worker together, which has {d}. Lower their max_buffers or max_pending so that some are left, or give cell {s} min_buffers", .{ name, taken, cfg.buffers, name });
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+/// Whether cell `i` asks for a limit on what its UDP sends hold.
+fn limitsSends(cfg: *const config.Config, c: *const config.Cell, i: usize) bool {
+    if (c.max_buffers != null or c.max_pending != null or c.max_bytes != null or
+        c.flow_max_pending != null or c.flow_max_bytes != null) return true;
+    for (cfg.listeners) |*l| {
+        if (l.cell_index == i and (l.max_buffers != null or l.max_pending != null or l.max_bytes != null)) return true;
+    }
+    return false;
+}
+
+/// The most relay buffers cell `i` can hold on one worker under its limits,
+/// or null when none of them bounds that. A pending send holds one buffer at
+/// most; bytes bound no buffers, since an empty request holds one too.
+fn mostBuffers(cfg: *const config.Config, c: *const config.Cell, i: usize) ?u64 {
+    var of_listeners: ?u64 = 0;
+    for (cfg.listeners) |*l| {
+        if (l.cell_index != i) continue;
+        const own = lower(l.max_buffers, l.max_pending);
+        of_listeners = if (of_listeners != null and own != null) of_listeners.? + own.? else null;
+    }
+    const of_flows: ?u64 = if (c.max_flows) |flows| @as(u64, flows) * (c.flow_max_pending orelse udp.MAX_INFLIGHT) else null;
+    return lower(lower(lower(c.max_buffers, c.max_pending), of_listeners), of_flows);
+}
+
+/// The lower of two limits, either of which may be absent.
+fn lower(a: anytype, b: anytype) ?u64 {
+    const x: u64 = a orelse return if (b) |only| only else null;
+    const y: u64 = b orelse return x;
+    return @min(x, y);
 }
 
 /// Bytes a link of `rate` bits per second carries in `deadline_ms`, before
@@ -1540,14 +1601,51 @@ test "budgets outside the enforced envelope are refused before anything is bound
         return e;
     };
     // At the edges: reserves summing to the arena, a TCP listener beside an
-    // enforced UDP cell that reserves nothing, and caps at the arena.
+    // enforced UDP cell that leaves it one buffer, and caps at the arena.
     for ([_][]const u8{
         "buffers 64\ncell a { guarantee enforced overload shed min_buffers 32 }\ncell b { guarantee enforced overload shed min_buffers 32 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
-        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 64 flow_max_pending 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 63 flow_max_pending 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten tcp :80 { server 10.0.0.1:1 }",
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed flow_max_bytes 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed max_bytes 1k }\nlisten udp :53 { cell a server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_bytes 4k server 10.0.0.1:1 }",
         "cell a { guarantee enforced overload shed max_flows 1 }\nlisten udp :53 { cell a max_pending 1 server 10.0.0.1:1 }",
+    }) |text| {
+        var cfg = compileText(text, four_cpus) catch |e| {
+            std.debug.print("refused:\n{s}\n", .{text});
+            return e;
+        };
+        cfg.deinit();
+    }
+}
+
+// #185. An enforced cell's limits are what the cells beside it rely on. If
+// together they let a worker's every buffer go, a busy cell can still stop all
+// the others, and the run would say it is enforced.
+test "enforced limits that leave a cell beside them no buffer are refused" {
+    const beside = "\nlisten tcp :80 { server 10.0.0.1:1 }";
+    for ([_][]const u8{
+        // one cap, or several together, at the arena
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 64 }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
+        "buffers 64\ncell a { guarantee enforced overload shed max_buffers 32 }\ncell b { guarantee enforced overload shed max_buffers 32 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }" ++ beside,
+        // limits that bound no number of buffers: an empty request holds one
+        "buffers 64\ncell a { guarantee enforced overload shed max_bytes 1k }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
+        "buffers 64\ncell a { guarantee enforced overload shed flow_max_pending 1 }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
+        // one listener of the cell without the limit the other has
+        "buffers 64\ncell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_buffers 8 server 10.0.0.1:1 }\nlisten udp :54 { cell a server 10.0.0.1:1 }" ++ beside,
+    }) |text| testing.expectError(error.PlanRefused, compileText(text, four_cpus)) catch |e| {
+        std.debug.print("not refused:\n{s}\n", .{text});
+        return e;
+    };
+    // Any limit that bounds the buffers will do, and a cell with a reserve of
+    // its own needs none from its neighbours.
+    for ([_][]const u8{
+        "buffers 64\ncell a { guarantee enforced overload shed max_pending 20 }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
+        "buffers 64\ncell a { guarantee enforced overload shed flow_max_pending 4 max_flows 15 }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
+        "buffers 64\ncell a { guarantee enforced overload shed }\nlisten udp :53 { cell a max_buffers 31 server 10.0.0.1:1 }\nlisten udp :54 { cell a max_pending 32 server 10.0.0.1:1 }" ++ beside,
+        "buffers 64\ncell a { guarantee enforced overload shed max_bytes 1k }\ncell b { guarantee enforced overload shed min_buffers 16 }\nlisten udp :53 { cell a server 10.0.0.1:1 }\nlisten udp :54 { cell b server 10.0.0.1:1 }",
+        // no send limit asked for: only its flows are capped, and it says so
+        "buffers 64\ncell a { guarantee enforced max_flows 4096 }\nlisten udp :53 { cell a server 10.0.0.1:1 }" ++ beside,
     }) |text| {
         var cfg = compileText(text, four_cpus) catch |e| {
             std.debug.print("refused:\n{s}\n", .{text});

@@ -263,6 +263,13 @@ buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
 `flow_max_pending` above 64, and reserves summing to more than the arena;
 `max_retiring`, `flow_max_retiring` or `max_resting_ports` of 0 or in a
 `best_effort` cell.
+Refused too: send or buffer limits that would leave a cell beside them no
+relay buffer (#185). That is limits whose sum over the other enforced cells
+reaches the arena, and limits that bound no number of buffers at all, such as
+`max_bytes` alone, since an empty request holds a buffer too. `max_buffers`
+or `max_pending` below the arena bounds them, and so does `max_flows` times
+`flow_max_pending`. A cell with `min_buffers` has its own reserve and needs
+none of this from its neighbours.
 
 The stats endpoint adds, only when some cell is enforced:
 `zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
@@ -278,6 +285,76 @@ one worker) and `zl4_cell_moves_deferred{cell,scope}` (#187); `zl4_cell_shed` pe
 `zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
 levels sum workers; send and buffer peaks are per-worker maxima. Labels are
 configuration names and fixed enumerations, never a client.
+
+#### Isolating a quiet service from a busy one (#185)
+
+zl4 isolates **listeners in different cells**, when the busy one is a UDP
+listener in an enforced cell whose budgets leave the others their buffers.
+Nothing does this by default. The profile, opt-in:
+
+```
+buffers     128
+buffer_size 4k
+cell bulk {
+    guarantee    enforced
+    overload     shed
+    max_buffers  112        # 16 of the 128 stay for everybody else
+}
+listen udp 0.0.0.0:5301 { cell bulk sndbuf 1 server 10.0.0.9:5301 }
+listen udp 0.0.0.0:5302 { cell bulk sndbuf 1 server 10.0.0.9:5302 }
+listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
+listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
+```
+
+- **The cap does the isolating.** Replies to slow clients hold relay buffers
+  until the kernel takes them. At 112 the cell sheds, and the quiet listeners
+  still have 16. Leave more where they receive larger bursts.
+- **`sndbuf 1` keeps the queue where zl4 counts it.** The kernel raises the
+  request to its floor, 4,608 bytes per listening socket (`tb` in
+  `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
+  waits beyond it waits in relay buffers, under the cap. The kernel's queue
+  is not charged to any budget: count it with the arena.
+  With so small a queue the kernel refuses a reply now and then, one or two in
+  ten thousand under overload: lost whole, and counted in
+  `zl4_udp_failed{direction="down",reason="local_resource"}`.
+- **Every reply that waits also costs a kernel thread** on a listener bound to
+  `0.0.0.0` or `[::]` (see "UDP"). An empty reply waits without a buffer:
+  where servers send them, add `max_pending`.
+- **Size the cap by time, not by memory.** 112 datagrams of 1,200 bytes are
+  about a second of a 1 Mbit/s path. A larger cap delivers more datagrams
+  late, not more in time.
+
+`max_bytes 96000` in the cell beside `max_buffers 112` is the variant called
+`Dd` in #184's comparison, where the profile above is `D`. In all four blocks
+of that comparison `D` delivered more useful bytes, 8% more in total, and `Dd`
+more useful datagrams, 11% more, with a third fewer late ones (1,206 against
+1,888). Both kept every quiet message inside 50 ms, and neither won outright.
+Take `Dd` where small datagrams matter more than volume. (Record:
+`docs/research/data/2026-12-21-issue184-matched-cost-v3/README.md`; one arm64
+guest, a 1 Mbit/s shaped path.)
+
+The bound this profile is held to is that of the
+[acceptance contract](docs/research/2026-12-22-issue185-contract.md). While
+the busy listeners are offered more than their path carries, every message of
+the quiet UDP and TCP listeners is answered whole, 99.9% of them within 50 ms,
+and none is shed. Within 1 s of the overload's end all are on time again, and
+within 10 s nothing is held, pending or parked. It is measured on arm64
+laboratory guests. It is not a deadline on your hardware.
+
+**Not provided**, and no setting asks for it:
+
+- **Isolation between clients of one UDP listener.** They share its socket,
+  and with it one kernel send queue: a client behind a slow path delays the
+  replies to every other client of that listener, and can cost them some.
+  `flow_max_pending` and `flow_max_bytes` limit what one flow holds, not that.
+  Give clients that need isolation a listener of their own, in another cell.
+- **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
+  Each direction of a relay is bounded by `recv_high`, and by four times the
+  buffers that many bytes fill, but a turn of the ring can bring it 32
+  buffers and it takes two to stop it. Size the arena for 64 more for each
+  direction of the relays you expect to stall.
+- **Isolation of CPU time.** Listeners of one worker share its thread. Offers
+  that saturate a worker slow every listener on it.
 
 Each listener's line names its effective cell (`cell=dns`). The stats
 endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.
@@ -489,8 +566,13 @@ Two independent mechanisms, both necessary:
   half that. The backlog counts everything the connection pins: unsent
   buffers and, since 2026-08-31, bytes held by in-flight zero-copy sends
   awaiting their notification — excluding those was issue #20, and it let a
-  slow zero-copy receiver hold 5x what the bound admitted. One slow
-  destination cannot pin the worker's whole buffer pool.
+  slow zero-copy receiver hold 5x what the bound admitted. The bound holds in
+  buffers too, at four times the number `recv_high` bytes would fill (64 with
+  the defaults): each short message that arrives alone takes a buffer of its
+  own, and with bytes alone one relay to a server that had stopped reading
+  held all 8,192 buffers with 260 KB of 32-byte messages, and everything else
+  on its worker stood still (#185). One slow destination cannot pin the
+  worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
@@ -508,6 +590,33 @@ Two independent mechanisms, both necessary:
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
+
+### Idle timeouts
+
+`idle_timeout` ends a TCP relay or a UDP session whose peers have been silent
+for that long. Waiting for zl4 is not silence (#185). While every buffer is
+held, or the ring refuses submissions, zl4 reads nothing: a peer's bytes, its
+end of stream or its datagrams stay in the socket. So when the deadline
+passes, zl4 asks the kernel whether anything is there to read.
+
+- **Nothing is.** The peers are idle, and the relay ends on time, shortage or
+  not (`zl4_timeouts`).
+- **Something is.** The relay is kept (`zl4_local_waits`), and what waited is
+  relayed once a buffer is free. That starts the clock again, for one whole
+  `idle_timeout`. For UDP a datagram waiting on the listener counts for every
+  session of that listener, since nobody knows whose it is before it is read.
+- **Something is, but the relay also holds buffers** for a peer that took none
+  of its bytes for all of `idle_timeout`. It ends (`zl4_local_wait_closed`).
+  Otherwise relays like it could hold the whole arena against each other and
+  none would ever end.
+
+A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
+clock again like one it relays: its peer was not silent.
+
+So a relay that is kept holds no buffer: it costs its slot and descriptors. It
+lasts until a buffer comes back, which the holders' own `idle_timeout` sees
+to. Where the holders have `idle_timeout 0`, only their peers or a stop end
+the wait. `drain_timeout` and `stop_timeout` apply to every relay as before.
 
 ### Lifetime
 
@@ -1813,12 +1922,13 @@ stock does here — and on an RSS NIC it is the mechanism that would create that
 alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
-plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+plus about 160 bytes per connection slot and 92 per UDP session slot. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.
 
-**`recv_high`** bounds how much one connection can hold — unsent backlog and
+**`recv_high`** bounds how much one connection can hold in each direction, in
+bytes and in the buffers they take (see "Flow control") — unsent backlog and
 zero-copy-pinned bytes both, so the sizing rule is honest with `zerocopy_min`
 set. The product of `recv_high` and your expected number of
 simultaneously-backlogged connections should stay well under the arena size,
@@ -1953,6 +2063,9 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
 | `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
+| `zl4_timeouts` | TCP relays and UDP sessions ended by `idle_timeout`: their peers were silent for all of it. |
+| `zl4_local_waits` | Idle deadlines that passed while zl4 itself was what the relay or session waited for: something its peer had sent was still unread for want of a buffer, or received and not sent because the ring refused it. The peer is not idle, so the relay is kept (see "Idle timeouts"). A relay counts once per `idle_timeout` it is kept. Rising means zl4 is short, most often of `buffers`. |
+| `zl4_local_wait_closed` | TCP relays ended at such a deadline all the same, because they also held buffers for a peer that had taken none of the bytes for `idle_timeout`. What waited unread was not relayed. Not in `zl4_timeouts`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |

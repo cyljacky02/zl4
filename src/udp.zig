@@ -119,10 +119,11 @@ pub const Session = struct {
 
     fd_up: sys.fd_t = -1,
     sampled_drops: u32 = 0,
-    /// When a datagram was last seen on the flow's upstream tuple, in either
-    /// direction, relayed or not: a request queued and then sent, a datagram
-    /// received. Its idle time counts from here, and so does its source
-    /// port's rest once it has ended (reuse.zig).
+    /// When a datagram of the flow was last seen, relayed or shed: one its
+    /// client or its backend sent, and a request once more when the kernel
+    /// has sent it. Its idle time counts from here, and so does its source
+    /// port's rest once it has ended (reuse.zig): never from before the last
+    /// datagram on its upstream tuple.
     last_ms: u64 = 0,
 
     /// Flow key: the client's address, and with it `from`.
@@ -285,7 +286,7 @@ fn onListenRecv(w: *Worker, lid: u16, cqe: linux.io_uring_cqe) void {
     if (cqe.res <= 0) {
         if (cqe.res < 0) w.stats.udp(.up).receiveError(cqe.err());
         if (cqe.res < 0) switch (cqe.err()) {
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             else => w.stats.io_errors.inc(),
         };
         return;
@@ -340,6 +341,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 
     const found = lookup(w, lid, key, &from);
     if (found) |idx| {
+        w.sessions.at(idx).last_ms = w.now;
         if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
     }
     // A first send has no binding yet. Check its worker-local costs before
@@ -369,7 +371,6 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     charge(w, si, true, len);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
-    s.last_ms = w.now;
     w.stats.udp_packets_up.inc();
     w.stats.bytes_up.add(len);
 }
@@ -769,7 +770,6 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     charge(w, si, bid != NILB, len);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
-    s.last_ms = w.now;
     w.stats.udp_packets_down.inc();
     w.stats.bytes_down.add(len);
 }
@@ -846,7 +846,7 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
         switch (cqe.err()) {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
-            .NOBUFS, .CANCELED, .INTR => {},
+            .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
             // ECONNREFUSED on a connected UDP socket means an ICMP port
             // unreachable came back: the backend is not listening.
             .CONNREFUSED => {
@@ -1016,21 +1016,38 @@ pub fn retry(w: *Worker, si: u32) void {
     }
 }
 
+/// `idle_timeout` ends a session whose client and backend are silent, not one
+/// for which something waits until zl4 can read it (#185): a reply ended with
+/// the session is lost, and a client's datagram would open another one, from
+/// another source port. What waits has been sent, so it starts the clock
+/// again, as it will once more when it is read. So does a datagram that zl4
+/// sheds: its peer was not silent.
 pub fn onTimeout(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
     const lc = w.listeners[s.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
-    const idle = w.now -| s.last_ms;
-    if (idle >= lc.idle_timeout_ms) {
-        w.stats.timeouts.inc();
-        closeSession(w, si);
-    } else {
-        // A return receive a full submission queue left unarmed is armed
-        // again here; one parked for buffers waits for their flush.
-        armUpstreamRecv(w, si);
-        w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms - idle);
+    if (w.now -| s.last_ms >= lc.idle_timeout_ms) {
+        if (!waitsForUs(w, s)) {
+            w.stats.timeouts.inc();
+            return closeSession(w, si);
+        }
+        w.stats.local_waits.inc();
+        s.last_ms = w.now;
     }
+    // A return receive a full submission queue left unarmed is armed
+    // again here; one parked for buffers waits for their flush.
+    armUpstreamRecv(w, si);
+    w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms - (w.now -| s.last_ms));
+}
+
+/// Whether something waits for zl4 that may be this session's: a reply on its
+/// own socket, or a datagram on its listener's, whose sender nobody knows
+/// before it is read. The listener's counts only while the receive that would
+/// read it is not in flight, so one that is merely busy keeps no idle session.
+fn waitsForUs(w: *Worker, s: *const Session) bool {
+    const l = &w.listeners[s.lid];
+    return sys.readable(s.fd_up) or (!l.arm.inFlight() and sys.readable(l.fd));
 }
 
 // ---------------------------------------------------------------------------
@@ -1532,6 +1549,98 @@ fn sessionWakesOnFlush(r: *Relay) !void {
     try std.testing.expectEqual(@as(usize, 65), replies.count);
     try std.testing.expectEqualStrings("reply 64", last[0..replies.len]);
     try std.testing.expectEqual(@as(u64, 1), r.stats.buf_exhausted.get());
+}
+
+/// What a session has waiting for zl4 when its `idle_timeout` passes.
+const Waiting = enum { request, reply, nothing };
+
+// #185. While every buffer is held, zl4 reads neither the listener nor the
+// session's own socket. A client or a backend that has sent something is not
+// idle: a session ended then loses the reply, or gives the client's next
+// datagram another source port, a different client to the backend. One with
+// nothing waiting is idle, and ends when it would have without the shortage.
+test "a UDP session does not idle out while a datagram of its client waits for a buffer" {
+    try Relay.inChild(600, requestWaitsPastIdle);
+}
+
+fn requestWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .request);
+}
+
+test "a UDP session does not idle out while a reply to it waits for a buffer" {
+    try Relay.inChild(600, replyWaitsPastIdle);
+}
+
+fn replyWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .reply);
+}
+
+test "a UDP session with nothing waiting idles out on time though every buffer is held" {
+    try Relay.inChild(600, nothingWaitsPastIdle);
+}
+
+fn nothingWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .nothing);
+}
+
+fn waitsPastIdle(r: *Relay, waiting: Waiting) !void {
+    const w = &r.w;
+    const peer = try r.open();
+
+    // Every buffer held, as replies stuck behind a slow peer would hold them:
+    // the listener's receive takes them all and ends ENOBUFS, and the
+    // session's, cancelled, finds none left. Both wait.
+    var bids: [64]u16 = undefined;
+    for (0..64) |_| try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "fill", 4));
+    if (waiting == .request) try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "waiting", 7));
+    var cqes: [128]linux.io_uring_cqe = undefined;
+    const got = try r.collect(100, &cqes);
+    try std.testing.expectEqual(@as(usize, 65), got.len);
+    for (got[0..64], &bids) |cqe, *bid| {
+        bid.* = wrk.bufferOf(cqe).?;
+        try std.testing.expect(w.br.noteConsumed(bid.*));
+        w.br.take(bid.*, 0, 0);
+    }
+    w.dispatch(got[64]);
+    const si: u32 = 0;
+    try std.testing.expect(w.cancelByUserData(recvUd(si, w.sessions.at(si).gen).pack()));
+    var cancelled: [8]linux.io_uring_cqe = undefined;
+    for (try r.collect(50, &cancelled)) |cqe| w.dispatch(cqe);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.sessions.at(si).arm.state);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.listeners[0].arm.state);
+    if (waiting == .reply) try r.answer(&peer, "waiting");
+
+    // Ticks of 250 ms, well past idle_timeout.
+    w.dispatch(.{ .user_data = (UD{ .op = .tick }).pack(), .res = 0, .flags = 0 });
+    for (0..3) |_| _ = try r.run(500);
+    const kept: u32 = @intFromBool(waiting != .nothing);
+    try std.testing.expectEqual(kept, w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1 - kept), r.stats.timeouts.get());
+    // Kept once an idle_timeout: 600 ms, looked at on ticks of 250.
+    try std.testing.expect((r.stats.local_waits.get() > 0) == (kept == 1));
+    if (waiting == .nothing) return;
+
+    // The buffers come back, and what waited passes on the same session.
+    for (bids) |bid| w.br.release(bid);
+    w.publishBuffers();
+    _ = try r.run(100);
+    var into: [64]u8 = undefined;
+    if (waiting == .reply) {
+        try std.testing.expectEqual(@as(?usize, 7), try Relay.receiveOne(r.client, 1000, &into));
+    } else {
+        var from: Relay.Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
+        try std.testing.expectEqual(@as(usize, 7), linux.recvfrom(r.backend, &into, into.len, linux.MSG.DONTWAIT, @ptrCast(&from.sa), &from.len));
+        try std.testing.expect(sys.Addr.fromSockaddr(&from.sa).eql(sys.Addr.fromSockaddr(&peer.sa)));
+    }
+    try std.testing.expectEqualStrings("waiting", into[0..7]);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_opened.get());
+
+    // The clock runs from there again.
+    _ = try r.run(300);
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    for (0..2) |_| _ = try r.run(500);
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.timeouts.get());
 }
 
 // Without the lap that submits what the last one queued (`Relay.run`), the
