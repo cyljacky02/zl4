@@ -324,6 +324,8 @@ pub const Worker = struct {
     /// What searches for a source port have cost this worker, IPv4's and
     /// IPv6's apart: whether a new UDP flow may ask for one (port_search.zig).
     port_searches: [2]port_search.Searches = @splat(.{}),
+    /// The same for TCP connects, whose search the ring makes.
+    connect_searches: port_search.Connects = .{},
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,

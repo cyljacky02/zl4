@@ -95,7 +95,7 @@ is in
      runtime's default.
 
 7. **Two existing silent fallbacks stay for now.**
-   - They are the basic-ring retry (`src/worker.zig:552-563`) and the
+   - They are the basic-ring retry (`src/worker.zig:554-565`) and the
      `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:546-563`,
      `zl4_zc_unreported`). *(Line references corrected 2026-11-01: #99
      moved both after this ADR was written, with the `sqpoll` removal and

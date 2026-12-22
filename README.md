@@ -565,6 +565,14 @@ kernel finding none; the ports still come into use, because searches get
 shorter as free ports collect. Until the kernel first finds none, every flow
 is asked for, whatever its search costs.
 
+TCP connects have the same search (1.3 to 1.7 ms to find no port on that
+range), but their ports are taken per destination. After a connect to a backend
+found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
+the backends in that state, all of them together, until one finds a port;
+connects in between go to another backend or fail as the kernel's refusal
+would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
+backend is penalised. A backend with ports left is never held for another's.
+
 UDP has no flow control, so the only honest response to a backlog is to drop:
 sessions shed datagrams beyond 64 in flight, and the drops are counted.
 

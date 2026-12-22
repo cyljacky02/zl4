@@ -34,6 +34,15 @@
 //! for IPv4 is not for IPv6, and IPv6 sockets never fill it for IPv4. Not per
 //! backend or local address: the kernel binds before it looks at either, so
 //! a port held on any address is taken for all of them.
+//!
+//! TCP has the same search and the same harm: 1.7 ms to find no port on a
+//! range of 28,232 (Linux 6.12), and 400 refused connects a second took an
+//! established relay to a seventh of its rate. But its ports are taken per
+//! destination, and the ring makes the connect, where it cannot be timed. So
+//! what is kept is which backends the last connect found no port for, and
+//! those, however many, share one question every `CONNECT_REST_MS`. A
+//! backend with ports left is never held for another's, and one that a port
+//! is found for is asked freely again.
 
 const std = @import("std");
 
@@ -69,6 +78,31 @@ pub const Searches = struct {
         } else if (took > FREE_NS and ended < self.short_until) {
             self.ask_at = ended +| took * REST_FOUND;
         }
+    }
+};
+
+/// How often a TCP connect may ask for a port where the last one found none.
+/// Eight times and more what such a search was measured to take.
+pub const CONNECT_REST_MS = 25;
+
+/// A worker's TCP connects to the backends without a port, together.
+pub const Connects = struct {
+    /// When one may ask again, on the worker's millisecond clock.
+    ask_at: u64 = 0,
+
+    /// Whether a connect may be made to a backend the last one found a port
+    /// for, or none (`portless`). A true answer for one without is the
+    /// question itself: the next comes a rest later, whatever this finds.
+    pub fn mayAsk(self: *Connects, portless: bool, now_ms: u64) bool {
+        if (!portless) return true;
+        if (now_ms < self.ask_at) return false;
+        self.ask_at = now_ms + CONNECT_REST_MS;
+        return true;
+    }
+
+    /// The kernel found no port for a connect.
+    pub fn refused(self: *Connects, now_ms: u64) void {
+        self.ask_at = now_ms + CONNECT_REST_MS;
     }
 };
 
@@ -137,4 +171,17 @@ test "while ports are short, finding one takes at most a quarter of the time, an
         s.asked(t, t + 20 * us, true);
         t += 20 * us;
     }
+}
+
+test "backends without a port share one question a rest; one with ports is never held" {
+    var c: Connects = .{};
+    c.refused(1000);
+    try std.testing.expect(c.mayAsk(false, 1000));
+    try std.testing.expect(!c.mayAsk(true, 1000));
+    try std.testing.expect(!c.mayAsk(true, 1024));
+    try std.testing.expect(c.mayAsk(true, 1025));
+    // The next, for this backend or another, in the same lap.
+    try std.testing.expect(!c.mayAsk(true, 1025));
+    try std.testing.expect(c.mayAsk(false, 1025));
+    try std.testing.expect(c.mayAsk(true, 1050));
 }
