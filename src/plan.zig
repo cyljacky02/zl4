@@ -323,8 +323,8 @@ pub const Plan = struct {
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
         sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d} recovery_reservations={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every cell, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for funded cells' checks and the recovery reservations held for their binding replacements", .{
-            a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
-            free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
+            a.workers_running,       self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
+            free,                    b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
             a.recovery_reservations,
         });
         if (b.tcp_relays_at_most < a.tcp_slots)
