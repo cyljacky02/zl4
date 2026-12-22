@@ -707,15 +707,20 @@ So a limit remains: new flows that all get a port can still slow the flows a
 worker has, when few ports are left and those are neighbours. The kernel
 walks the ports from a random place on, so it goes a long way to such a block,
 and a search that took long but found a port is not rested for until one has
-failed. With a block of 300 ports free of 28,232 and flows that end after
-100 ms, 1,600 new flows a second were all served, and an established flow fell
-to about 15% of its rate (Linux 6.12.115 and 6.18.68, loopback). On a slower
-host it stopped almost entirely, 4 exchanges a second instead of thousands: the
-searches took all of the worker's time, and since each still found a port,
-nothing was refused and nothing ended it but the offers. With 300 free ports
-scattered over the range it kept more than half. Refusing earlier would refuse
-flows a port is free for. What helps is room: widen
-`net.ipv4.ip_local_port_range`, or shorten `idle_timeout`.
+failed. What bounds it is that a port serves once per `udp_reuse_after`: at
+most free ports / `udp_reuse_after` searches a second find one, 300 a second
+for 300 ports and 1 s, and after that the searches fail and are rested for.
+Measured with that 1 s, the shortest it can be, on a range of 28,232 (Linux
+6.12.115 and 6.18.68, loopback, one worker): with a block of 300 ports free and
+400 to 6,400 new flows a second, an established flow kept 53 to 87% of its
+rate; with blocks of 2,000, 5,000 and 10,000 and more new flows than they
+carry, 83 to 91%, 64 to 73% and 63 to 69%, one run each. The flows beyond that
+were refused, as `reuse_distance`. (Before ports rested, 300 ports served 1,600
+flows of 100 ms a second, and on a slow host the searches for them stopped an
+established flow almost entirely.) Refusing earlier would refuse flows a port is
+free for. What helps is room: widen `net.ipv4.ip_local_port_range`. A shorter
+`idle_timeout`, and with it `udp_reuse_after`, carries more new flows, at the
+price of more such searches.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
 range), but their ports are taken per destination, and it is slow long before
