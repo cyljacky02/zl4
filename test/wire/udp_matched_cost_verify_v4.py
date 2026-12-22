@@ -42,7 +42,7 @@ import udp_matched_cost_verify_v3 as V3  # noqa: E402
 KERNELS = ('6.12.115', '6.18.68')
 SHOWN = ('status', 'qualifying', 'config_qualifying', 'recommended', 'copy_only', 'controls_raw', 'problems')
 RUN = '/RUN'
-LOCAL = re.compile(r'/home/|/Users/|/root/|/tmp/')
+LOCAL = re.compile('/(home|Users|root|tmp)/')
 require = V.require
 
 
