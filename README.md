@@ -643,12 +643,15 @@ ended because it was idle that long gives its port back at once.
   `udp_reuse_after` and `idle_timeout`, over all listeners and backends of a
   local address, 470 a second for 28,232 ports and 60 s. The start prints the
   figure. A resting port also costs a descriptor and 2 to 3 kB of kernel
-  memory. A worker opens no flow while its resting ports have its even share
-  of half the descriptor limit; flows already open can take them above that
-  when they end.
+  memory, and until it is looked at what reached it: a datagram of any size is
+  still taken, so up to 61 kB more. A worker opens no flow while its resting
+  ports have its even share of half the descriptor limit; flows already open
+  can take them above that when they end.
 * When no port is left that has rested, a new flow is refused and a move
   deferred, counted under `reuse_distance` and blamed on no backend. No port
-  is given out early.
+  is given out early. A flow turns down at most sixteen ports that an earlier
+  run used too recently, and is then refused although another may have rested;
+  those sixteen are not offered again, so the next flows get further.
 * A resting port is no session: it is not in `zl4_udp_sessions_*`, holds no
   slot and no flow credit, and neither a drain nor a stop waits for it.
 * The next run keeps the rule. The last use of each port is kept in shared
@@ -692,7 +695,8 @@ What this does not cover:
   given to a zl4 flow, and one that zl4 let go to another program. A zl4 run
   of another user, with another `udp_reuse_dir` or `/dev/shm` (another
   container on the host's network, say), or from before a reboot, is another
-  program in this sense.
+  program in this sense. So is one in a time namespace with another boot clock:
+  the times in the file are by that clock.
 * **Address translation behind zl4.** A NAT between zl4 and the backend has
   ports of its own and reuses them by its own rule (RFC 6888 asks 120 s of a
   carrier's).

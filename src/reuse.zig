@@ -10,7 +10,8 @@
 //!  - An ended flow's socket is not closed but rests: still bound and
 //!    connected, so that the kernel gives its port to nobody, and with the
 //!    smallest receive buffer, so that it costs its 2 to 3 kB and one
-//!    descriptor. What arrives on it is dropped unread.
+//!    descriptor, and holds little more than one datagram. What arrives on it
+//!    is dropped unread.
 //!  - The rest counts from the last datagram, not from the flow's end. A flow
 //!    that ended because it was idle for Q has rested already, and its socket
 //!    is closed at once.
@@ -43,9 +44,9 @@
 //!
 //! Not covered: a reply later than Q; what other programs do with a port
 //! before or after zl4; address translation behind zl4; a run of another
-//! user, on another tmpfs, or before a reboot; and a datagram that lands
-//! between the last look at a socket and its close, two steps between which
-//! the thread can be held up.
+//! user, on another tmpfs, in another time namespace, or before a reboot; and
+//! a datagram that lands between the last look at a socket and its close, two
+//! steps between which the thread can be held up.
 
 const std = @import("std");
 const sys = @import("sys.zig");
