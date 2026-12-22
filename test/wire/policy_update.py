@@ -2146,7 +2146,7 @@ class BorrowHoldX86(BorrowHold):
     same way would stop the worker after it, with the borrow gone, so the
     worker is single-stepped from there to the locked add of -1 on that
     address and stops before it. Between them it copies the generation:
-    a few hundred instructions, no system call."""
+    a few dozen instructions, no system call."""
 
     PTRACE_POKEUSER, PTRACE_PEEKUSER = 6, 3
     DEBUGREG = 848  # offsetof(struct user, u_debugreg)
