@@ -616,9 +616,12 @@ walks the ports from a random place on, so it goes a long way to such a block,
 and a search that took long but found a port is not rested for until one has
 failed. With a block of 300 ports free of 28,232 and flows that end after
 100 ms, 1,600 new flows a second were all served, and an established flow fell
-to about 15% of its rate (Linux 6.12.115 and 6.18.68, loopback). With 300 free
-ports scattered over the range it kept three quarters or more. Refusing earlier
-would refuse flows a port is free for. What helps is room: widen
+to about 15% of its rate (Linux 6.12.115 and 6.18.68, loopback). On a slower
+host it stopped almost entirely, 4 exchanges a second instead of thousands: the
+searches took all of the worker's time, and since each still found a port,
+nothing was refused and nothing ended it but the offers. With 300 free ports
+scattered over the range it kept more than half. Refusing earlier would refuse
+flows a port is free for. What helps is room: widen
 `net.ipv4.ip_local_port_range`, or shorten `idle_timeout`.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
