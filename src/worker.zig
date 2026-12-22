@@ -3556,6 +3556,44 @@ fn budgetedSession(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
 }
 
+// #185. A datagram zl4 sheds for a budget of its own is one its peer sent:
+// a flow that only loses datagrams to the cell's overload is not silent, and
+// ending it as idle would hand its next datagram to a new flow.
+test "a UDP flow whose datagrams are shed for its cell's budget does not idle out" {
+    try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, shedIsNotIdle);
+}
+
+fn shedIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+    const s = w.sessions.at(0);
+    s.asked = true; // the request has been sent; its completion is still out
+    const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
+
+    // The request holds the cell's one buffer: a reply, then another request,
+    // are shed, each 80 ms after the last thing heard.
+    w.now += 80;
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, s.state);
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 2, client, "more")), F_MORE | F_BUFFER | (2 << shift)));
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, s.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+
+    // Silent since: it ends on time.
+    w.now += 80;
+    fx.tick();
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+}
+
 // What a refused flow costs in the kernel is the wire suite's to show
 // (udp_admission_pressure). Here: a flow refused without asking is counted as
 // one the kernel refused and holds nothing, and only its own address family's
