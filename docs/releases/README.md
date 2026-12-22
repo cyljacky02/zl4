@@ -49,9 +49,23 @@ job checks the candidate digest again and runs `.github/release-gate.py`
 against `.github/release-evidence.tsv` before writing the archive. It never
 rebuilds, uses a checked-in receipt, or falls back to standalone `test.yml`.
 After a failed run, rerun **all jobs** so every artifact belongs to the same
-run attempt. A kernel pin change must update both the workflow matrix and
-the manifest. The seven named peer cases and controls are not the full #193
-qualification matrix.
+run attempt.
+
+The manifest cannot narrow a release. Beyond the rows it holds, the gate
+requires:
+
+- lanes that are exactly the pinned kernels in `test.yml`'s matrix;
+- cases that are exactly those `.github/wire_case.py` lists and runs;
+- the `udp` and `tcp` suites and the four planted controls (wrong recipient,
+  altered payload, missing pressure, absent workload), which the gate names
+  itself, whatever the other two files say.
+
+So a kernel pin change updates the workflow matrix, the manifest and the
+fixtures of the gate, producer and packaging self-tests together; a new case updates `wire_case.py`, the gate's check of its
+observations, the manifest and the fixtures. A lab manifest for other
+kernels no longer passes; the gate still accounts for its evidence and
+reports each problem. The seven named peer cases and controls are not the
+full #193 qualification matrix.
 
 The archive holds `zl4`, `LICENSE` (Apache-2.0), `zl4.conf.example`,
 `README.md` and the notes. `zl4` is a static x86_64-linux
