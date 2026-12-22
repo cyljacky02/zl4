@@ -1235,14 +1235,13 @@ pub const Worker = struct {
                     sys.sleepMs(5);
                 },
             }
-            self.now = sys.nowMs();
 
             while (true) {
-                const n = self.ring.copy_cqes(&cqes, 0) catch 0;
-                if (n == 0) break;
-                self.stats.cqes.add(n);
-                self.dispatchBatch(cqes[0..n]);
-                if (n < CQE_BATCH) break;
+                const batch = self.nextBatch(&cqes);
+                if (batch.len == 0) break;
+                self.stats.cqes.add(batch.len);
+                self.dispatchBatch(batch);
+                if (batch.len < CQE_BATCH) break;
             }
 
             self.finishLap();
@@ -1375,6 +1374,15 @@ pub const Worker = struct {
         s.user_data = (UD{ .op = .turn }).pack();
         self.turn_armed = true;
         self.control_inflight += 1;
+    }
+
+    /// The next completions of this lap, at most `out`, and the worker's clock
+    /// read after they were copied: what they report has happened by `now`,
+    /// however long the batches before them took (#187, `reuse.slack_ms`).
+    fn nextBatch(self: *Worker, out: []linux.io_uring_cqe) []linux.io_uring_cqe {
+        const n = self.ring.copy_cqes(out, 0) catch 0;
+        self.now = sys.nowMs();
+        return out[0..n];
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -3806,6 +3814,30 @@ fn retiringGenerationWaits(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 4), fx.stats.udp_moves_attempted.get());
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_deferred.get());
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_refused.get(.retiring));
+}
+
+// #187. A port's rest counts from the last datagram on it, by this clock. A
+// lap goes on for as long as there are completions, those posted while it ran
+// included, so a clock read once a lap would date them before they happened.
+test "a batch copied late in a lap is dated when it was copied, not when the lap began" {
+    try Fixture.inChild(.{ .proto = .udp }, laterBatchIsLater);
+}
+
+fn laterBatchIsLater(fx: *Fixture) !void {
+    const w = &fx.w;
+    var cqes: [4]linux.io_uring_cqe = undefined;
+    var last: u64 = 0;
+    for (0..2) |_| {
+        const e = w.sqe().?;
+        e.prep_nop();
+        e.user_data = (UD{ .op = .ignore }).pack();
+        _ = try w.ring.submit_and_wait(1);
+        const posted_at = sys.nowMs();
+        try std.testing.expectEqual(@as(usize, 1), w.nextBatch(&cqes).len);
+        try std.testing.expect(w.now >= posted_at and w.now > last);
+        last = w.now;
+        sys.sleepMs(30); // the batch takes its time
+    }
 }
 
 // #187. The end of a binding is not the end of its source port: the slot and

@@ -148,8 +148,8 @@ pub fn restingAtMost(cfg: *const config.Config, nofile: u64) u64 {
     return @min(range.count(), nofile / 2);
 }
 
-/// How far the clock a worker reads once a lap can be behind the time it was
-/// read at: one step of the kernel's coarse clock at its slowest (HZ 100) and
+/// How far the clock a worker reads for each batch of completions can be behind
+/// the time it was read at: one step of the kernel's coarse clock at its slowest (HZ 100) and
 /// the millisecond it is cut to.
 const slack_ms = 11;
 
