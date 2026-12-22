@@ -366,6 +366,11 @@ EXCLUDED = {
     'cell_budget_regress.sh': 'a lab wrapper of suites already here',
     'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
     'udp_retention_lane.sh': "#184's comparison of retention designs: needs its patched arms",
+    'udp_matched_cost.sh': "one step of #184's matched-cost lanes, in its own systemd scope; not a suite",
+    'udp_matched_cost_lane.sh': "#184's matched-cost lane, contract v1: a 45-minute cost comparison with patched arms",
+    'udp_matched_cost_lane_v2.sh': "#184's matched-cost lane, contract v2: as v1",
+    'udp_matched_cost_lane_v3.sh': "#184's matched-cost lane, contracts v3 and v4: as v1",
+    'udp_matched_cost_build_v4.sh': "builds the three binaries of #184's matched-cost lane, two of them patched",
     'udp_move_refusals.sh': 'adapter-only: #172 runs it on a labelled movement-adapter binary, and the product moves no flow; '
                             'negative_driver_outputs still covers its verdicts',
     'recovery_capacity.sh --list-adapter': 'adapter-only rows (move, short, simul, ingress, rollback, families): #173 runs them '
