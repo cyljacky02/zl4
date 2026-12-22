@@ -8,9 +8,10 @@
 #
 # Rows go to <dir>/rows.jsonl, identity to <dir>/identity.txt, each case's raw
 # driver output to <dir>/raw-<case>.out. Exit 1 if any row is not a pass. The
-# runner keeps a row only as plan_wire.validate_row judges it: exactly one row
-# for the case, a pass only with driver status 0; anything else (watchdog,
-# crash, extra output, a status that contradicts the row) is an error row.
+# runner keeps a row only as wire_verdict.py judges it: exactly one row for
+# the case with explicit checks all ok, a pass only with driver status 0;
+# anything else (watchdog, crash, extra output, a status that contradicts the
+# row) is an error row.
 # Every case takes the guest's timing lock exclusively (health_delay is
 # timed); ZL4_TIMING_LOCK=none when the caller already holds it for the whole
 # phase.
@@ -24,6 +25,7 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver="$here/policy_update.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -31,7 +33,7 @@ mkdir "$out"
   uname -a
   cat /proc/sys/kernel/random/boot_id
   python3 --version
-  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/plan_wire.py"
+  sha256sum "$bin" "$driver" "$here/policy_update.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 # A labelled test adapter (#180) says so in its identity and on every row.
@@ -61,13 +63,10 @@ for c in "${cases[@]}"; do
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
     ' "$driver" --bin "$bin" --case "$c" --label "$label" ${fault:+--fault "$fault"} 2>> "$out/stderr.log") || rc=$?
-  printf '%s\n' "$raw" > "$out/raw-$c.out"
-  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
-# The rows file itself: one row per requested case.
-n=$(wc -l < "$out/rows.jsonl")
-[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail

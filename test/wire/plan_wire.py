@@ -30,6 +30,9 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import wire_verdict as wv  # noqa: E402  the runners' shared row judgement
+
 P = 21000  # the VIP port; every case has its own namespace
 A, B, S = 22001, 22002, 22003
 L4 = '127.0.0.1'
@@ -385,27 +388,9 @@ def runner_audit():
     return summary, ('runner: ' + '; '.join(problem)) if problem else None
 
 
-def validate_row(raw, case, label, rc):
-    """A runner's judgement of one driver invocation: exactly one JSON row
-    for `case`, and a passing verdict only with driver status 0. No row, extra
-    output, invalid JSON, another case or a status that contradicts the row
-    is an error row, never a pass. Shared by the wire runners."""
-    rc, lines = int(rc), raw.splitlines()
-
-    def bad(why):
-        return dict(case=case, label=label, verdict='error', error=why, driver_rc=rc, lines=len(lines))
-    if len(lines) != 1:
-        return bad(f'{len(lines)} output lines, want exactly 1 row (watchdog, crash or extra output)')
-    try:
-        r = json.loads(lines[0])
-    except ValueError:
-        return bad('invalid JSON row')
-    if not isinstance(r, dict) or r.get('case') != case or r.get('verdict') not in ('pass', 'fail', 'error'):
-        return bad('the row is not this case, or has no verdict')
-    if (r['verdict'] == 'pass') != (rc == 0):
-        r.update(verdict='error', error=f"driver status {rc} contradicts verdict {r['verdict']}")
-    r['driver_rc'] = rc
-    return r
+# The runners' one row judgement now lives in wire_verdict.py; this name
+# stays for drivers that still import it (policy_update.py's --validate).
+validate_row = wv.judge
 
 
 def conf(listeners, head='workers 2\naffinity off\n'):

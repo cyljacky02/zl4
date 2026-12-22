@@ -8,8 +8,10 @@
 # watchdog; the only sysctl written is the namespace's own port range
 # (`small`). The driver and the proxy run without root or supplementary
 # groups. `actual` keeps the namespace's default range, checked equal to the
-# guest's. Appends one JSON row per case to OUT.jsonl; exits nonzero if any
-# case failed or could not run.
+# guest's. Appends one judged row per case (wire_verdict.py: exactly one JSON
+# row for that order, explicit checks all ok, driver status 0) to OUT.jsonl
+# and the driver's raw stdout to OUT.jsonl.raw; exits nonzero unless every
+# row is a pass.
 set -euo pipefail
 zl4=$(realpath "$1")
 out=$2
@@ -17,6 +19,7 @@ shift 2
 widths=(small actual)
 [[ $# -eq 0 ]] || widths=("$@")
 here=$(dirname "$(realpath "$0")")
+. "$here/wire_verdict.sh"
 init_range=$(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range)
 status=0
 for width in "${widths[@]}"; do
@@ -24,7 +27,7 @@ for width in "${widths[@]}"; do
     limit=90s
     [[ $width == actual ]] && limit=600s
     rc=0
-    sudo -n timeout --kill-after=10s "$limit" unshare --net --fork bash -ec '
+    raw=$(sudo -n timeout --kill-after=10s "$limit" unshare --net --fork bash -ec '
       ns=$(readlink /proc/self/ns/net)
       [[ $ns != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
@@ -36,9 +39,9 @@ for width in "${widths[@]}"; do
       export ISOLATED_NET=$ns INIT_PORT_RANGE=$5
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$4/udp_source_exhaustion.py" "$2" --order "$3"
-    ' _ "$width" "$zl4" "$order" "$here" "$init_range" >>"$out" || rc=$?
+    ' _ "$width" "$zl4" "$order" "$here" "$init_range") || rc=$?
     echo "case width=$width order=$order exit=$rc" >&2
-    [[ $rc -eq 0 ]] || status=1
+    wire_judge "$out" "$out.raw" "$width-$order" "" "$rc" "$raw" order="$order" || status=1
   done
 done
 exit $status

@@ -234,7 +234,7 @@ def main():
         ap.error('connect-failure requires --wildcard and the held policy')
     if args.pinned and not args.wildcard:
         ap.error('--pinned requires --wildcard')
-    out = {'issue': 172, 'order': args.order, 'errors': [], 'events': [], 'phases': {},
+    out = {'issue': 172, 'order': args.order, 'checks': {}, 'errors': [], 'events': [], 'phases': {},
            'wildcard': args.wildcard, 'pinned': args.pinned, 'probes': []}
     try:
         require(os.getuid() != 0, 'must not run as root')
@@ -333,8 +333,11 @@ listen udp {listener}:{VIP[1]} {{
     refused_tokens = []
 
     def check(ok, cat, what):
+        # Every check made is named in the row; one made twice must hold twice.
+        name = f'[{cat}] {what}'
+        out['checks'][name] = out['checks'].get(name, True) and bool(ok)
         if not ok:
-            out['errors'].append(f'[{cat}] {what}')
+            out['errors'].append(name)
 
     def probe_ready(timeout):
         """While waiting for health, do not discard a late data datagram."""

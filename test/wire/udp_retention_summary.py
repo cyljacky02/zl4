@@ -19,6 +19,11 @@ ARMS = ('B', 'T0', 'D', 'Dd', 'T', 'Td', 'X')
 SCENARIOS = ('burst', 'stream')
 # Only this archived session predates the mutant. Absence of Xm is not evidence of age.
 LANE1 = '97773614ddadf38e5a2dc0c0113d8ce31db8ca40f9b19cd001ea8a6d5140da79'
+# The driver of the archived lane2/lane3 sessions: the same rules as today's,
+# before rows stated their checks and udp_retention.sh judged them (#167).
+# Its rows carry no `verdict`; every row of a later driver is a judged row.
+PRE167_DRIVER = '444dd74a41abe6002718d4116305a8678cff9bd7ef8601ed4f0d4a3863959475'
+JUDGED = {'pass': 0, 'fail': 1, 'error': 2}
 
 
 def require(condition, reason):
@@ -41,8 +46,22 @@ def check_identity(identity, rows, legacy):
                 require(name not in files, f'duplicate digest for {name}')
                 files[name] = (match[1], i)
     driver = files['udp_retention.py'][0]
-    require(legacy or driver == hashlib.sha256(Path(__file__).with_name('udp_retention.py').read_bytes()).hexdigest(),
-            'unknown retention driver')
+    current = hashlib.sha256(Path(__file__).with_name('udp_retention.py').read_bytes()).hexdigest()
+    require(legacy or driver in (PRE167_DRIVER, current), 'unknown retention driver')
+    judged = not legacy and driver != PRE167_DRIVER
+    for r in rows:
+        label = r['label']
+        mutant = label.startswith('Xm-')
+        # A judged error row (no row, a crash, a contradicted pass) is never
+        # a trial; only the mutant's expected invalid row may be an error.
+        require('error' not in r and 'driver_verdict' not in r, f'{label}: judged error row')
+        if judged:
+            require(r.get('verdict') in (('error',) if mutant else ('pass', 'fail')) and
+                    r.get('driver_rc') == JUDGED[r['verdict']] and
+                    (r['verdict'] == 'pass') == (not r.get('violations') and not r.get('invalid_reasons')),
+                    f'{label}: judged verdict')
+        else:
+            require('verdict' not in r, f'{label}: a verdict from an unjudged driver')
     session = Path(rows[0]['binary']).parent
     for r in rows:
         label = r['label']
@@ -173,6 +192,8 @@ def check_outcome(r, mutant):
                  'exit log_tail'.split())
     if r['scenario'] == 'stream':
         fields.add('busy_last_second')
+    if 'verdict' in r:   # a judged row (check_identity)
+        fields |= {'checks', 'verdict', 'driver_rc', 'case'}
     require(set(r) == fields and r['tcp_closed_before_stop'] is True and
             all(type(r[k]) is int and r[k] == 0 for k in ('check_rc', 'exit')), 'incomplete or unsuccessful trial')
     timing = r['timing']

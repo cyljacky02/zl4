@@ -30,6 +30,10 @@ ROW = dict(case=CASE, netns=os.readlink('/proc/self/ns/net'), kernel=platform.re
 
 
 def require(ok, why):
+    """One named check: recorded in the row (a check made twice must hold
+    both times), and the first that fails ends the case."""
+    checks = ROW.setdefault('checks', {})
+    checks[str(why)] = checks.get(str(why), True) and bool(ok)
     if not ok:
         raise AssertionError(why)
 
@@ -46,7 +50,7 @@ def scrape():
     try:
         conn.request('GET', '/metrics')
         response = conn.getresponse()
-        require(response.status == 200, response.status)
+        require(response.status == 200, f'stats answered {response.status}')
         return metrics(response.read().decode())
     finally:
         conn.close()
@@ -366,8 +370,12 @@ listen udp {endpoint(VIP)} {{
 
 try:
     main()
-except Exception as error:
-    ROW['error'] = repr(error)
+    ROW['verdict'] = 'pass'
+except AssertionError as error:  # a check failed
+    ROW.update(verdict='fail', failed=[str(error)])
+    raise
+except Exception as error:  # the harness failed: never a pass
+    ROW.update(verdict='error', error=repr(error))
     raise
 finally:
     print(json.dumps(ROW, sort_keys=True))

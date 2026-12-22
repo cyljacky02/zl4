@@ -18,6 +18,7 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver="$here/cell_wire.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -26,7 +27,7 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   strace -V | head -1
-  sha256sum "$bin" "$driver" "$here/cell_wire.sh" "$here/plan_wire.py"
+  sha256sum "$bin" "$driver" "$here/cell_wire.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
   cat /proc/sys/net/ipv4/ip_local_port_range
 } > "$out/identity.txt"
@@ -41,7 +42,8 @@ for c in "${cases[@]}"; do
   [ "$c" != receipts_ports ] || range="40000 40031"
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
-  row=$("${locked[@]}" sudo -n timeout 60s unshare -n bash -ec '
+  rc=0
+  raw=$("${locked[@]}" sudo -n timeout 60s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
@@ -55,11 +57,11 @@ for c in "${cases[@]}"; do
       if [ -n "$range" ]; then sysctl -q -w net.ipv4.ip_local_port_range="$range"; fi
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$@"
-    ' _ "$range" "$c" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log" < /dev/null) || true
-  # A watchdog kill or a crashed driver leaves no row: that is an error row.
-  [ -n "$row" ] || row="{\"case\": \"$c\", \"label\": \"$label\", \"verdict\": \"error\", \"error\": \"no row (watchdog or driver crash)\"}"
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+    ' _ "$range" "$c" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log" < /dev/null) || rc=$?
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail
