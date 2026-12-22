@@ -506,19 +506,23 @@ validates the object's generation/free state, invokes its handler while that
 reference still holds it, drops exactly once on the final completion, then
 checks whether it can be freed. Multishot `MORE` and an owed zero-copy
 notification keep the reference; handlers change state, not reference counts.
-**When the ring refuses object work, the next tick asks again** for whatever
-its state still needs: connect, receive, send, cancel or close. A refused
-connect keeps its chosen backend and socket, and its linked deadline is
-reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
+**When the ring refuses work the worker still needs, every event-loop
+iteration asks again** for whatever its state still asks for: accept, connect,
+receive, send, cancel or close. The tick has no part in it. While something
+refused is owed, a wait for completions lasts a millisecond at most, and 5 ms
+follow an enter that itself failed; an iteration that finds the ring still
+refusing stops at the first refusal. So a long refusal does not spin, and
+nothing waits for a tick once it ends. A ring that refuses 65 enters in a row,
+about a third of a second, is given up as unusable and the process stops.
+A refused connect keeps its chosen backend and socket, and its linked deadline
+is reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
 counted, not retained for retry. A refused close leaves descriptor ownership
-with the object; a refused cancel leaves cancellation debt. Recovery can take
-multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
-The worker re-arms tick/wake controls before entering the ring, does not block
-waiting for completions while a required control is missing, and checks stop
-on every run lap. Receive retirement retains in-flight cancellation state
-until the final CQE without re-arming; parked receives are woken by the
-buffers each event-loop iteration publishes, in bulk at an eighth of the ring
-and one turn at a time below it, never by the tick's retry (ADR-0006, #183).
+with the object; a refused cancel leaves cancellation debt. The worker re-arms
+tick/wake controls before entering the ring and checks stop on every run lap.
+Receive retirement retains in-flight cancellation state until the final CQE
+without re-arming; parked receives are woken by the buffers each event-loop
+iteration publishes, in bulk at an eighth of the ring and one turn at a time
+below it, never by the tick (ADR-0006, #183).
 
 ### UDP
 
@@ -1601,7 +1605,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park) and `submission` (no ring room for the replacement's receive, the old binding's cancel and close, and the datagram's send). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
 | `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
-| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
+| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused work is asked for again within milliseconds, until the ring takes it, and stalls for as long as the ring refuses; each such retry that is refused counts here too. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |

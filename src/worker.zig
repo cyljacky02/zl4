@@ -283,9 +283,9 @@ pub const Worker = struct {
     /// once the worker is joined.
     wake_fd: sys.fd_t = -1,
     tick_ts: linux.kernel_timespec = .{ .sec = 0, .nsec = 0 },
-    /// The tick's timeout is queued or in flight. Refused submissions wait
-    /// for the tick (`retryRefused`), so a refused tick is asked for again
-    /// before every wait (`armTickIfLost`).
+    /// The tick's timeout is queued or in flight. Idle timers and an accept
+    /// short of descriptors wait for the tick, so a refused tick is asked for
+    /// again before every wait (`armTickIfLost`).
     tick_armed: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
     wake_armed: bool = false,
@@ -315,8 +315,9 @@ pub const Worker = struct {
     napi_ids: [32]u32 = undefined,
     napi_ids_n: u8 = 0,
     napi_ids_warned: bool = false,
-    /// Some connection or session holds a submission the ring refused; the
-    /// next tick retries them, or while draining the next lap (`retryRefused`).
+    /// The ring refused a submission some connection, session, listener or the
+    /// drain still needs. Each lap asks again (`retryRefused`), and no lap
+    /// waits long while this is set (`mayWait`).
     retry_due: bool = false,
     has_tcp: bool = false,
     has_udp: bool = false,
@@ -743,9 +744,9 @@ pub const Worker = struct {
                 if (self.ring.submit()) |_| continue else |_| {}
             }
             // Never observed in practice with a 4096-entry ring. If it ever
-            // happens, every connection and session it refuses stalls until
-            // the next tick asks again (`submitFor`), and a datagram is lost,
-            // so it must be visible.
+            // happens, everything it refuses stalls until the ring takes
+            // entries again (`retryRefused`), and a datagram is lost, so it
+            // must be visible.
             self.stats.sq_full.inc();
             sys.warn("worker {d}: submission queue exhausted", .{self.id});
             return false;
@@ -802,8 +803,8 @@ pub const Worker = struct {
     ///
     /// A ring still full after `reserve` has submitted refuses, and every
     /// refusal gets the same answer: the object is marked, the caller leaves
-    /// its state as it was, and the next tick asks again for whatever that
-    /// state still asks for (`retryRefused`).
+    /// its state as it was, and each lap from then on asks again for whatever
+    /// that state still asks for (`retryRefused`).
     pub fn submitFor(self: *Worker, obj: anytype, ud: UD, op: linux.io_uring_sqe) bool {
         const s = self.sqe() orelse {
             self.markRefused(obj);
@@ -869,7 +870,7 @@ pub const Worker = struct {
 
     /// Close `fd` asynchronously, as a submission naming `obj`. False when
     /// the ring refused: the descriptor is still the caller's, and the next
-    /// tick asks again. It is never closed synchronously instead, because
+    /// lap asks again. It is never closed synchronously instead, because
     /// the ring is full of entries not yet submitted, any of which may name
     /// its number, and a synchronous close frees that number for another
     /// worker's accept to take first (ADR-0006).
@@ -929,7 +930,7 @@ pub const Worker = struct {
 
     /// A cancel on an object's behalf. It names only the operation it
     /// cancels, so it takes no reference, but a refusal marks the object all
-    /// the same, and the next tick asks again (`submitFor`).
+    /// the same, and the next lap asks again (`submitFor`).
     pub fn cancelFor(self: *Worker, obj: anytype, target: UD) void {
         if (!self.cancelByUserData(target.pack())) self.markRefused(obj);
     }
@@ -941,7 +942,10 @@ pub const Worker = struct {
     fn armAccept(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
         if (!l.arm.due()) return;
-        const s = self.sqe() orelse return;
+        const s = self.sqe() orelse {
+            self.retry_due = true; // left due, for `retryRefused` to find
+            return;
+        };
         // No address buffer: multishot completions would race on it. When the
         // peer address is actually needed we call getpeername once, on the
         // paths that need it.
@@ -953,7 +957,10 @@ pub const Worker = struct {
     fn armUdpRecv(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
         if (!self.receiveDue(listenerArm(lid))) return;
-        const s = self.sqe() orelse return;
+        const s = self.sqe() orelse {
+            self.retry_due = true; // left due, for `retryRefused` to find
+            return;
+        };
         s.prep_recvmsg(l.fd, &l.msg, 0);
         s.ioprio |= linux.IORING_RECV_MULTISHOT;
         s.flags |= linux.IOSQE_BUFFER_SELECT;
@@ -997,37 +1004,36 @@ pub const Worker = struct {
         self.armWake();
     }
 
-    /// A successful enter can drain a previously full SQ without completing
-    /// any accept/receive. Never ask it to wait if a control re-arm failed:
-    /// there may be no timeout or wake read among the entries it consumes.
+    /// Whether the lap may wait for a completion, however long one takes. Not
+    /// while the ring has refused something the worker still needs: a control
+    /// (there may be no timeout or wake read among the entries it holds), work
+    /// marked for `retryRefused`, or the no-op that carries the parked
+    /// receives' turns on (`publishBuffers`). Nothing else need complete,
+    /// so waiting on would make the tick the only way back.
     fn mayWait(self: *const Worker) bool {
         if (!self.tick_armed or (!self.wake_armed and !self.draining)) return false;
-        // If the continuation was refused, take another lap just as for a
-        // missing tick: otherwise idle receives could make the tick our only
-        // way to serve the next waiter despite positive credit.
+        if (self.retry_due) return false;
         return self.turn_armed or !self.parked.waiting() or self.br.available() == 0;
     }
 
+    /// Enter the ring: submit what is queued and wait for a completion, for a
+    /// millisecond at most while something the ring refused is still needed
+    /// (`mayWait`): the next lap asks again whatever completes, and does not
+    /// spin. An enter the kernel refuses returns at once instead, and `run`
+    /// paces and counts those.
     fn waitForCompletions(self: *Worker) !u32 {
-        if (self.mayWait()) {
-            if (self.draining) return self.submitAndWaitUntil(self.drainWakeAt());
-            return self.ring.submit_and_wait(1);
-        }
-        const submitted = try self.ring.submit();
-        // Control recovery must keep making progress without spinning while
-        // the kernel still refuses; the next lap also observes shared stop.
-        sys.sleepMs(1);
-        return submitted;
+        if (self.draining) return self.submitAndWaitUntil(self.drainWakeAt());
+        if (!self.mayWait()) return self.submitAndWaitUntil(sys.nowMs() + 1);
+        return self.ring.submit_and_wait(1);
     }
 
     /// When a draining worker must act whether or not anything completes:
-    /// at once while a refused submission is owed (`settle` asks again each
-    /// lap, at the 1 ms recovery cadence), its drain deadline, and its
-    /// abandonment bound. The tick is only a cadence, and may be longer than
-    /// the grace.
+    /// at once while something the ring refused is owed (`mayWait`), its
+    /// drain deadline, and its abandonment bound. The tick is only a cadence,
+    /// and may be longer than the grace.
     fn drainWakeAt(self: *const Worker) u64 {
         const now = sys.nowMs();
-        if (self.retry_due) return @min(now + 1, self.abandon_at);
+        if (!self.mayWait()) return @min(now + 1, self.abandon_at);
         // A deadline already passed is still due while there is something
         // left to close: `settle` has not acted on it yet (a zero
         // `drain_timeout`, or a lap that ran late), and `forceClose` moves it
@@ -1193,7 +1199,7 @@ pub const Worker = struct {
                 if (n < CQE_BATCH) break;
             }
 
-            self.publishBuffers();
+            self.finishLap();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel
@@ -1230,10 +1236,10 @@ pub const Worker = struct {
     /// Empty pools are not enough: every listener arm, the wake read, every
     /// cancel, connect deadline and credit continuation, and then the tick
     /// must have posted its final completion. A cancel's completion is not
-    /// its target's. Each lap asks again for what the ring refused and
-    /// enforces the drain deadline. The tick keeps running while anything
-    /// else is out; once nothing else is,
-    /// it is cancelled, never re-armed, and waited out like the rest.
+    /// its target's. Each lap enforces the drain deadline, after asking again
+    /// for what the ring refused (`finishLap`). The tick keeps running while
+    /// anything else is out; once nothing else is, it is cancelled, never
+    /// re-armed, and waited out like the rest.
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
         if (!self.withdrawn) self.noteWithdrawn();
@@ -1244,9 +1250,6 @@ pub const Worker = struct {
             });
             return .abandoned;
         }
-        // Each lap, not only at the tick: a tick longer than the grace would
-        // ask again for a refused cancel only after the drain gave up.
-        if (self.retry_due) self.retryRefused();
         // On the lap that reaches it, whatever the tick: a tick longer than
         // the grace would otherwise close the survivors on the lap that gives
         // up on them.
@@ -1287,6 +1290,15 @@ pub const Worker = struct {
         std.debug.assert(self.control_inflight > 0);
         // Wrapping keeps a miscount failing safe: never settled, abandoned.
         self.control_inflight -%= 1;
+    }
+
+    /// The rest of a lap once its completions are dispatched: ask again for
+    /// what the ring refused, then give the receives waiting for buffers
+    /// their turns. Every lap, never the tick's work: a tick may be seconds
+    /// long, and longer than a drain's grace.
+    fn finishLap(self: *Worker) void {
+        if (self.retry_due) self.retryRefused();
+        self.publishBuffers();
     }
 
     /// Publish once, then attempt a bounded FIFO batch, or just one below
@@ -1473,8 +1485,6 @@ pub const Worker = struct {
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
         self.tick_armed = false;
-        // First, so the timeouts below cancel what the retries submit.
-        if (self.retry_due) self.retryRefused();
         if (self.has_tcp) {
             var idx = self.conn_wheel.advance(self.conns.items, self.now);
             while (idx != NIL) {
@@ -1492,11 +1502,12 @@ pub const Worker = struct {
                 idx = next;
             }
         }
-        // A listener whose accept ran out of descriptors, or that a full
-        // submission queue left unarmed, is armed again here. One waiting for
-        // buffers waits for the flush that returns them, and a drained one is
-        // retired (rearm.zig). A re-arm still standing at the next tick found
-        // what its accept had run out of: that ends the episode.
+        // A listener whose accept ran out of descriptors is armed again here.
+        // So is one the ring refused, though the end of the lap would do it
+        // (`retryRefused`). One waiting for buffers waits for the flush that
+        // returns them, and a drained one is retired (rearm.zig). A re-arm
+        // still standing at the next tick found what its accept had run out
+        // of: that ends the episode.
         for (self.listeners, 0..) |*l, i| switch (l.arm.tick()) {
             .submit => self.armListener(@intCast(i)),
             .standing => if (l.episode.end(self.now)) |ms|
@@ -1509,22 +1520,29 @@ pub const Worker = struct {
     }
 
     /// Ask again for every submission the ring refused, each from what its
-    /// object's state still asks for (`submitFor`). A full sweep of both
-    /// pools, on a tick after a refusal only, or while draining on each lap
-    /// after one (`settle`): a ring that refuses is a stall `zl4_sq_full`
-    /// counts, never the steady state.
+    /// object's state still asks for (`submitFor`). Each lap after a refusal
+    /// comes here (`finishLap`), but the sweep of both pools starts only once
+    /// the ring takes entries again, and it ends at the first refusal, whose
+    /// mark and those not reached yet stand for the next lap. So a ring that
+    /// goes on refusing costs a lap one enter, not one an object: it is a
+    /// stall `zl4_sq_full` counts, never the steady state.
     fn retryRefused(self: *Worker) void {
+        if (!self.ensureSqRoom(1)) return;
         self.retry_due = false;
         // A drain's cancels, by operation: the descriptors are closed, and
-        // their numbers may already name something else.
+        // their numbers may already name something else. Before a drain, an
+        // accept or receive whose own submission was refused.
         for (self.listeners, 0..) |*l, i| {
-            if (!l.cancel_owed) continue;
-            l.cancel_owed = false;
-            if (l.arm.inFlight()) self.cancelListener(@intCast(i));
+            if (l.cancel_owed) {
+                l.cancel_owed = false;
+                if (l.arm.inFlight()) self.cancelListener(@intCast(i));
+            } else if (l.arm.due()) self.armListener(@intCast(i));
+            if (self.retry_due) return;
         }
         if (self.wake_cancel_owed) {
             self.wake_cancel_owed = false;
             if (self.wake_armed) self.cancelWake();
+            if (self.retry_due) return;
         }
         inline for (.{ .{ &self.conns, tcp.retry }, .{ &self.sessions, udp.retry } }) |p| {
             var i: u32 = 0;
@@ -1533,6 +1551,7 @@ pub const Worker = struct {
                 if (!obj.refused) continue;
                 obj.refused = false;
                 p[1](self, i);
+                if (self.retry_due) return;
             }
         }
     }
@@ -1577,7 +1596,7 @@ pub const Worker = struct {
             // listening socket takes it out of service immediately. Retired,
             // the arm is never submitted again, whatever completes it, and
             // the worker stays until that completion (`settle`). A refused
-            // cancel is owed, and the tick asks again.
+            // cancel is owed, and the next lap asks again.
             //
             // A borrowed socket is not this worker's to take out of service:
             // shutdown(2) acts on the socket, not on a reference, and would
@@ -3608,7 +3627,7 @@ fn queuedFor(w: *Worker, ud: UD) ?*const linux.io_uring_sqe {
     return null;
 }
 
-test "a receive the ring refuses is armed at the next tick" {
+test "a receive the ring refuses is armed on the next lap, without a tick" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReceiveRetries);
 }
 
@@ -3624,7 +3643,7 @@ fn refusedReceiveRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.sq_full.get());
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     try std.testing.expect(c.dirs[0].arm.inFlight());
     try std.testing.expect(queuedFor(w, .{ .op = .tcp_recv, .idx = @intCast(ci), .dir = 0, .gen = 6 }) != null);
     try std.testing.expectEqual(tcp.State.active, c.state);
@@ -3637,7 +3656,7 @@ fn cancelQueuedFor(w: *Worker, target: UD) ?*const linux.io_uring_sqe {
     return null;
 }
 
-test "a send the ring refuses is made at the next tick, and the connection stays open" {
+test "a send the ring refuses is made on the next lap, and the connection stays open" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSendRetries);
 }
 
@@ -3655,15 +3674,15 @@ fn refusedSendRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 128), c.dirs[0].send.queued);
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
     try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 7, .aux = 0xFFFF }) != null);
 }
 
 // The failed send has no notification debt. Its handler re-kicks against a
 // full ring: backoff must lift before refusal, without committing a selection,
-// reference, counter or context borrow. A later tick recovers the same backlog.
-test "a full-ring deferred kick lifts uncharged ENOMEM backoff before refusal and recovers at the tick" {
+// reference, counter or context borrow. A later lap recovers the same backlog.
+test "a full-ring deferred kick lifts uncharged ENOMEM backoff before refusal and recovers on the next lap" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUnchargedBackoffRecovers);
 }
 
@@ -3714,7 +3733,7 @@ fn refusedUnchargedBackoffRecovers(fx: *Fixture) !void {
     }
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const selected = queuedFor(w, send) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(linux.IORING_OP.SENDMSG_ZC, selected.opcode);
     try std.testing.expectEqual(fx.pair[1], selected.fd);
@@ -3739,14 +3758,16 @@ fn refusedUnchargedBackoffRecovers(fx: *Fixture) !void {
         try std.testing.expect(w.trace.recorder.summary().loss_free);
     }
     const recovered_tail = w.ring.sq.sqe_tail;
+    w.finishLap();
+    // Another lap queues nothing, a tick only its control timeout.
+    try std.testing.expectEqual(recovered_tail, w.ring.sq.sqe_tail);
     fx.tick();
-    // A second tick queues only its control timeout, never another send.
     try std.testing.expectEqual(recovered_tail +% 1, w.ring.sq.sqe_tail);
     try std.testing.expectEqual(@as(u16, 1), c.refs);
     try std.testing.expectEqual(@as(u32, 1), w.sends.contexts.live);
 }
 
-test "a connect the ring refuses is made at the next tick, to the backend and on the socket it chose" {
+test "a connect the ring refuses is made on the next lap, to the backend and on the socket it chose" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED, .backends = 2 }, refusedConnectKeepsChoice);
 }
 
@@ -3763,10 +3784,10 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     // Retain the chosen socket through child exit even if a later reservation
     // submits its connect.
 
-    // Round robin would pick the other backend if asked again: the tick
+    // Round robin would pick the other backend if asked again: the lap
     // makes the connect that was refused, it does not choose anew.
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const connect = queuedFor(w, .{ .op = .tcp_connect, .idx = 0, .gen = c.gen }) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(socket, connect.fd);
     try std.testing.expectEqual(@intFromPtr(&fx.shared.backend_sa[fx.servers[backend].gid]), connect.addr);
@@ -3774,7 +3795,7 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
     try std.testing.expectEqual(socket, c.fd_u);
 }
 
-test "a pause whose cancel the ring refuses is cancelled at the next tick" {
+test "a pause whose cancel the ring refuses is cancelled on the next lap" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedPauseCancelRetries);
 }
 
@@ -3796,7 +3817,7 @@ fn refusedPauseCancelRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(tcp.State.active, c.state);
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     try std.testing.expect(cancelQueuedFor(w, recv) != null);
     try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
 }
@@ -3804,7 +3825,7 @@ fn refusedPauseCancelRetries(fx: *Fixture) !void {
 // A synchronous close here could free a number that an entry still queued
 // names, for another worker's accept to take (ADR-0006), and a dropped
 // cancel left a receive armed on a socket nothing would close.
-test "a teardown the ring refuses keeps its sockets until the next tick closes them" {
+test "a teardown the ring refuses keeps its sockets until the next lap closes them" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedTeardownKeepsSockets);
 }
 
@@ -3823,7 +3844,7 @@ fn refusedTeardownKeepsSockets(fx: *Fixture) !void {
     try std.testing.expectEqual(fx.pair[1], c.fd_u);
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const close = UD{ .op = .tcp_close, .idx = @intCast(ci), .gen = 8 };
     try std.testing.expect(cancelQueuedFor(w, recv) != null);
     try std.testing.expect(queuedFor(w, close) != null);
@@ -3922,7 +3943,7 @@ test "a first send refused by the ring in a budgeted cell owns no flow, buffer, 
     }.scenario);
 }
 
-test "a session's return receive the ring refuses is armed at the next tick" {
+test "a session's return receive the ring refuses is armed on the next lap" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReturnReceiveRetries);
 }
 
@@ -3930,7 +3951,7 @@ fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     const w = &fx.w;
 
     // The first datagram opens a session on a ring that refuses: its return
-    // receive waits for the tick, and the datagram is shed.
+    // receive waits for the next lap, and the datagram is shed.
     fx.ringRefuses();
     const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
     const n = datagram(w, 0, client, "ping");
@@ -3942,12 +3963,12 @@ fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     try std.testing.expect(s.arm.inFlight());
     try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }) != null);
 }
 
-test "a session teardown the ring refuses keeps its socket until the next tick closes it" {
+test "a session teardown the ring refuses keeps its socket until the next lap closes it" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSessionTeardownKeepsSocket);
 }
 
@@ -3970,7 +3991,7 @@ fn refusedSessionTeardownKeepsSocket(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const close = UD{ .op = .udp_close, .idx = 0, .gen = s.gen };
     try std.testing.expect(cancelQueuedFor(w, recv) != null);
     try std.testing.expect(queuedFor(w, close) != null);
@@ -3992,9 +4013,9 @@ fn queuedTicks(w: *Worker) u32 {
     return n;
 }
 
-// Every refused submission waits for the tick, so a refusal must not take the
-// tick itself: until now the tick re-armed only from its own completion, and a
-// refused re-arm stopped the worker's timer for good.
+// Idle timers wait for the tick, so a refusal must not take the tick itself:
+// once the tick re-armed only from its own completion, and a refused re-arm
+// stopped the worker's timer for good.
 test "a tick the ring refuses is armed again before the worker waits, and only then" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedTickRearmsOnce);
 }
@@ -4062,11 +4083,109 @@ fn boundedBulkTurns(fx: *Fixture) !void {
     try std.testing.expect(w.canArmNewReceive());
 }
 
+/// `n` open sessions whose return receives parked, in order, with every
+/// buffer held, as the identities their receives will carry.
+fn parkedSessions(fx: *Fixture, comptime n: usize) ![n]UD {
+    const w = &fx.w;
+    for (0..64) |i| {
+        const bid: u16 = @intCast(i);
+        try std.testing.expect(w.br.noteConsumed(bid));
+        w.br.take(bid, 0, 1);
+    }
+    var recvs: [n]UD = undefined;
+    for (&recvs) |*recv| {
+        const si = w.sessions.alloc().?;
+        w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
+        recv.* = .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = 17 };
+        udp.armUpstreamRecv(w, si);
+        try std.testing.expectEqual(rearm.State.short_of_buffers, w.sessions.at(si).arm.state);
+    }
+    return recvs;
+}
+
+// A listener names no object to mark, so its refused arm was left to the
+// tick alone.
+test "a listener's accept or receive the ring refuses is armed again on the next lap, without a tick" {
+    inline for (.{ config.Proto.tcp, config.Proto.udp }) |proto| try Fixture.inChild(.{
+        .proto = proto,
+        .ring_flags = linux.IORING_SETUP_R_DISABLED,
+    }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const arm = try armControlFixture(fx);
+            fx.ringRefuses();
+            w.dispatch(posted(arm, negErrno(.CANCELED), 0));
+            w.finishLap();
+            try std.testing.expect(w.listeners[0].arm.due());
+            try std.testing.expect(!w.mayWait());
+
+            try fx.ringAccepts();
+            w.finishLap();
+            try std.testing.expect(w.listeners[0].arm.inFlight());
+            try std.testing.expect(queuedFor(w, arm) != null);
+            try std.testing.expect(w.mayWait());
+        }
+    }.scenario);
+}
+
+// A refusal must not cost a lap one failed enter for each thing it refused.
+test "a lap asks a ring that refuses once for its retries, and once it accepts nothing marked is missed" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED, .sessions = 12, .sq_entries = 8 }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.ringRefuses();
+            for (0..12) |_| {
+                const si = w.sessions.alloc().?;
+                w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
+                udp.armUpstreamRecv(w, si);
+            }
+            try std.testing.expectEqual(@as(u64, 12), fx.stats.sq_full.get());
+            for (0..5) |_| w.finishLap();
+            try std.testing.expectEqual(@as(u64, 17), fx.stats.sq_full.get());
+            try std.testing.expect(w.retry_due);
+
+            // More receives than the ring has entries: the sweep submits as
+            // it goes.
+            try fx.ringAccepts();
+            w.finishLap();
+            for (0..12) |i| try std.testing.expect(w.sessions.at(@intCast(i)).arm.inFlight());
+            try std.testing.expect(!w.retry_due);
+            try std.testing.expectEqual(@as(u64, 17), fx.stats.sq_full.get());
+        }
+    }.scenario);
+}
+
+// The bound on the wait is the worker's own: no completion, tick or traffic
+// ends it. A lap that owes nothing still waits for a completion.
+test "a wait while a turn or a retry is owed ends within a millisecond or so, and does not return at once" {
+    try Fixture.inChild(.{ .proto = .udp, .sessions = 1 }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.cfg.tick_ms = 60_000;
+            w.armTick();
+            w.armWake();
+            _ = try parkedSessions(fx, 1);
+            try std.testing.expect(w.mayWait());
+            w.br.release(0);
+            _ = w.br.flush();
+            for ([_]bool{ false, true }) |retry| {
+                if (retry) w.publishBuffers();
+                w.retry_due = retry;
+                try std.testing.expect(!w.mayWait());
+                const start = sys.nowMs();
+                for (0..50) |_| _ = try w.waitForCompletions();
+                const took = sys.nowMs() - start;
+                try std.testing.expect(took >= 25 and took < 2_000);
+            }
+        }
+    }.scenario);
+}
+
 // #125/#129/#183: returned buffers give a parked return receive a turn even
 // without an idle deadline, below the bulk wake too. If that turn's
-// submission is refused, the tick must recover that same Arm, not leave it
+// submission is refused, the next lap must recover that same Arm, not leave it
 // stranded or resurrect a retired neighbor.
-test "a timeout-zero UDP turn refused by the ring queues one return receive at the next tick" {
+test "a timeout-zero UDP turn refused by the ring queues one return receive on the next lap" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedUdpHeadroomWakeRetries);
 }
 
@@ -4120,7 +4239,7 @@ fn refusedUdpHeadroomWakeRetries(fx: *Fixture) !void {
     try std.testing.expectEqual(rearm.State.retired, retired.arm.state);
 
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const receive = queuedFor(w, recv) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(linux.IORING_OP.RECV, receive.opcode);
     try std.testing.expectEqual(fx.pair[0], receive.fd);
@@ -4233,7 +4352,7 @@ fn drainDuringTurn(fx: *Fixture) !void {
     try std.testing.expectEqual(Worker.Settle.retired, w.settle());
 }
 
-test "a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them" {
+test "a listener and wake cancel refused during drain are asked for again on the next lap, and only their own final completions retire them" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedDrainCancelsRetry);
 }
 
@@ -4260,9 +4379,10 @@ fn refusedDrainCancelsRetry(fx: *Fixture) !void {
     const reused: sys.fd_t = @intCast(reuse_rc);
     try std.testing.expectEqual(old_fd, reused);
 
-    // The tick asks again for both cancels, by operation, not by descriptor.
+    // The next lap asks again for both cancels, by operation, not by
+    // descriptor.
     try fx.ringAccepts();
-    fx.tick();
+    w.finishLap();
     const listen_cancel = try cancelCompletion(w, listen, 0);
     const wake_cancel = try cancelCompletion(w, wake, negErrno(.ALREADY));
     try std.testing.expect(cancelQueuedFor(w, listen).?.fd != reused);
@@ -4466,7 +4586,7 @@ fn drainWaitBoundedByDeadline(fx: *Fixture) !void {
 }
 
 /// One lap of `run`'s draining loop, without the stop check: wait, dispatch,
-/// settle. Returns how long the wait took, in ms.
+/// finish, settle. Returns how long the wait took, in ms.
 fn drainLap(w: *Worker) !u64 {
     var cqes: [16]linux.io_uring_cqe = undefined;
     const before = sys.nowMs();
@@ -4474,6 +4594,7 @@ fn drainLap(w: *Worker) !u64 {
     const took = sys.nowMs() - before;
     w.now = sys.nowMs();
     w.dispatchBatch(cqes[0..try w.ring.copy_cqes(&cqes, 0)]);
+    w.finishLap();
     try std.testing.expectEqual(Worker.Settle.busy, w.settle());
     return took;
 }
@@ -4568,6 +4689,7 @@ fn refusedDrainCancelNextLap(fx: *Fixture) !void {
     // The ring accepts again; no tick completes.
     try fx.ringAccepts();
     w.now += 1;
+    w.finishLap();
     try std.testing.expectEqual(Worker.Settle.busy, w.settle());
     _ = try cancelCompletion(w, listen, 0);
     _ = try cancelCompletion(w, .{ .op = .wake }, 0);

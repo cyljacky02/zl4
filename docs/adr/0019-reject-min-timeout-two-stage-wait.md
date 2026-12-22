@@ -6,11 +6,11 @@ window expires empty — keep waiting for the first completion until an outer
 bound `T`, with no context switch on the transition. Folded into zl4's loop
 (`min_wait <us>`), the window becomes a batching stage in front of every wait
 and the maintenance tick becomes the outer bound, replacing the permanently
-armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:969-980`) — one SQE, CQE and
+armed `IORING_OP_TIMEOUT` (`armTick`, `src/worker.zig:976-987`) — one SQE, CQE and
 dispatch per `tick_ms` per worker gone, an empty wait's ETIME standing in for
 the tick at idle. *(Line reference corrected 2026-09-02: `:497` was exact
 when written, pushed down by the recv-bundle work for issue #43; `armTick`
-itself is unchanged.)* *(Line reference corrected 2026-09-03: `src/worker.zig:519` was exact when written or when last corrected and had drifted 20 lines by the time `Worker.reserve` (#54) moved code above it; re-verified at `src/worker.zig:557`.)* *(Line reference corrected 2026-11-01: `src/worker.zig:557` had drifted onto `self.sessions.deinit()` in `Worker.deinit`, pushed down mostly by the Issue 77 evidence instrumentation (2026-09-07/08); `armTick` is at `:702`, unchanged.)* *(Line reference corrected 2026-12-21: the primary anchor `src/worker.zig:836-845` had drifted to begin on a closing brace; `armTick` is at `969-980`, unchanged. Re-verified at the new lines.)*
+itself is unchanged.)* *(Line reference corrected 2026-09-03: `src/worker.zig:519` was exact when written or when last corrected and had drifted 20 lines by the time `Worker.reserve` (#54) moved code above it; re-verified at `src/worker.zig:557`.)* *(Line reference corrected 2026-11-01: `src/worker.zig:557` had drifted onto `self.sessions.deinit()` in `Worker.deinit`, pushed down mostly by the Issue 77 evidence instrumentation (2026-09-07/08); `armTick` is at `:702`, unchanged.)* *(Line reference corrected 2026-12-21: the primary anchor `src/worker.zig:836-845` had drifted to begin on a closing brace; `armTick` is at `976-987`, unchanged. Re-verified at the new lines.)*
 
 **Decision: rejected.** The mechanism works exactly as designed — that was
 never the question after the kernel profile. It fails because the syscalls it

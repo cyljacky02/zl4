@@ -83,7 +83,7 @@ pub const Conn = struct {
     state: State = .free,
     tries: u8 = 0,
     acquired: bool = false,
-    /// The ring refused a submission for this connection; the next tick
+    /// The ring refused a submission for this connection; the next lap
     /// asks again for what its state still asks for (`retry`).
     refused: bool = false,
     /// A connect is in flight, its completion still to come. `.connecting`
@@ -321,7 +321,7 @@ fn startConnect(w: *Worker, ci: u32) void {
 /// connect deadline rides along as a linked timeout, so a black-holed backend
 /// costs no timer bookkeeping of our own. The pair is all or nothing (#54): a
 /// ring that cannot seat both leaves the socket and the choice as they are,
-/// and the next tick connects them (`retry`) rather than choosing anew.
+/// and the next lap connects them (`retry`) rather than choosing anew.
 fn connectUpstream(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     std.debug.assert(c.fd_u >= 0 and !c.connect_armed);
@@ -736,7 +736,7 @@ pub fn beginClose(w: *Worker, ci: u32) void {
 
 /// Ask the ring for what closing still owes: a cancel for each operation in
 /// flight and a close for each socket still open. What the ring refuses
-/// marks the connection, and the next tick asks again (`retry`).
+/// marks the connection, and the next lap asks again (`retry`).
 fn teardown(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     // Cancel by user_data rather than by descriptor: it is independent of the
@@ -760,7 +760,7 @@ fn maybeFree(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state != .closing or c.refs != 0) return;
     // A socket whose close the ring refused is still this connection's: the
-    // next tick closes it (`teardown`), and that close's completion frees.
+    // next lap closes it (`teardown`), and that close's completion frees.
     if (c.fd_c >= 0 or c.fd_u >= 0) return;
 
     // Safe now, and only now: no submission still names this object, so no
@@ -785,7 +785,8 @@ fn maybeFree(w: *Worker, ci: u32) void {
 }
 
 /// Ask again for what the ring refused this connection (`Worker.submitFor`),
-/// from what its state still asks for. The tick after a refusal calls this.
+/// from what its state still asks for. Each lap after a refusal comes here
+/// once the ring takes entries again (`Worker.retryRefused`).
 /// Asking again for a cancel the ring accepted earlier is harmless: one that
 /// finds its target already gone completes `ENOENT`, and that is ignored.
 pub fn retry(w: *Worker, ci: u32) void {

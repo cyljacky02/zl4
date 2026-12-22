@@ -101,7 +101,7 @@ pub const Session = struct {
     /// Holds one of its enforced cell's flow credits (budget.zig), from
     /// before its socket was made until `maybeFree` frees its slot.
     budgeted: bool = false,
-    /// The ring refused a submission for this session; the next tick asks
+    /// The ring refused a submission for this session; the next lap asks
     /// again for what its state still asks for (`retry`).
     refused: bool = false,
     /// The return receive; rearm.zig says when it is due.
@@ -780,7 +780,7 @@ pub fn closeSession(w: *Worker, si: u32) void {
 
 /// Ask the ring for what closing still owes: the return receive's cancel
 /// and the upstream socket's close. What the ring refuses marks the session,
-/// and the next tick asks again (`retry`): only that cancel ends the
+/// and the next lap asks again (`retry`): only that cancel ends the
 /// receive, which holds the socket open whatever happens to its descriptor.
 fn teardown(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
@@ -793,7 +793,7 @@ fn maybeFree(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .closing or s.refs != 0) return;
     // A socket whose close the ring refused is still this session's: the
-    // next tick closes it (`teardown`), and that close's completion frees.
+    // next lap closes it (`teardown`), and that close's completion frees.
     if (s.fd_up >= 0) return;
     if (s.acquired) {
         w.listeners[s.lid].group.release(s.backend);
@@ -810,7 +810,8 @@ fn maybeFree(w: *Worker, si: u32) void {
 }
 
 /// Ask again for what the ring refused this session (`Worker.submitFor`),
-/// from what its state still asks for. The tick after a refusal calls this.
+/// from what its state still asks for. Each lap after a refusal comes here
+/// once the ring takes entries again (`Worker.retryRefused`).
 /// A repeated cancel may complete ENOENT once its target has already ended.
 pub fn retry(w: *Worker, si: u32) void {
     switch (w.sessions.at(si).state) {
