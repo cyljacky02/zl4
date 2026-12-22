@@ -37,9 +37,10 @@ the automatic port range the case needs, no root.
   heard-kill the same with SIGKILL
   untrusted  a table that other users could have written: no new flow for the
              distance after the start, which the log says, and then all
-  cell       one cell's backend is gone, so its flows end as fast as they are
-             asked for. Limited to 8 resting ports it leaves the others to the
-             other cell, whose new clients are all served
+  cell       a cell limited to 8 source ports is asked for five times as many
+             flows, which stay open; then its backend goes, and flows end as
+             fast as they are asked for. Open or resting it never has more than
+             8, and the new clients of the other cell are all served
   stop       2,000 ports rest when the stop comes: they are no sessions, and
              the stop ends at once
 
@@ -502,21 +503,31 @@ def untrusted(a, td, row, check):
 
 
 def cell(a, td, row, check):
-    z = Zl4(a, td, 'workers 1\nudp_reuse_after 5s\ncell gone { guarantee enforced max_resting_ports 8 }\ncell quiet { }\n'
+    z = Zl4(a, td, 'workers 1\nudp_reuse_after 5s\ncell gone { guarantee enforced max_source_ports 8 }\ncell quiet { }\n'
             + listener('10s', OTHER, GONE, 'cell gone') + listener('10s', extra='cell quiet'))
     p = Peers()
-    # Nobody listens at GONE: each request is refused there (ICMP), which
+    backend = udp(*GONE)  # takes requests, answers none
+
+    def asked(clients):
+        """The cell's ports in use, retiring and resting once `clients` have asked."""
+        for k in clients:
+            p.ask(k, OTHER)
+            time.sleep(0.002)
+        time.sleep(0.2)
+        m = scrape()
+        return m, [m[f'cell_{what}{{cell="gone"}}'] for what in ('flows_active', 'flows_retiring', 'ports_resting')]
+    first = [p.client() for _ in range(40)]
+    m, held = asked(first)
+    check('the cell opens no more flows than it may have ports', held == [8, 0, 0] and m['udp_sessions_opened'] == 8, held=held,
+          opened=m['udp_sessions_opened'])
+    check('the flows past it are refused', m[REFUSED] == 32, refused=m[REFUSED])
+    # Now nobody listens at GONE: each request is refused there (ICMP), which
     # ends its flow, and its port rests.
-    for i in range(200):
-        p.ask(p.client(), OTHER)
-        time.sleep(0.002)
-    time.sleep(0.2)
-    m = scrape()
+    backend.close()
+    m, held = asked(first + [p.client() for _ in range(200)])
     row['resting'] = m['udp_ports_resting']
-    require(m['udp_sessions_opened'] >= 8 and m['udp_sessions_active'] == 0, 'the cell\'s flows were opened, and ended')
-    check('the cell keeps to its limit of resting ports, and to its own', m['udp_ports_resting'] <= 16 and
-          m.get('cell_ports_resting{cell="gone"}') == m['udp_ports_resting'], resting=m['udp_ports_resting'])
-    check('the flows past it are refused', m[REFUSED] >= 150, refused=m[REFUSED])
+    require(held[0] == 0 and held[2] > 0, f'the cell\'s flows ended: {held}')
+    check('nor does it rest more once they have ended', sum(held) <= 8 and m['udp_ports_resting'] == held[2], held=held)
     quiet = [p.client() for _ in range(40)]
     for k in quiet:
         p.ask(k)

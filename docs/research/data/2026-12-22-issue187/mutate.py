@@ -32,8 +32,8 @@ MUT = {
     'no-wait': ('reuse', "    if (wait > 0) rule.opens_at_ms = freshMs() + wait;\n", ""),
     # A reservation takes a port at the retirement, while the old one rests.
     'refill-early': ('recovery', "            if (rests) |fd| {\n", "            if (rests != null and w.id == 9999) {\n                const fd = rests.?;\n"),
-    # A cell's limit of resting ports is not asked.
-    'no-cell-limit': ('budget', "        return led.cells[cell].ports.now < m;\n", "        return led.cells[cell].ports.now < m or true;\n"),
+    # A cell's limit of source ports is not asked.
+    'no-cell-limit': ('budget', "u.retiring.now + u.ports.now < m;\n", "u.retiring.now + u.ports.now < m or true;\n"),
     # A resting port keeps its session.
     'rest-is-session': ('udp', "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n",
                         "    const rests = if (s.fd_up >= 0) restPort(w, s) else null;\n    if (w.ports.count() > 0) return;\n"),

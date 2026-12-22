@@ -79,8 +79,9 @@ pub const CellLimits = struct {
     max_retiring: ?u32 = null,
     /// One flow's retiring generations (#187); null when uncapped.
     flow_max_retiring: ?u32 = null,
-    /// Resting source ports on each worker (#187); null when uncapped.
-    max_resting_ports: ?u32 = null,
+    /// Source ports on each worker, in use, retiring and resting together
+    /// (#187); null when uncapped.
+    max_source_ports: ?u32 = null,
 };
 
 /// One listener's budgets and its cell.
@@ -352,11 +353,14 @@ pub const Budgets = struct {
     }
 
     /// Whether listener `lid`'s cell may use one more source port on worker
-    /// `led`: not while as many as it may have already rest.
+    /// `led`. Each open flow and each retiring binding has one, which will
+    /// rest: counted from the start, they cannot come to more than the limit
+    /// by ending together.
     pub fn mayUsePort(b: *const Budgets, led: *const Ledger, lid: u16) bool {
         const cell = b.listeners[lid].cell;
-        const m = b.cells[cell].max_resting_ports orelse return true;
-        return led.cells[cell].ports.now < m;
+        const m = b.cells[cell].max_source_ports orelse return true;
+        const u = &led.cells[cell];
+        return @as(u64, u.active.now) + u.retiring.now + u.ports.now < m;
     }
 
     /// A port that a flow of listener `lid` used rests, or has rested.
@@ -600,16 +604,24 @@ test "a move waits at its flow's or its cell's retiring limit, counted by scope,
     try testing.expectEqual(@as(u32, 0), fx.cell_use[1].retiring.get());
 }
 
-test "a cell at its limit of resting ports may use no more on that worker until one is freed; no other cell waits" {
+test "a cell with as many source ports as it may have, in use, retiring or resting, gets no more on that worker until one is freed; no other cell waits" {
     var fx: Fixture = undefined;
     fx.init();
-    fx.cells[0].max_resting_ports = 2;
+    fx.cells[0].max_source_ports = 2;
     for ([_]u16{ 0, 1 }) |lid| {
         try testing.expect(fx.b.mayUsePort(&fx.led, lid));
-        fx.b.portRests(&fx.led, lid);
+        fx.b.opened(&fx.led, lid);
     }
+    // Both open, one retiring, both at rest: two ports all the while.
     try testing.expect(!fx.b.mayUsePort(&fx.led, 0));
-    try testing.expect(!fx.b.mayUsePort(&fx.led, 1));
+    fx.b.retire(&fx.led, 0);
+    try testing.expect(!fx.b.mayUsePort(&fx.led, 0));
+    fx.b.retire(&fx.led, 1);
+    for ([_]u16{ 0, 1 }) |lid| {
+        fx.b.portRests(&fx.led, lid);
+        fx.b.retired(&fx.led, lid);
+        try testing.expect(!fx.b.mayUsePort(&fx.led, lid));
+    }
     try testing.expect(fx.b.mayUsePort(&fx.led, 2) and fx.b.mayUsePort(&fx.led, 3));
     fx.b.portFreed(&fx.led, 1);
     try testing.expect(fx.b.mayUsePort(&fx.led, 0));

@@ -123,10 +123,10 @@ pub const Cell = struct {
     /// The same limit for one logical flow: its replaced generations still
     /// retiring. A move that would retire one more waits.
     flow_max_retiring: ?u32 = null,
-    /// `guarantee enforced` only (#187). Source ports of the cell's ended
-    /// flows that may rest at once on each worker before it opens no more
-    /// for the cell; null when uncapped.
-    max_resting_ports: ?u32 = null,
+    /// `guarantee enforced` only (#187). UDP source ports the cell may have
+    /// at once on each worker: its open flows', its retiring bindings' and
+    /// those that rest; null when uncapped.
+    max_source_ports: ?u32 = null,
     /// A service objective: `burst` bytes delivered within `deadline_ms`.
     deadline_ms: ?u32 = null,
     burst: ?u64 = null,
@@ -670,8 +670,8 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_retiring = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "flow_max_retiring")) {
             c.flow_max_retiring = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_resting_ports")) {
-            c.max_resting_ports = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
+            c.max_source_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "deadline")) {
             c.deadline_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "burst")) {

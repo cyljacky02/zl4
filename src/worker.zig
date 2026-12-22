@@ -3844,11 +3844,11 @@ fn laterBatchIsLater(fx: *Fixture) !void {
 // the flow credit go back at the last completion, the port only once it has
 // been silent for the reuse distance. Meanwhile it is no session, is charged
 // to its cell, and is refused as what it is, never as a backend's failure.
-test "an ended flow's port rests after its slot is free, and new flows wait for it at the limit" {
+test "an ended flow's port rests after its slot is free, and new flows wait for it at the cell's limit of ports" {
     try Fixture.inChild(.{
         .proto = .udp,
         .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_resting_ports = 1 },
+        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 1 },
     }, portRestsAfterItsFlow);
 }
 
@@ -3863,6 +3863,12 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     w.dispatch(posted(look, negErrno(.AGAIN), 0));
     w.dispatch(posted(request, 4, 0));
+    // The cell may have one port, and its open flow has it.
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const client = try sys.Addr.parse("127.0.0.1:4001");
+    w.dispatch(posted(listen, @intCast(datagram(w, 4, client, "ping")), F_MORE | F_BUFFER | (4 << shift)));
+    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
     const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
     udp.closeSession(w, 0);
     try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
@@ -3874,12 +3880,9 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
     try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port }));
 
-    // The cell may have one resting: its next flow is refused, once.
-    const listen = UD{ .op = .udp_recv_listen };
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const client = try sys.Addr.parse("127.0.0.1:4001");
+    // It rests, and is still the cell's one: the next flow is refused, once.
     w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "ping")), F_MORE | F_BUFFER | (1 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 1), opened.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_source_unavailable.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());
@@ -3896,7 +3899,7 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     // A run that may not open flows yet refuses under the same reason.
     fx.shared.ports.opens_at_ms = w.now + 1;
     w.dispatch(posted(listen, @intCast(datagram(w, 3, try sys.Addr.parse("127.0.0.1:4002"), "ping")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 3), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 2), opened.get());
 }
 

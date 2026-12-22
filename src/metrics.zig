@@ -65,9 +65,9 @@ pub const UdpRefusal = enum {
     /// retiring ones included (#182).
     cell_flows,
     /// No source port that has been silent for `udp_reuse_after` was to be
-    /// had (reuse.zig): the ports not in use still rest, this process or the
-    /// flow's enforced cell holds as many resting ones as it may, or the run
-    /// waits because an earlier one's uses are unknown (#187).
+    /// had (reuse.zig): the ports not in use still rest, this worker holds as
+    /// many resting ones or the flow's enforced cell as many of any kind as
+    /// it may, or the run waits because an earlier one's uses are unknown (#187).
     reuse_distance,
 };
 
