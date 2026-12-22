@@ -282,8 +282,8 @@ pub const Config = struct {
 
 /// `stop_timeout` when the file does not set it: the drain as documented, the
 /// workers' 2 s to settle after it, and 3 s for everything else, so that the
-/// deadline cuts only what is past both. Proposed; the owner has not
-/// confirmed the value (#191). Nothing else knows it.
+/// deadline cuts only what is past both. The owner confirmed the value on
+/// 2026-12-22 (#191). Nothing else knows it.
 pub fn defaultStopTimeout(drain_timeout_ms: u32) u64 {
     return @as(u64, drain_timeout_ms) + 5_000;
 }
