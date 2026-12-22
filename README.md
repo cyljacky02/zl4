@@ -499,6 +499,9 @@ anything is there to read.
   Otherwise relays like it could hold the whole arena against each other and
   none would ever end.
 
+A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
+clock again like one it relays: its peer was not silent.
+
 So a relay that is kept holds no buffer: it costs its slot and descriptors. It
 lasts until a buffer comes back, which the holders' own `idle_timeout` sees
 to. Where the holders have `idle_timeout 0`, only their peers or a stop end

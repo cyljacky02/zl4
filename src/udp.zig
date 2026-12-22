@@ -114,6 +114,7 @@ pub const Session = struct {
 
     fd_up: sys.fd_t = -1,
     sampled_drops: u32 = 0,
+    /// When its client or its backend was last heard, relayed or shed.
     last_ms: u64 = 0,
 
     /// Flow key: the client's address, and with it `from`.
@@ -333,6 +334,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 
     const found = lookup(w, lid, key, &from);
     if (found) |idx| {
+        w.sessions.at(idx).last_ms = w.now;
         if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
     }
     // A first send has no binding yet. Check its worker-local costs before
@@ -362,7 +364,6 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     charge(w, si, true, len);
     w.br.take(bid, payload_off, len);
     s.inflight += 1;
-    s.last_ms = w.now;
     w.stats.udp_packets_up.inc();
     w.stats.bytes_up.add(len);
 }
@@ -701,7 +702,6 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     charge(w, si, bid != NILB, len);
     if (bid != NILB) w.br.take(bid, 0, len);
     s.inflight += 1;
-    s.last_ms = w.now;
     w.stats.udp_packets_down.inc();
     w.stats.bytes_down.add(len);
 }
@@ -738,7 +738,10 @@ fn onUpstreamRecv(w: *Worker, si: u32, cqe: linux.io_uring_cqe) void {
     const more = wrk.hasMore(cqe);
     if (!more) s.arm.ended();
 
-    if (cqe.res >= 0) w.stats.udp(.down).received.inc();
+    if (cqe.res >= 0) {
+        w.stats.udp(.down).received.inc();
+        s.last_ms = w.now;
+    }
     if (cqe.res > 0) {
         const bid = wrk.bufferOf(cqe) orelse {
             w.stats.io_errors.inc();
@@ -906,7 +909,8 @@ pub fn retry(w: *Worker, si: u32) void {
 /// the session is lost, and a client's datagram would open another one, from
 /// another source port. Such a session is looked at every tick, and once
 /// nothing waits any more, one tick later again: what waited is read first,
-/// and starts the clock again like any datagram.
+/// and starts the clock again like any datagram. So does one that zl4 sheds:
+/// its peer was not silent.
 pub fn onTimeout(w: *Worker, si: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return;
