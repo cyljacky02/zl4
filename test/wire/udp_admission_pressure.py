@@ -283,13 +283,14 @@ def new_backend(conn):
                 c.close()
 
 
-def offerer(conn):
+def offerer(conn, block=0):
     """`udp TAG RATE SECS VIP`: that many new UDP flows, each one datagram
     from an address and port never used before. `tcp` the same as connections,
     each read to its end. Answers how many were offered, when the first was,
-    and how far behind schedule it ended."""
+    and how far behind schedule it ended. Offerers that run side by side need
+    a `block` of addresses each."""
     conn.send('up')
-    serial = 0
+    serial = block << 22
     while True:
         kind, tag, rate, secs, vip = conn.recv()
         t0, n, total = now(), 0, int(rate * secs)
@@ -520,7 +521,7 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 if rate:
                     peers['offer'].send((kind, tag, rate, STEP_S - 0.1, NEW_TCP if tcp else NEW_UDP))
                 if rate and six:
-                    sixer = child(offerer)
+                    sixer = child(offerer, i)
                     ask(sixer)
                     sixer.send(('udp', tag6, 100, STEP_S - 0.1, NEW_SIX))
                 flows = ask(ping, timeout=60)
