@@ -36,6 +36,7 @@ print LAB, neither verdict passes for the other's, and test.yml may use
 neither: `plan` checks that.
 """
 import argparse
+import builtins
 import ctypes
 import functools
 import hashlib
@@ -46,6 +47,7 @@ import shlex
 import shutil
 import signal
 import subprocess as sp
+import symtable
 import sys
 import time
 from pathlib import Path
@@ -230,7 +232,7 @@ SUITES = {
     'negative_driver_outputs': Suite(
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
-        adapter='mutations', shape=CHECKS_ONLY, minutes=20),
+        adapter='mutations', shape=CHECKS_ONLY, minutes=12),
     'negative_policy_faults': Suite(
         'policy_update.sh', ' '.join(POLICY_FAULTS),
         [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
@@ -482,9 +484,23 @@ def adapt_pktinfo(steps, out):
 # plan
 # ---------------------------------------------------------------------------
 
+def undefined_names(path):
+    """Names `path` reads and nothing in it binds: what breaks a case only
+    once it runs, as a merge of two drivers can."""
+    tables = [symtable.symtable(path.read_text(), str(path), 'exec')]
+    for t in tables:
+        tables += t.get_children()
+    at = [(t is tables[0], s) for t in tables for s in t.get_symbols()]
+    bound = {s.get_name() for top, s in at if (top or s.is_declared_global())
+             and (s.is_assigned() or s.is_imported() or s.is_namespace())}
+    read = {s.get_name() for top, s in at if s.is_referenced() and (top or s.is_global())}
+    return sorted(read - bound - {*dir(builtins), '__file__'})
+
+
 def tree_problems():
     """What this lane would miss or could not run of the tree as it is."""
-    bad = []
+    bad = [f'{f.relative_to(ROOT)} reads {n}, which nothing defines'
+           for d in (WIRE, CREDIT, ROOT / '.github') for f in sorted(d.glob('*.py')) for n in undefined_names(f)]
     used = {(WIRE / f).resolve() for s in SUITES.values() for f in s.files}
     for f in sorted(used):
         if not f.exists():
@@ -829,7 +845,7 @@ def main():
     r.add_argument('--binary', required=True)
     r.add_argument('--kernel', required=True)
     r.add_argument('--out', required=True)
-    r.add_argument('--minutes', type=int, default=60)
+    r.add_argument('--minutes', type=int, default=50)
     v.add_argument('--evidence', required=True)
     v.add_argument('kernels', nargs='+')
     a = ap.parse_args()

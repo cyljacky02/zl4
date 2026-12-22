@@ -396,9 +396,10 @@ jobs:
     needs: process-wire-build
     if: inputs.process_wire
     runs-on: ubuntu-24.04
-    # The suites took 42 minutes here on 2026-12-22. The lane stops itself
-    # after 60, so that this limit does not cost the evidence.
-    timeout-minutes: 90
+    # The suites took 42 minutes here on 2026-12-22, 12 of them the planted
+    # negatives, one runner after the other then. The lane stops itself after
+    # 50, so that this limit does not cost the evidence.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
@@ -464,7 +465,7 @@ jobs:
           binary="$RUNNER_TEMP/process-wire-binary/zl4"
           printf '%s  %s\n' "$SHA256" "$binary" | sha256sum -c -
           chmod 0755 "$binary"
-          timeout -k 60 70m .github/lane.sh --process-wire "$binary" "$SHA256" "$GITHUB_SHA" 2>&1 \
+          timeout -k 60 60m .github/lane.sh --process-wire "$binary" "$SHA256" "$GITHUB_SHA" 2>&1 \
             | tee "$RUNNER_TEMP/process-wire-console.log"
       # From the evidence alone, on this side of the guest: a guest that
       # died, or a status that lied, fails here with what is missing.
