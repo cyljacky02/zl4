@@ -20,6 +20,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
 const plan = @import("plan.zig");
+const stop_deadline = @import("stop_deadline.zig");
 const linux = sys.linux;
 
 /// How the run ended, read from the worker records before `finish` frees
@@ -185,6 +186,7 @@ pub const Workers = struct {
         // traffic errors later. None serves yet: each waits at the gate. A
         // worker that failed has already closed its listening sockets
         // (`workerMain`), so a partial start serves from staged workers only.
+        stop_deadline.waitingFor(.staging);
         var live: usize = 0;
         while (true) {
             var pending = false;
@@ -197,8 +199,11 @@ pub const Workers = struct {
                 }
             }
             if (!pending) break;
+            // A stop may come now, with no other thread able to see it.
+            stop_deadline.look();
             sys.sleepMs(1);
         }
+        stop_deadline.waitingFor(.nothing);
         self.staged = live;
         if (live == 0) return error.NoWorkers;
         // A plan that relies on fixed capacity needs every configured
@@ -279,12 +284,18 @@ pub const Workers = struct {
     /// each worker either released what `init` made on its own thread or
     /// withdrew listeners and retained backing after a fatal ring failure.
     /// Workers never activated are abandoned: they release unserved.
+    /// A worker that never returns holds this join: `stop_timeout`, started
+    /// here if no signal or failure did already, ends the process then.
     pub fn stopAndJoin(self: *Workers) void {
         if (self.joined) return;
         _ = self.gate.cmpxchgStrong(.staged, .abandoned, .acq_rel, .acquire);
-        self.shared.stop.store(true, .release);
+        stop_deadline.request(self.shared.stop);
         for (self.threads[0..self.started]) |*t| sys.eventFdPost(t.worker.wake_fd);
-        for (self.threads[0..self.started]) |*t| t.thread.join();
+        for (self.threads[0..self.started]) |*t| {
+            stop_deadline.waitingFor(.{ .worker = @intCast(t.worker.id) });
+            t.thread.join();
+        }
+        stop_deadline.waitingFor(.nothing);
         self.joined = true;
     }
 
@@ -344,6 +355,7 @@ pub const Workers = struct {
 /// the trace is exported as the thread ends, with no later worker callbacks.
 fn workerMain(t: *Workers.WorkerThread) void {
     const w = &t.worker;
+    stop_deadline.letStopsIn();
     defer if (wrk.evidence_enabled) w.trace.finish();
     w.init() catch |e| {
         sys.err("worker {d}: {s}", .{ w.id, @errorName(e) });

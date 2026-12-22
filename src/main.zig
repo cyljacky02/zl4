@@ -19,6 +19,7 @@ const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 const policy = @import("policy.zig");
+const stop_deadline = @import("stop_deadline.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -181,6 +182,7 @@ pub fn main(init: std.process.Init.Minimal) u8 {
     defer inherited.release();
 
     run(gpa, run_plan, evidence_dir, &inherited) catch |e| {
+        stop_deadline.settled(1);
         sys.err("fatal: {s}", .{@errorName(e)});
         // Two terminal outcomes, said apart (#178).
         if (g_served)
@@ -346,12 +348,19 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // that could not be stopped again is refused here (`StopSignals`).
     const signals = try StopSignals.open();
     defer signals.close();
+    // How long the process outlives a stop request is the kernel's to hold
+    // (#191): a run whose stop could not be bounded is refused here too.
+    try stop_deadline.prepare(cfg.stop_timeout_ms, stats);
 
     // --- policy updates (#179) -------------------------------------------
     // Opt-in, and then required: bound before anything is staged, read only
     // by this thread once the run serves.
     var policy_ctl = try policy.Control.open(gpa, cfg, shared.groups, g_workers_override);
-    defer if (policy_ctl) |*c| c.close();
+    if (policy_ctl) |*c| stop_deadline.policySocket(c);
+    defer if (policy_ctl) |*c| {
+        c.close();
+        stop_deadline.policySocket(null);
+    };
     if (upstream.POLICY_HOLD_TEST and cfg.policy_socket.len > 0 and cfg.policy_socket.len + 5 < upstream.policy_hold_path.len) {
         @memcpy(upstream.policy_hold_path[0..cfg.policy_socket.len], cfg.policy_socket);
         @memcpy(upstream.policy_hold_path[cfg.policy_socket.len..][0..5], ".hold");
@@ -452,6 +461,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     if (queued) |signo| {
         _ = owned_workers.finish();
         aux.abandon();
+        stop_deadline.settled(0);
         sys.receipt("stopped before serving: signal {d} arrived while the start was staged; no worker armed a listener and nothing was relayed, checked or answered. Closing the listening sockets this run bound resets or drops whatever the kernel may have queued on them; an inherited listener is only closed here, never shut down, so what is queued on it stays with its holder", .{signo});
         return;
     }
@@ -463,6 +473,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // staged: the kernel has been completing TCP handshakes and queueing
     // datagrams on them since, and an application gate cannot stop that.
     g_served = true;
+    stop_deadline.serving();
     serving(&aux, owned_workers, cfg);
     // The decision's worker counts, published before the stats gate opens:
     // a scrape queued while staged gets them in its first answer.
@@ -472,11 +483,16 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- wait for a signal --------------------------------------------------
     _ = signals.wait(&g_stop, if (policy_ctl) |*c| c else null, shared.groups);
+    stop_deadline.arm();
 
-    sys.receipt("shutting down", .{});
+    sys.receipt("shutting down: connections have {d} ms to finish (drain_timeout), and the process ends within {d} ms of the stop request (stop_timeout) whatever its threads do: status 0 once all has settled, 1 for a failure named below, {d} if main has to cut the stop, signal 9 if the kernel has to", .{ cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.cut_status });
     owned_workers.stopAndJoin();
     aux.join();
     const completion = owned_workers.finish();
+    // Every thread is joined: past here only the log and the exit are left,
+    // and a deadline that passes meanwhile is no cut.
+    const failed = completion.evidence_incomplete or completion.ring_unusable > 0 or completion.unsettled > 0;
+    stop_deadline.settled(@intFromBool(failed));
 
     metrics.logFinalCounters(&registry);
     if (completion.evidence_incomplete) return error.EvidenceIncomplete;
@@ -550,14 +566,23 @@ const Auxiliaries = struct {
     fn abandon(self: *Auxiliaries) void {
         const held = self.stats.fd >= 0 or self.health_thread != null or self.stats_thread != null;
         self.gate.store(.abandoned, .release);
+        stop_deadline.arm();
         self.join();
         if (held) sys.receipt("start refused: the auxiliaries it had acquired are joined and closed; none served", .{});
     }
 
     /// After the stop flag is set or the gate abandoned: join, then release.
     fn join(self: *Auxiliaries) void {
-        if (self.health_thread) |t| t.join();
-        if (self.stats_thread) |t| t.join();
+        // One that never returns holds this join until `stop_timeout`.
+        if (self.health_thread) |t| {
+            stop_deadline.waitingFor(.health);
+            t.join();
+        }
+        if (self.stats_thread) |t| {
+            stop_deadline.waitingFor(.stats);
+            t.join();
+        }
+        stop_deadline.waitingFor(.nothing);
         self.health_thread = null;
         self.stats_thread = null;
         self.stats.close();
@@ -578,10 +603,12 @@ const Auxiliaries = struct {
     }
 
     fn healthMain(self: *Auxiliaries) void {
+        stop_deadline.letStopsIn();
         if (self.awaitActivation()) self.checker.run();
     }
 
     fn statsMain(self: *Auxiliaries) void {
+        stop_deadline.letStopsIn();
         if (self.awaitActivation()) self.stats.run();
     }
 };
@@ -614,14 +641,16 @@ fn admitEndpoints(run_plan: plan.Plan, borrowed: []const sys.fd_t) claim.Error!A
 
 /// The signals that stop zl4, and the descriptor that reads them.
 ///
-/// SIGINT, SIGTERM and SIGQUIT are blocked before any thread exists, so every
-/// thread inherits the mask and only main ever observes one, by polling and
-/// reading a `signalfd`. That makes the descriptor the only way a signal can
-/// stop the process. Blocked with nothing reading them, the three would stay
-/// pending for good: the proxy would serve, and only SIGKILL, which drains
-/// nothing, would end it. So `open` either returns a reader it has seen work
-/// or fails with the signal mask as it found it, and main refuses the start
-/// before a listener is bound. There is no mode that waits without one.
+/// SIGINT, SIGTERM and SIGQUIT are blocked before any thread exists, and only
+/// main ever acts on one, by polling and reading a `signalfd`. The other
+/// threads let them in, but only to start `stop_timeout` and pass the signal
+/// on to main (stop_deadline.zig, #191). That makes the descriptor the only
+/// way a signal can ask for the drain. Blocked with nothing reading them, the
+/// three would stay pending for good: the proxy would serve, and only SIGKILL,
+/// which drains nothing, would end it. So `open` either returns a reader it
+/// has seen work or fails with the signal mask as it found it, and main
+/// refuses the start before a listener is bound. There is no mode that waits
+/// without one.
 const StopSignals = struct {
     fd: sys.fd_t,
 
@@ -940,6 +969,7 @@ comptime {
     _ = @import("control.zig");
     _ = @import("budget.zig");
     _ = @import("claim.zig");
+    _ = @import("stop_deadline.zig");
     _ = @import("inherit.zig");
     _ = @import("pool.zig");
     _ = @import("bufring.zig");

@@ -1177,7 +1177,7 @@ pub const Worker = struct {
                         sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
                     if (enter_errors > 64) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
-                        self.shared.stop.store(true, .release);
+                        @import("stop_deadline.zig").request(self.shared.stop);
                         return .ring_unusable;
                     }
                     sys.sleepMs(5);
@@ -1206,7 +1206,7 @@ pub const Worker = struct {
                 .busy => {},
                 .retired => break,
                 .abandoned => {
-                    self.shared.stop.store(true, .release);
+                    @import("stop_deadline.zig").request(self.shared.stop);
                     return .unsettled;
                 },
             };

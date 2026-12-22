@@ -53,6 +53,7 @@ const udp = @import("udp.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
 const budget = @import("budget.zig");
+const stop_deadline = @import("stop_deadline.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -60,6 +61,11 @@ const Addr = sys.Addr;
 
 /// The most workers one run starts. `Workers` relies on it too.
 pub const max_workers = 1024;
+
+/// The least a `stop_timeout` leaves past `drain_timeout`: main cuts the stop
+/// `stop_deadline.lead_ms` before it, and until then a drain that ran to its
+/// end closes what is left and the run settles.
+pub const stop_room_ms = 2 * stop_deadline.lead_ms;
 
 /// What the plan needs to know about the host it will run on.
 pub const Host = struct {
@@ -130,6 +136,13 @@ pub const Plan = struct {
             e.per_worker_tcp_slots, e.per_worker_udp_slots,         e.tcpSlots(),          e.udpSlots(),
             e.per_worker_buffers,   e.bufferBytes(cfg.buffer_size), e.descriptorsNeeded(), @intFromBool(cfg.stats != null),
             probe_targets,
+        });
+        // Below this, a worker's own give-up (`fatal: WorkerUnsettled`, which
+        // says what it waited for) comes too late to be the end of the stop.
+        const named_ms = @as(u64, cfg.drain_timeout_ms) + wrk.Worker.retire_grace_ms + stop_room_ms;
+        const note = if (cfg.stop_timeout_ms < named_ms) "; that is before a worker that cannot settle gives up and names what it waited for" else "";
+        sys.info("stop: drain_timeout={d}ms stop_timeout={d}ms; the process ends within stop_timeout of the first stop request, settled or not: main cuts a stop that has not settled {d} ms before that with status {d}, and the kernel kills the process at it (signal 9){s}", .{
+            cfg.drain_timeout_ms, cfg.stop_timeout_ms, stop_deadline.lead_ms, stop_deadline.cut_status, note,
         });
     }
 
@@ -496,8 +509,9 @@ fn protectList(p: config.Protect, buf: *[32]u8) []const u8 {
 /// when a listener names none. Refuses, logging every reason, when two
 /// endpoints would claim the same traffic, when there are more workers than a
 /// run starts, when `reuseport_steer` cannot hold whatever the kernel says,
-/// or when the cells contradict themselves or ask for what this build cannot
-/// keep (`cellsHold`).
+/// when `stop_timeout` leaves the drain no room (`boundsHold`), or when the
+/// cells contradict themselves or ask for what this build cannot keep
+/// (`cellsHold`).
 pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     if (cfg.workers == 0) cfg.workers = host.cpus;
     var refused = false;
@@ -516,12 +530,23 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
         }
     }
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
+    if (!boundsHold(cfg)) refused = true;
     if (!(cellsHold(cfg) catch {
         sys.err("out of memory resolving the cells", .{});
         return error.PlanRefused;
     })) refused = true;
     if (refused) return error.PlanRefused;
     return .{ .cfg = cfg };
+}
+
+/// `stop_timeout` against `drain_timeout`; logs why not.
+fn boundsHold(cfg: *const config.Config) bool {
+    const least = @as(u64, cfg.drain_timeout_ms) + stop_room_ms;
+    if (cfg.stop_timeout_ms < least) {
+        sys.err("stop_timeout {d} ms cannot hold with drain_timeout {d} ms: a stop lets connections drain for drain_timeout and then needs {d} ms to close them, settle and exit, or every stop that uses its drain would be cut short. Give stop_timeout at least {d} ms, or lower drain_timeout", .{ cfg.stop_timeout_ms, cfg.drain_timeout_ms, stop_room_ms, least });
+        return false;
+    }
+    return true;
 }
 
 /// Resolves every listener to exactly one cell and checks each cell's
@@ -1060,6 +1085,23 @@ test "steering that cannot hold is refused from the configuration alone" {
     }) |text| try expectRefused(text);
     var cfg = try compileText("workers 4\nreuseport_steer cpu\nlisten tcp :80 { server 10.0.0.1:1 }\nlisten udp :53 { server 10.0.0.1:1 }", four_cpus);
     cfg.deinit();
+}
+
+test "a stop_timeout that would cut every full drain is refused" {
+    const listen = "listen udp 127.0.0.1:1 { server 10.0.0.1:1 }\n";
+    try expectRefused("drain_timeout 10s\nstop_timeout 9s\n" ++ listen);
+    try expectRefused("stop_timeout 10s\n" ++ listen);
+    try expectRefused("drain_timeout 1s\nstop_timeout 1499ms\n" ++ listen);
+    try expectRefused("drain_timeout 0\nstop_timeout 0\n" ++ listen);
+    for ([_][]const u8{
+        "drain_timeout 1s\nstop_timeout 1500ms\n" ++ listen,
+        // The default leaves room whatever the drain.
+        "drain_timeout 0\n" ++ listen,
+        "drain_timeout 4294967295ms\n" ++ listen,
+    }) |text| {
+        var cfg = try compileText(text, .{ .cpus = 4 });
+        cfg.deinit();
+    }
 }
 
 test "workers 0 becomes one per CPU of the host the plan is for" {

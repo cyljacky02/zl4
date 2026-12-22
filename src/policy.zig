@@ -356,6 +356,13 @@ pub const Control = struct {
     /// run bound.
     pub fn close(self: *Control) void {
         sys.closeFd(self.fd);
+        self.removePath();
+    }
+
+    /// Removes the path if it is still the socket this run bound. System
+    /// calls only: main's deadline (stop_deadline.zig) calls it from a signal
+    /// handler.
+    pub fn removePath(self: *const Control) void {
         var st: linux.Statx = undefined;
         if (linux.errno(linux.statx(linux.AT.FDCWD, &self.path, 0, .{ .INO = true }, &st)) == .SUCCESS and
             st.ino == self.ino and ((@as(u64, st.dev_major) << 32) | st.dev_minor) == self.dev)

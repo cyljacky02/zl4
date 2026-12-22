@@ -253,6 +253,9 @@ pub const Config = struct {
     recv_bundle: bool = false,
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
+    /// `stop_timeout` (#191): the longest the process lives past the first
+    /// stop request, whatever its threads do (stop_deadline.zig).
+    stop_timeout_ms: u64 = defaultStopTimeout(10_000),
     stats: ?Addr = null,
     /// `policy_socket <absolute path>` (#179): opt-in. A Unix datagram socket
     /// through which `zl4 --update` submits a routing-policy update. Empty:
@@ -273,6 +276,14 @@ pub const Config = struct {
         self.arena.deinit();
     }
 };
+
+/// `stop_timeout` when the file does not set it: the drain as documented, the
+/// workers' 2 s to settle after it, and 3 s for everything else, so that the
+/// deadline cuts only what is past both. Proposed; the owner has not
+/// confirmed the value (#191). Nothing else knows it.
+pub fn defaultStopTimeout(drain_timeout_ms: u32) u64 {
+    return @as(u64, drain_timeout_ms) + 5_000;
+}
 
 // ---------------------------------------------------------------------------
 // scalar parsers
@@ -444,6 +455,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
     var gid: u16 = 0;
     var cells = try alloc.alloc(Cell, MAX_LISTENERS);
     var ncells: usize = 0;
+    var stop_timeout: ?u32 = null;
 
     var lx = Lexer{ .text = text };
 
@@ -532,6 +544,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
             cfg.recv_bundle = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
             cfg.drain_timeout_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "stop_timeout")) {
+            stop_timeout = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
         } else if (std.mem.eql(u8, tok, "policy_socket")) {
@@ -555,6 +569,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         }
     }
 
+    cfg.stop_timeout_ms = stop_timeout orelse defaultStopTimeout(cfg.drain_timeout_ms);
     cfg.listeners = listeners[0..nlisteners];
     cfg.servers = servers[0..nservers];
     cfg.cells = cells[0..ncells];
@@ -911,6 +926,21 @@ test "a duration or size out of its field's range is refused, and the largest th
     try t.expectEqual(@as(u32, 4294967295), l.defer_accept);
     try t.expectEqual(@as(u16, 65535), l.servers[0].weight);
     try t.expectEqual(@as(u16, 1), l.servers[1].weight);
+}
+
+test "stop_timeout follows drain_timeout unless the file sets it, wherever it does" {
+    const t = std.testing;
+    const listen = "listen udp :1 { server 127.0.0.1:2 }\n";
+    for ([_]struct { text: []const u8, stop: u64 }{
+        .{ .text = listen, .stop = defaultStopTimeout(10_000) },
+        .{ .text = "drain_timeout 0\n" ++ listen, .stop = defaultStopTimeout(0) },
+        .{ .text = "stop_timeout 40s\ndrain_timeout 30s\n" ++ listen, .stop = 40_000 },
+        .{ .text = listen ++ "drain_timeout 4294967295ms\n", .stop = defaultStopTimeout(std.math.maxInt(u32)) },
+    }) |want| {
+        var cfg = try parse(t.allocator, want.text);
+        defer cfg.deinit();
+        try t.expectEqual(want.stop, cfg.stop_timeout_ms);
+    }
 }
 
 test "prefer without a poll is refused" {
