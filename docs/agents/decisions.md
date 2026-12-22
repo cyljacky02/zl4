@@ -3,6 +3,22 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-22: the reuse distance is the lifetime contract for UDP source ports (#187)
+
+- **Decision.** No (local address, port) serves a second UDP flow until no
+  datagram has been seen on it in either direction for `udp_reuse_after`.
+  Default: the longest UDP `idle_timeout`, at least 5 s, 60 s if none; 1 s to
+  24 h; 0 is refused. A port that has not rested is never given out early: the
+  flow is refused and counted.
+- **Scope.** This is the approved lifetime and resource contract that the
+  2026-12-21 entry on UDP asks for, for zl4's own ports, across its runs. It
+  does not cover a reply later than the distance, other programs, or address
+  translation behind zl4, and is not to be described as a guarantee beyond
+  that. It approves no movement of flows. Taken under the owner's delegation
+  for #167.
+- **Reopen when** backends can identify the flow their datagram is for, or a
+  deployment's replies are measured to come later than its distance.
+
 ## 2026-12-22: `stop_timeout` and `start_wait` defaults (#191)
 
 - **Decision.** `stop_timeout` defaults to `drain_timeout` + 5 s, and

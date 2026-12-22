@@ -32,6 +32,14 @@ _Avoid_: guaranteed cell, hard isolation (separate processes are that)
 The cell named `default` that holds every listener without a `cell` directive, with zl4's behaviour from before cells existed.
 _Avoid_: default pool, global cell
 
+**Reuse distance**:
+How long a UDP source port must have been silent, in both directions, before it carries another flow; `udp_reuse_after`.
+_Avoid_: quarantine, TIME_WAIT, port timeout
+
+**Resting port**:
+The source port of an ended UDP flow, its socket still held, until it has been silent for the reuse distance.
+_Avoid_: retiring binding (which still owes a completion), closed port, idle session
+
 **Resource receipt**:
 What a start actually acquired, as distinct from what the configuration requested and what the plan estimated.
 _Avoid_: capacity, entitlement
