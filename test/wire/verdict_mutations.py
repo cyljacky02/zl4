@@ -205,7 +205,7 @@ def shape_mutations(row):
             ('checks_bare_true', w(checks=[True]), None),
             ('checks_other_form', w(checks=dict(relayed=True)) if listed else w(checks=[ok]), 'checks is a')]
     out += [(f'unknown_{k}', w(**{k: v}), f'undeclared field {k}')
-            for k, v in (('failures', ['x']), ('skipped', True), ('problems', []), ('error', None), ('driver_rc', 0))]
+            for k, v in (('failures', ['x']), ('skipped', True), ('objections', []), ('error', None), ('driver_rc', 0))]
     out += [('other_label', w(label='another run'), 'not the requested case: label'),
             ('invalid_utf8', w(label='@@').replace('@@', '\udcff'), 'not UTF-8'),
             ('leading_blank_line', '\n' + j(row), '2 output lines'),
