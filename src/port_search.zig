@@ -83,7 +83,7 @@ pub const Searches = struct {
             self.short_until = ended +| SHORT_NS;
             self.ask_at = ended +| took * REST_REFUSED;
         } else if (took > FREE_NS and ended < self.short_until) {
-            self.ask_at = ended +| took * REST_FOUND;
+            self.ask_at = @min(ended +| took * REST_FOUND, self.short_until);
         }
     }
 };
@@ -148,6 +148,14 @@ test "until the kernel has found no port no flow is refused, however long the se
     try std.testing.expect(s.mayAsk(t));
     s.asked(t, t + 3 * ms, true);
     try std.testing.expect(s.mayAsk(t + 3 * ms));
+}
+
+test "a rest after a found port ends with the second after the last refusal" {
+    var s: Searches = .{};
+    s.asked(1000 * ms, 1001 * ms, false);
+    s.asked(1999 * ms, 2000 * ms, true);
+    try std.testing.expect(!s.mayAsk(2001 * ms - 1));
+    try std.testing.expect(s.mayAsk(2001 * ms));
 }
 
 test "while ports are short, finding one takes at most a quarter of the time, and ports found at once are free" {
