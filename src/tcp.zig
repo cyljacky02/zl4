@@ -91,6 +91,8 @@ pub const Conn = struct {
     /// cannot say so once teardown has begun, and a connect the ring refused
     /// leaves a connection connecting with none.
     connect_armed: bool = false,
+    /// When it was given to the ring, the low bits of the worker's clock.
+    connect_ms: u16 = 0,
 
     last_ms: u64 = 0,
     peer: sys.Addr = .{},
@@ -306,7 +308,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     // one stalls every flow this worker has. It is asked again only now and
     // then, and a connect in between is refused as the kernel would have
     // refused it (port_search.zig).
-    if (w.now < l.sel.port_ask_at[bi]) return connectRefused(w, ci);
+    if (!w.connect_searches.mayAsk(l.sel.port_ask_at[bi], w.now)) return connectRefused(w, ci);
 
     const family = l.group.servers[bi].addr.family;
     const fd = sys.makeUpstreamSocket(family, true, .{
@@ -343,6 +345,7 @@ fn connectUpstream(w: *Worker, ci: u32) void {
         w.submitFor(c, ud, connect);
     if (!submitted) return;
     c.connect_armed = true;
+    c.connect_ms = @truncate(w.now);
     const ask_at = &l.sel.port_ask_at[c.backend];
     if (ask_at.* != 0) w.connect_searches.rest(ask_at, w.now);
 }
@@ -353,7 +356,7 @@ fn connectUpstream(w: *Worker, ci: u32) void {
 /// and each would search for a port in vain (port_search.zig).
 fn connectAgain(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
-    if (w.now >= w.listeners[c.lid].sel.port_ask_at[c.backend]) return connectUpstream(w, ci);
+    if (w.connect_searches.mayAsk(w.listeners[c.lid].sel.port_ask_at[c.backend], w.now)) return connectUpstream(w, ci);
     // No submission names it: the ring refused the only one that would have.
     sys.closeFd(c.fd_u);
     c.fd_u = -1;
@@ -396,7 +399,10 @@ fn onConnect(w: *Worker, ci: u32, cqe: linux.io_uring_cqe) void {
         // like any failure, but it is not a vote to eject the backend (#169).
         if (!isLocalConnectRefusal(cqe.err())) l.group.reportFailure(c.backend);
         const ask_at = &l.sel.port_ask_at[c.backend];
-        if (cqe.err() == .ADDRNOTAVAIL) w.connect_searches.rest(ask_at, w.now) else ask_at.* = 0;
+        if (cqe.err() == .ADDRNOTAVAIL) {
+            const took = @as(u16, @truncate(w.now)) -% c.connect_ms;
+            w.connect_searches.refused(ask_at, took, w.now);
+        } else ask_at.* = 0;
         if (c.fd_u >= 0) {
             sys.closeFd(c.fd_u);
             c.fd_u = -1;

@@ -519,9 +519,9 @@ pub const Selector = struct {
     /// Smooth weighted round-robin credits, indexed like `group.servers`.
     credits: []i32 = &.{},
     /// When this worker may ask for a source port towards each server again,
-    /// on its millisecond clock; 0 for one the last TCP connect found a port
-    /// for (port_search.zig). Indexed like `group.servers`. Not health: it
-    /// says nothing about the server, and `pick` does not look at it.
+    /// on the clock of `port_search.Connects`; 0 for one the last TCP connect
+    /// found a port for. Indexed like `group.servers`. Not health: it says
+    /// nothing about the server, and `pick` does not look at it.
     port_ask_at: []u64 = &.{},
     total_weight: u32 = 0,
     uniform: bool = true,

@@ -854,7 +854,8 @@ kernel keeps free for programs that bind port 0. A kernel that refuses the
 option is named once, and the search stays as it was. After a connect to a backend
 found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
 the backends in that state, all of them together and each in its turn, until
-one finds a port. A backend keeps its turn until a client comes for it, so a
+one finds a port. The time the searches take is not counted in the 25 ms: a
+machine slow at them gives them a larger share of its time, but never all. A backend keeps its turn until a client comes for it, so a
 busy one that stays without ports does not hold off a quiet one whose ports
 are back; quiet ones may then each ask once at the same moment. Connects in between go to another backend or fail as the kernel's refusal
 would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
