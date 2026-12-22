@@ -830,7 +830,7 @@ test "one port number used over IPv4 and over IPv6 is two ports: neither's rest 
     sys.bind(six, try sys.Addr.parse("[::1]:0")) catch return error.SkipZigTest; // no IPv6 here
     const file = try unnamed();
     defer sys.closeFd(file);
-    const rule = Rule{ .after_ms = 60_000, .table = Table.adopt(file, "t", 7, boot_a, true).table.? };
+    const rule = Rule{ .after_ms = 4_000, .table = Table.adopt(file, "t", 7, boot_a, true).table.? };
     var ports = Ports{};
     try ports.init(&rule);
     defer ports.deinit();
@@ -849,8 +849,8 @@ test "one port number used over IPv4 and over IPv6 is two ports: neither's rest 
     // It ends, long silent; the other is still in use.
     ports.use(backend, port);
     const now = sys.nowMs();
-    try testing.expect(!ports.keep(fd, 0, now - 61_000, now));
-    try testing.expectEqual(@as(u64, 60_000), rule.table.?.restLeft(four(port), 60_000));
+    try testing.expect(!ports.keep(fd, 0, now - 5_000, now));
+    try testing.expectEqual(@as(u64, 4_000), rule.table.?.restLeft(four(port), 4_000));
     // An IPv6 socket to an IPv4-mapped backend sends and receives IPv4.
     var mapped = try sys.Addr.parse("[::ffff:127.0.0.1]:0");
     mapped.port = lab.addr.port;
@@ -858,9 +858,9 @@ test "one port number used over IPv4 and over IPv6 is two ports: neither's rest 
     try sys.connectDatagram(sent, mapped);
     const its = portOf(sent).?;
     ports.use(mapped, its);
-    try testing.expectEqual(@as(u64, 60_000), rule.table.?.restLeft(four(its), 60_000));
-    try testing.expect(!ports.keep(sent, 0, now - 61_000, now));
-    try testing.expectEqual(@as(u64, 0), rule.table.?.restLeft(four(its), 60_000));
+    try testing.expectEqual(@as(u64, 4_000), rule.table.?.restLeft(four(its), 4_000));
+    try testing.expect(!ports.keep(sent, 0, now - 5_000, now));
+    try testing.expectEqual(@as(u64, 0), rule.table.?.restLeft(four(its), 4_000));
 }
 
 test "a table is trusted only as this version wrote it for this namespace; otherwise it is started afresh, or the run waits" {
