@@ -91,9 +91,10 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own='', lab=False):
+                 fails=False, shape=None, own='', lab=False, again=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
         self.lab = lab      # timed: only a laboratory guest runs it, by --only
+        self.again = again  # a step whose row is invalid (exit 2) runs once more after the others, labelled @2
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
         self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
@@ -359,7 +360,7 @@ SUITES = {
     # Timed rows, for an arm64 laboratory guest: no condition of this lane.
     'cell_sustain': appended('cell_budget.sh', [(i, ['@OUT@/judged.jsonl', '@BIN@', *a.split(), '--label', i])
                                                 for i, a in SUSTAIN_ROWS.items()], own='scenario', adapter='sustain', fails=True,
-                             minutes=45, lab=True),
+                             minutes=45, lab=True, again=True),
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
@@ -439,10 +440,15 @@ def adapt_counterexamples(steps, out):
 def adapt_sustain(steps, out):
     """The judged rows as they are, but for those without the profile: a pass
     is one that failed its quiet bound and nothing else."""
-    path = out / 'judged.jsonl'
-    rows = parsed(path.read_text()) if path.exists() else []
+    path, rows = out / 'judged.jsonl', []
+    for r in parsed(path.read_text()) if path.exists() else []:
+        first = str(r.get('label')).removesuffix('@2')
+        if first != r.get('label'):      # the second attempt stands for an invalid first; both stay in judged.jsonl
+            rows = [x for x in rows if x['label'] != first]
+            r.update(label=first, case=first)
+        rows.append(r)
     for n, r in enumerate(rows):
-        if '-off#' not in str(r.get('label')):
+        if '-off#' not in r['label']:
             continue
         said = r.get('violations') or []
         checks = dict(counterexample=r.get('role') == 'counterexample', valid=not r.get('invalid'),
@@ -657,7 +663,8 @@ def run_suite(name, s, a, work, deadline):
         return x
     end = min(deadline, time.monotonic() + 60 * s.minutes)
     steps, problems, t0 = [], [], time.monotonic()
-    for sid, argv, env in s.steps:
+    todo = list(s.steps)
+    for sid, argv, env in todo:
         with open(out / 'runner.out', 'a') as err, open(out / 'step.out', 'w+') as cap:
             err.write(f'== {sid or name}\n')
             err.flush()
@@ -676,6 +683,8 @@ def run_suite(name, s, a, work, deadline):
             stdout = cap.read()
             err.write(stdout)
         steps.append(dict(id=sid, rc=rc, stdout=stdout))
+        if s.again and rc == 2 and not sid.endswith('@2'):
+            todo.append((sid + '@2', argv[:-1] + [argv[-1] + '@2'], env))
         if rc == 124 and time.monotonic() >= end:
             break
     (out / 'step.out').unlink()
@@ -693,7 +702,8 @@ def run_suite(name, s, a, work, deadline):
         for pid in left:
             os.kill(pid, signal.SIGKILL)
     rcs = {st['id'] or name: st['rc'] for st in steps}
-    return dict(suite=name, seconds=round(time.monotonic() - t0, 1), steps=len(steps), want_steps=len(s.steps), rcs=rcs,
+    return dict(suite=name, seconds=round(time.monotonic() - t0, 1),
+                steps=sum(not str(st['id']).endswith('@2') for st in steps), want_steps=len(s.steps), rcs=rcs,
                 problems=problems)
 
 
