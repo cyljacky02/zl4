@@ -72,3 +72,55 @@ trigger), not zl4's.
 A retired source port is held by the driver from its retirement on, and nothing
 is sent to one: no source tuple is reused here.
 
+## Results at 2d7eeeb (its `src/` is 1f48e6f's)
+
+Two arm64 guests, 6.12.115 and 6.18.68; Zig 0.17.0, `-j1 --release`; each row in a
+fresh namespace, judged by `wire_verdict.py`.
+
+| rows, per kernel | binary | result |
+|---|---|---|
+| wildcard full-first, nonfull-first | adapter | 2/2 pass on each; per row 8 attempts = 4 moved + 4 deferred |
+| failed connect | adapter | 1/1 pass on each; 1 attempt, 1 failed |
+| pinned control, both orders | product | 2/2 pass on each; 0 attempts |
+| five refusal cases, three rounds | adapter | 15/15 pass on each; per row 3 attempts = 1 moved + 2 deferred |
+| `socket` case | product | refused as unlabelled on each, as it must be |
+
+In every `pending` row the kernel held 9 of the old binding's sends when the move
+committed, and A received all 9 afterwards, once each, from the old source port.
+B received none of them.
+
+Binaries (SHA-256): product `5e9ea030…` (6.12) and `088bb958…` (6.18); adapter
+`fc5a6342…` and `658a6df4…`. `movement-test-adapter.diff` is `03e46c88…`.
+`zig build test` on the adapter tree (6.18, supporting only): 1849 of 1941 passed,
+92 skipped, none failed.
+
+### Negative controls
+
+Thirteen mutants, one round of the five cases each. Each of the 22 checks fails under at least one.
+
+| mutation | first of the checks that fail |
+|---|---|
+| `leak-claim` | `refused.claim_returned`, `stop.no_credit_left` |
+| `release-twice` | `refused.claim_returned`, `fill.one_more_refused_by_cell` |
+| `leak-slot` | `fill.every_last_flow_admitted`, `stop.clean` |
+| `no-claim` | `refused.claim_was_taken` |
+| `credit-early` | `moved.credit_follows_binding`, `held.credit_returned` |
+| `count-twice` | `refused.counted_once`, `run.moves_reconcile` |
+| `evict-first` | `refused.sockets_kept`, `refused.receives_kept`, `kept.same_binding_when_A_returns` |
+| `forward-down` | `refused.reaches_no_peer` |
+| `no-sq-check` | in `submission` only: `refused.counted_once`, `refused.sockets_kept` |
+| `send-twice` | `moved.trigger_once_at_B`, `moved.one_socket_for_another` |
+| `old-not-retired` | `moved.old_port_released` |
+| `move-always` | `sibling.same_binding`, `moved.next_uses_it` |
+| `replay` | in `pending` only: `held.settle_on_old_binding`, `run.each_datagram_once_or_refused` |
+
+`leak-slot` passes `submission`, which is refused before a slot is taken.
+`move-always` cannot set `pending` up (its flows leave A), so that row is an
+error, not a detection.
+
+## Limits
+
+Two arm64 guests; one move at a time; no buffer-shortage refusal and no health
+change during an acquisition on the wire (Worker Dispatch covers both). A budget
+refusal of a move is #182's case (`cell_budget.py --move-adapter`), not repeated here.
+EPERM and ENOBUFS from `socket(2)` are injected at the system call.
