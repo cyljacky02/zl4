@@ -57,6 +57,7 @@ Content-Length header, exactly that many body bytes before the server's
 close, and a `zl4_conns_accepted` sample (`document`, checked offline by
 --selftest against truncated, unsized and status-only answers).
 """
+import errno
 import json
 import os
 import re
@@ -72,6 +73,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import aux_startup as ax  # noqa: E402  conf, http_get, metric, launch, seccomp
 import plan_wire as pw  # noqa: E402
+import wire_verdict as wv  # noqa: E402  strict /metrics
 
 L4, P = ax.L4, ax.P
 SOL_SOCKET, EPERM = 1, 1
@@ -105,23 +107,16 @@ def relay(name, n=12):
 
 def document(raw):
     """(200, body) when `raw`, everything read up to the server's close, is
-    one complete HTTP/1.x 200 answer: a Content-Length header, exactly that
-    many body bytes, and a zl4_conns_accepted sample. (None, why) otherwise."""
-    head, sep, body = raw.partition(b'\r\n\r\n')
-    if not sep:
-        return None, 'no end of headers'
-    m = re.match(rb'HTTP/1\.[01] 200 ', head)
-    if not m:
-        return None, 'not a 200 status line'
-    n = re.search(rb'(?im)^content-length:\s*(\d+)\s*$', head)
-    if not n:
-        return None, 'no Content-Length'
-    if len(body) != int(n.group(1)):
-        return None, f'body {len(body)} bytes, Content-Length {int(n.group(1))}'
-    text = body.decode(errors='replace')
-    if not re.search(r'^zl4_conns_accepted \d+(\.\d+)?$', text, re.M):
-        return None, 'no zl4_conns_accepted sample'
-    return 200, text
+    one complete HTTP/1.x 200 answer read strictly (wire_verdict: one
+    Content-Length and exactly that many body bytes, every line a comment or
+    a sample, no series twice) with a zl4_conns_accepted sample. (None, why)
+    otherwise."""
+    try:
+        body = wv.document(raw)
+        wv.value(wv.samples(body), 'zl4_conns_accepted')
+    except (wv.MetricsError, UnicodeError) as e:
+        return None, str(e)
+    return 200, body
 
 
 def read_to_close(c):
@@ -152,8 +147,8 @@ def scraped_delta(port, name, n=12):
     exact = relay(name, n)
     m1 = scrape(port)
     delta = None
-    if m0[0] == 200 and m1[0] == 200:
-        delta = ax.metric(m1[1], 'zl4_conns_accepted') - ax.metric(m0[1], 'zl4_conns_accepted')
+    if m0[0] == 200 and m1[0] == 200:  # both read strictly by `document`
+        delta = wv.value(wv.samples(m1[1]), 'zl4_conns_accepted') - wv.value(wv.samples(m0[1]), 'zl4_conns_accepted')
     return dict(metrics=[m0[0], m1[0]], exact=exact, accepted_delta=delta,
                 why=[m[1] for m in (m0, m1) if m[0] != 200][:2])
 
@@ -167,6 +162,10 @@ SELFTEST = [
     ('no metric', b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nhello\n', None),
     ('not 200', b'HTTP/1.1 503 X\r\nContent-Length: 22\r\n\r\nzl4_conns_accepted 12\n', None),
     ('empty', b'', None),
+    ('repeated Content-Length', b'HTTP/1.1 200 OK\r\nContent-Length: 22\r\nContent-Length: 22\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('conflicting Content-Length', b'HTTP/1.1 200 OK\r\nContent-Length: 22\r\nContent-Length: 9\r\n\r\nzl4_conns_accepted 12\n', None),
+    ('duplicate counter', b'HTTP/1.1 200 OK\r\nContent-Length: 42\r\n\r\nzl4_conns_accepted 9\nzl4_conns_accepted 3\n', None),
+    ('malformed line', b'HTTP/1.1 200 OK\r\nContent-Length: 38\r\n\r\nzl4_conns_accepted 12\nzl4_udp_dropped\n', None),
 ]
 
 
@@ -213,16 +212,12 @@ def proxy_accepted(pid, port, client_port):
                for r in tcp_rows())
 
 
-def launch(root, name, text, **kw):
-    return ax.launch(root, name, text, **kw)
-
-
 # ---------------------------------------------------------------------------
 # cases
 # ---------------------------------------------------------------------------
 
 def case_port_zero(root):
-    px = launch(root, 'port_zero', ax.conf(stats=f'{L4}:0', health=False))
+    px = ax.launch(root, 'port_zero', ax.conf(stats=f'{L4}:0', health=False))
     serving = wait_serving(px)
     line = receipt(px.text())
     port = receipt_port(line)
@@ -282,7 +277,7 @@ def case_timeouts_refused(root):
     if pre != [EPERM] * n + [0]:
         raise RuntimeError(f'precondition: the filter answered {pre}')
 
-    px = launch(root, 'timeouts_refused', ax.conf(health=False), preexec_fn=install)
+    px = ax.launch(root, 'timeouts_refused', ax.conf(health=False), preexec_fn=install)
     serving = wait_serving(px)
     obs = dict(serving=serving, filter_precondition=pre)
     if serving:
@@ -313,7 +308,7 @@ def case_timeouts_refused(root):
 
 
 def silent_run(root, name, silent):
-    px = launch(root, name, ax.conf(health=False))
+    px = ax.launch(root, name, ax.conf(health=False))
     serving = wait_serving(px)
     obs = dict(serving=serving)
     idle = None
@@ -363,7 +358,7 @@ def case_silent_stop(root):
 
 
 def case_accept_retry(root):
-    px = launch(root, 'accept_retry', ax.conf(health=False))
+    px = ax.launch(root, 'accept_retry', ax.conf(health=False))
     serving = wait_serving(px)
     obs = dict(serving=serving)
     if not serving:
@@ -477,7 +472,8 @@ class Supervisor:
 
     def __init__(self, sock):
         self.sock, self.fd, self.pid, self.fault = sock, None, None, False
-        self.counts = dict(continued=0, faulted=0, other=0)
+        self.counts = dict(continued=0, faulted=0, other=0, unanswered=0)
+        self.send_errors = []
         self.error = None
         self.done = threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
@@ -526,12 +522,17 @@ class Supervisor:
             mine = self.pid is not None and self.tgid(tid) == self.pid
             fault = mine and self.fault
             key = 'faulted' if fault else 'continued' if mine else 'other'
-            self.counts[key] += 1
             resp = struct.pack('QqiI', nid, 0, -5 if fault else 0, 0 if fault else USER_NOTIF_FLAG_CONTINUE)
             try:
                 fcntl.ioctl(self.fd, NOTIF_SEND, resp)
-            except OSError:
-                pass  # the caller was interrupted meanwhile
+            except OSError as e:
+                # Not answered: the read was interrupted meanwhile (ENOENT),
+                # or the supervisor failed. Never counted as let through or
+                # faulted; the row names every such error.
+                self.counts['unanswered'] += 1
+                self.send_errors.append(errno.errorcode.get(e.errno, str(e.errno)))
+                continue
+            self.counts[key] += 1  # only an answer the kernel took
 
 
 def case_client_io_failure(root):
@@ -563,7 +564,7 @@ def case_client_io_after(root):
     parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     sup = Supervisor(parent)
     try:
-        px = launch(root, 'client_io_after', ax.conf(health=False),
+        px = ax.launch(root, 'client_io_after', ax.conf(health=False),
                     preexec_fn=seccomp_read_1024(SECCOMP_RET_USER_NOTIF, child))
     finally:
         child.close()
@@ -588,6 +589,7 @@ def case_client_io_after(root):
         sup.done.set()
         sup.thread.join(2)
         obs['supervisor'] = dict(joined=not sup.thread.is_alive(), error=sup.error)
+        obs['send_errors'] = sup.send_errors[:10]
         parent.close()
         if sup.fd is not None:
             os.close(sup.fd)
@@ -598,6 +600,7 @@ def case_client_io_after(root):
     b, d, a = (obs.get(k) or {} for k in ('passed_before', 'during_counts', 'after_counts'))
     checks = dict(supervised=sup.fd is not None and px.pid is not None,
                   supervisor_joined_alive_throughout=obs['supervisor'] == dict(joined=True, error=None),
+                  supervisor_sends_only_interrupted=all(e == 'ENOENT' for e in obs['send_errors']),
                   serves=obs['serving'],
                   before_complete_and_exact=obs.get('before', {}).get('accepted_delta') == 12
                   and obs['before']['exact'] == 12,
@@ -628,9 +631,6 @@ def main():
         return probe_timeo()
     if sys.argv[1:] == ['--list']:
         print('\n'.join(CASES))
-        return 0
-    if sys.argv[1:2] == ['--validate']:
-        print(json.dumps(ax.validate(sys.stdin.read(), *sys.argv[2:5])))
         return 0
     if sys.argv[1:] == ['--summary']:
         for line in sys.stdin:
