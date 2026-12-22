@@ -31,9 +31,9 @@ MUT = {
                 "        _ = linux.sendto(w.sessions.at(ni).fd_up, w.br.data(bid)[off..].ptr, expected, 0, null, 0);\n"
                 "    };\n    // An empty reply was sent without one (`reply`).\n")],
     # The trigger goes to the new binding twice.
-    'send-twice': [("    s.inflight += 1;\n    s.last_ms = w.now;\n    w.stats.udp_packets_up.inc();",
+    'send-twice': [("    s.inflight += 1;\n    w.stats.udp_packets_up.inc();",
                     "    if (len == 10 and s.backend == 1) _ = linux.sendto(s.fd_up, w.br.data(bid)[payload_off..].ptr, len, 0, null, 0);\n"
-                    "    s.inflight += 1;\n    s.last_ms = w.now;\n    w.stats.udp_packets_up.inc();")],
+                    "    s.inflight += 1;\n    w.stats.udp_packets_up.inc();")],
     # The old binding stays open after the move.
     'old-not-retired': [("    if (old) |idx| closeSession(w, idx);", "")],
     # A move does not take a flow credit for its replacement.
