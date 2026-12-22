@@ -37,7 +37,10 @@ exit status is 0, 1 or 2.
            Together they may hold 64 - 16 = 48 and no more.
   empty    Replies are empty datagrams: operations, not bytes. Cell
            `max_pending 20`, `flow_max_pending 8`. Pending sends stay at
-           min(8 x flows, 20) and no buffer is held for them.
+           min(8 x flows, 20) and no buffer is held for them. With
+           `--listener-pending N`, below both, listener A0 has `max_pending
+           N`: it must stop at N in its own scope, and with a second busy
+           listener the cell must still stop the two at 20.
   up       The client -> server direction: the backend sits behind the veth.
            Listener `max_buffers 24`.
   bytes    Two 1200-byte replies stay pending. Requests with 100/200/300
@@ -46,9 +49,23 @@ exit status is 0, 1 or 2.
   flows    `max_flows 4` across WORKERS workers: 8 new clients, exactly 4
            admitted; the rest refused under `cell_flows`; after idle expiry
            the refused clients are admitted without a restart.
+  rollback `max_flows 4`. The flow credit is claimed before the session's
+           socket connects; an external control on the running workers
+           (worker_trace.py) answers those connect(2) calls ENOMEM. Six new
+           clients are refused that way with no flow open, then again with
+           two open. Each time `zl4_cell_flows` must be what it was before
+           (0, then 2), no socket or descriptor stays behind, and once
+           connects work exactly the rest of the 4 is admitted: a credit
+           kept would admit fewer, one returned twice more. `--connects
+           allowed` is the control: traced alike, nothing refused.
   retire   `max_flows 1`: a flow whose binding expired while its replies are
            still pending stays charged, so a new client is refused until
            those replies complete; then it is admitted.
+
+`--plant NAME` builds in what a defect would look like from outside; the row
+must then fail. `leak` (rollback): the driver keeps a flow of its own open in
+the cell. `surplus` (rollback): the cell is given `max_flows 5`. `uncapped`
+(empty --listener-pending): A0's `max_pending` is left out.
 
 `--budget off` runs the same topology with every cell `best_effort` and no
 budget directive: the baseline counterexample and the negative control.
@@ -69,11 +86,14 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_trace  # noqa: E402  the refused connects' control
+
 SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
 ap = argparse.ArgumentParser()
 ap.add_argument('binary')
-ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'retire', 'bytes'))
+ap.add_argument('scenario', choices=('isolate', 'reserve', 'empty', 'up', 'flows', 'rollback', 'retire', 'bytes'))
 ap.add_argument('--busy', type=int, default=1, help='busy listeners')
 ap.add_argument('--flows', type=int, default=2, help='slow flows per busy listener')
 ap.add_argument('--offer', type=int, default=80, help='busy datagrams per listener')
@@ -84,6 +104,9 @@ ap.add_argument('--window', type=float, default=1.1, help='seconds observed befo
 ap.add_argument('--stream', type=float, default=0,
                 help='isolate/reserve/up: each busy listener keeps receiving this many datagrams per second '
                      'through the window, so shedding races the protected work')
+ap.add_argument('--listener-pending', type=int, default=None, help='empty: `max_pending` of listener A0')
+ap.add_argument('--connects', choices=('refused', 'allowed'), default='refused', help='rollback: allowed is the control')
+ap.add_argument('--plant', choices=('leak', 'surplus', 'uncapped'), default=None)
 ap.add_argument('--first', action='store_true', help='probe new admission at the exhausted parent')
 ap.add_argument('--move-adapter', action='store_true', help='requires cell_budget_move.patch (test build only)')
 ap.add_argument('--label', default='')
@@ -114,6 +137,11 @@ Q_PORT, T_PORT, F_PORT = 27931, 27932, 27933
 SIZE = 1200
 sc = args.scenario
 workers = args.workers
+lp = args.listener_pending
+if lp is not None and not (sc == 'empty' and 0 < lp < min(8 * args.flows, 20)):
+    invalid('--listener-pending is for empty, below the flows\' and the cell\'s limits')
+if args.plant and (not on or not {'leak': sc == 'rollback', 'surplus': sc == 'rollback', 'uncapped': lp}[args.plant]):
+    invalid(f'--plant {args.plant} does not apply to this row')
 
 
 def cmd(line):
@@ -236,7 +264,10 @@ else:
     expect_held = 0
 if expect_held is not None:
     expect_held *= workers   # per-worker arenas and budgets; every worker saturates
-expect_pending = min(8 * args.flows * args.busy, 20) if sc == 'empty' else None
+expect_pending = expect_a0 = None
+if sc == 'empty':
+    expect_a0 = min(8 * args.flows, 20 if lp is None else lp)
+    expect_pending = min(expect_a0 + 8 * args.flows * (args.busy - 1), 20)
 
 
 def cell_block(name, *lines):
@@ -251,7 +282,7 @@ def enforced(*lines):
 
 config = f'workers {workers}\naffinity off\nstats {host}:{STATS}\nmax_conns {64 * workers}\ndrain_timeout 3s\n'
 config += f'buffers {COUNT}\nbuffer_size 4096\nsq_entries 128\n'
-config += f'tick {"100ms" if sc in ("flows", "retire") else "5s"}\n'
+config += f'tick {"100ms" if sc in ("flows", "rollback", "retire") else "5s"}\n'
 quiet_cell = ''
 bulk_cell = 'bulk'
 if sc == 'isolate':
@@ -271,6 +302,9 @@ elif sc == 'bytes':
     config += cell_block('bulk', *enforced('flow_max_bytes 2500', 'max_bytes 2700', 'max_pending 3'))
 elif sc == 'flows':
     config += cell_block('bulk', 'guarantee enforced max_flows 4' if on else 'guarantee best_effort')
+elif sc == 'rollback':
+    config += cell_block('bulk', f'guarantee enforced max_flows {5 if args.plant == "surplus" else 4}'
+                         if on else 'guarantee best_effort')
 elif sc == 'retire':
     config += cell_block('bulk', *enforced('max_flows 1', 'max_buffers 21'))
 
@@ -280,6 +314,8 @@ def listener_budget(n):
         return ' max_bytes 2600\n'
     if not on or (sc == 'reserve' and args.bulk_cell == 'shared'):
         return ''
+    if sc == 'empty' and n == 'A0' and lp is not None and args.plant != 'uncapped':
+        return f' max_pending {lp}\n'
     if sc == 'isolate':
         return ' max_buffers 32\n'
     if sc == 'reserve':
@@ -331,7 +367,7 @@ if first and not (sc == 'isolate' and on and workers == 1 and args.busy == 2):
 if first:
     fresh = udp()
     fresh.connect((host, F_PORT))
-if sc == 'flows' or first:
+if sc in ('flows', 'rollback') or first:
     backend['F'] = udp()
     extra = ''
     if args.move_adapter:
@@ -348,10 +384,12 @@ row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot
            scenario=sc, budget=args.budget, stream=args.stream, busy=len(busy_names), flows=args.flows, offer=args.offer,
            bulk_cell=args.bulk_cell if sc == 'reserve' else None, workers=workers, window_s=args.window,
            expect_held=expect_held, expect_pending=expect_pending, label=args.label, config=config,
+           listener_pending=lp, connects=args.connects if sc == 'rollback' else None, plant=args.plant,
            # requirement: must pass. counterexample: best effort, expected to
            # violate the protection requirement. control: best effort, must
            # show no cell limit at work.
-           role='requirement' if on else ('control' if sc in ('flows', 'retire', 'empty') else 'counterexample'))
+           role='requirement' if on and args.connects == 'refused' else
+                'control' if on or sc in ('flows', 'rollback', 'retire', 'empty') else 'counterexample')
 row['checks'] = {}
 
 
@@ -406,6 +444,7 @@ with tempfile.TemporaryDirectory() as root:
         p = sp.Popen(unpriv(str(binary), '-c', str(cfg)), stdout=out, stderr=out)
     status = 2
     tc = None
+    tracers = []
     try:
         deadline = time.monotonic() + 6
         while f'{workers}/{workers} workers running' not in log.read_text():
@@ -444,11 +483,12 @@ with tempfile.TemporaryDirectory() as root:
             return head + bytes([(j + f) % 251]) * (SIZE - len(head))
 
         # --- flows / retire are their own sequences -------------------------
-        if sc == 'flows':
-            news = [udp() for _ in range(8)]
-            for s in news:
-                s.connect((host, F_PORT))
-            seen = set()
+        if sc in ('flows', 'rollback'):
+            def clients(n):
+                socks = [udp() for _ in range(n)]
+                for s in socks:
+                    s.connect((host, F_PORT))
+                return socks
 
             def wave(socks, tag):
                 for k, s in enumerate(socks):
@@ -466,14 +506,110 @@ with tempfile.TemporaryDirectory() as root:
                 # While every admitted binding is surely still open.
                 wave.scrape = scrape()
                 echoed = []
+                until = time.monotonic() + .2
                 for k, s in enumerate(socks):
-                    s.settimeout(.2)
+                    s.settimeout(max(.001, until - time.monotonic()))
                     try:
                         if s.recv(64) == tag + bytes([k]):
                             echoed.append(k)
                     except socket.timeout:
                         pass
                 return got_from, echoed
+
+        if sc == 'rollback':
+            traced = args.connects == 'refused'
+            to_f = f'0100007F:{backend["F"].getsockname()[1]:04X}'
+
+            def state(m):
+                # The cell's account beside what the kernel shows: sockets
+                # connected to the backend, and the process's descriptors.
+                return dict(flows=val(m, 'zl4_cell_flows', cell='bulk'), peak=val(m, 'zl4_cell_flows_peak', cell='bulk'),
+                            active=val(m, 'zl4_udp_sessions_active'),
+                            memory=val(m, 'zl4_udp_flows_refused', reason='memory'),
+                            cell_flows=val(m, 'zl4_udp_flows_refused', reason='cell_flows'),
+                            sockets=sum(line.split()[2] == to_f
+                                        for line in Path('/proc/net/udp').read_text().splitlines()[1:]),
+                            descriptors=len(os.listdir(f'/proc/{p.pid}/fd')))
+
+            def phase(name, socks, tag, refuse=False):
+                before = state(scrape())
+                hit = sum(t.refused['connect'] for t in tracers)
+                for t in tracers:
+                    t.mode = 'refuse_connect' if refuse else 'pass'
+                got, echoed = wave(socks, tag)
+                for t in tracers:
+                    t.mode = 'pass'
+                now = state(wave.scrape)
+                out = row['phases'][name] = dict(
+                    asked=len(socks), admitted=sorted(k for k, _ in got), echoed=echoed,
+                    connects_refused=sum(t.refused['connect'] for t in tracers) - hit,
+                    memory=now.pop('memory') - before['memory'], cell_flows=now.pop('cell_flows') - before['cell_flows'],
+                    descriptors_added=now.pop('descriptors') - before['descriptors'], **now)
+                return out
+
+            def expired():
+                time.sleep(3.5)   # idle_timeout 2s, tick 100ms
+                return state(scrape())
+            row['phases'] = {}
+            bad = []
+            limit = 4 if on else 8
+
+            def want(name, ok, seen):
+                if broken('rollback.' + name, not ok):
+                    bad.append(f'{name}: {seen}')
+            row['idle'] = state(scrape())
+            if args.plant == 'leak':
+                hidden, = clients(1)
+                hidden.send(b'hidden')
+                backend['F'].settimeout(1)
+                backend['F'].recvfrom(64)
+            tracers += [worker_trace.WorkerTracer(t).attach() for t in worker_trace.worker_tids(p.pid, workers)]
+            eight = clients(8)
+            if traced:
+                r = phase('refused_none_open', eight[:6], b'r1', refuse=True)
+                if r['connects_refused'] != 6:
+                    invalid(f'{r["connects_refused"]} connects refused, not 6', row=row)
+                want('refused_none_admitted', not r['admitted'] and not r['echoed'] and r['active'] == 0, r)
+                want('refused_by_reason_once', r['memory'] == 6 and r['cell_flows'] == 0, r)
+                want('credits_back_to_0', r['flows'] == (0 if on else None), r)
+                want('no_socket_left', r['sockets'] == 0 and r['descriptors_added'] == 0, r)
+            a = phase('full_limit', eight, b'a1')
+            want('then_full_limit_admitted', len(a['admitted']) == limit and a['echoed'] == a['admitted'], a)
+            want('then_limit_binds', a['cell_flows'] == 8 - limit and a['memory'] == 0 and a['sockets'] == limit and
+                 (a['flows'], a['peak']) == ((4, 4) if on else (None, None)), a)
+            row['after_expiry'] = expired()
+            want('expiry_returns_credits', row['after_expiry']['flows'] == (0 if on else None) and
+                 row['after_expiry']['sockets'] == 0 and row['after_expiry']['descriptors'] == row['idle']['descriptors'],
+                 row['after_expiry'])
+            if traced:
+                two = clients(2)
+                b = phase('two_open', two, b'b1')
+                if len(b['echoed']) != 2:
+                    bad.append(f'two clients not admitted: {b}')
+                    broken('rollback.two_open_admitted', True)
+                six = clients(6)
+                r = phase('refused_two_open', six, b'r2', refuse=True)
+                if r['connects_refused'] != 6:
+                    invalid(f'{r["connects_refused"]} connects refused, not 6', row=row)
+                want('refused_two_open_none_admitted', not r['admitted'] and not r['echoed'] and
+                     r['memory'] == 6 and r['cell_flows'] == 0, r)
+                want('credits_back_to_2', r['flows'] == (2 if on else None) and r['active'] == 2, r)
+                want('two_sockets_left', r['sockets'] == 2 and r['descriptors_added'] == 0, r)
+                kept = phase('two_still_open', two, b'b2')
+                want('open_flows_unaffected', kept['echoed'] == [0, 1] and kept['sockets'] == 2, kept)
+                c = phase('rest_of_limit', six, b'c1')
+                want('then_rest_of_limit_admitted', len(c['admitted']) == (2 if on else 6) == len(c['echoed']) and
+                     c['cell_flows'] == (4 if on else 0) and c['flows'] == (4 if on else None), c)
+            else:
+                want('control_nothing_refused', sum(t.refused['connect'] for t in tracers) == 0, a)
+            for t in tracers:
+                t.detach()
+            row['violations'] = bad
+            status = 1 if bad else 0
+            raise StopIteration
+
+        if sc == 'flows':
+            news = clients(8)
             m0 = scrape()
             first, echo1 = wave(news, b'f1')
             m1 = wave.scrape
@@ -552,6 +688,12 @@ with tempfile.TemporaryDirectory() as root:
                 sent[n] += 1
                 if sc == 'bytes':
                     time.sleep(.002)  # let initial kernel-accepted sends complete
+            if lp is not None and on and n == 'A0' and args.busy > 1:
+                # A0 meets its own limit before the others fill the cell;
+                # offered together, they can fill it first.
+                until = time.monotonic() + .3
+                while val(scrape(), 'zl4_cell_pending', cell='bulk') < expect_a0 and time.monotonic() < until:
+                    time.sleep(.005)
         time.sleep(.4)
         before = scrape()
         held0 = val(before, 'zl4_bufs_held')
@@ -567,6 +709,18 @@ with tempfile.TemporaryDirectory() as root:
                 pre_bad.append(f'empty replies held {held0} buffers')
             if on and broken('pressure.pending_at_budget', row['pressure']['cell_pending'] != expect_pending):
                 pre_bad.append(f'pending {row["pressure"]["cell_pending"]} != the budget {expect_pending} under pressure')
+            if on and lp is not None:
+                a0 = dict(proto='udp', listener=f'0.0.0.0:{busy_port["A0"]}')
+                seen = dict(now=val(before, 'zl4_listener_pending', **a0), peak=val(before, 'zl4_listener_pending_peak', **a0),
+                            shed={k: total(before, 'zl4_cell_shed', cell='bulk', scope=k, kind='pending')
+                                  for k in ('flow', 'listener', 'cell')})
+                row['pressure']['a0_pending'] = seen
+                if broken('pressure.listener_pending_at_its_limit', seen['now'] != expect_a0 or seen['peak'] != expect_a0):
+                    pre_bad.append(f'A0 pending {seen}, not its limit {expect_a0}')
+                # One listener never reaches the cell's 20; two do.
+                if broken('pressure.shed_at_the_binding_scope',
+                          not seen['shed']['listener'] or bool(seen['shed']['cell']) != (args.busy > 1)):
+                    pre_bad.append(f'shed at the wrong scope: {seen["shed"]}')
         elif expect_held is not None:
             if held0 != expect_held and not on:
                 invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
@@ -966,6 +1120,9 @@ with tempfile.TemporaryDirectory() as root:
         status = 2
     finally:
         stop_tcp.set()
+        for t in tracers:
+            if t.is_alive():
+                t.detach()
         if with_tcp and tc is not None:
             tc.close()   # an open relay would hold the drain to drain_timeout
         if p.poll() is None:

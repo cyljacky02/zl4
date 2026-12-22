@@ -6,7 +6,8 @@
 #   bash test/wire/cell_budget.sh OUT.jsonl BINARY SCENARIO [cell_budget.py options...]
 #
 # Takes the guest's timing lock exclusively; ZL4_TIMING_LOCK=none when the
-# caller already holds it, so locks never nest. Appends one judged row
+# caller already holds it, so locks never nest; ZL4_LOCK_WAIT bounds the wait
+# for it (seconds, default 1200). Appends one judged row
 # (wire_verdict.py: exactly one JSON row for SCENARIO and the --label given,
 # default empty, a non-empty `checks` map all true, driver status 0, else an
 # error or fail row) to OUT.jsonl and the driver's raw stdout to
@@ -24,7 +25,7 @@ for a in "$@"; do
   prev=$a
 done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
-locked=(flock -x -w 1200 "$lock")
+locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()
 rc=0
 raw=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/cell_budget.py" "$@" < /dev/null) || rc=$?
