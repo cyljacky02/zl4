@@ -49,10 +49,12 @@ cat > "$lane/bin/sudo" <<EOF
 # clean environment, NAME=value arguments, and no descriptor past stderr.
 if [ "\${1-}" != -n ] || [ \$# -lt 2 ]; then echo "sudo (lane stand-in): only -n [NAME=value...] command: \$*" >&2; exit 1; fi
 shift
+# No redirection of the loop's own: bash keeps the real stderr on a descriptor
+# meanwhile, which the loop would close, and every driver's errors were lost.
 for fd in /proc/self/fd/*; do
   fd=\${fd##*/}
   if [ "\$fd" -gt 2 ] && [ "\$fd" != 255 ]; then eval "exec \$fd>&-"; fi # 255: this script
-done 2> /dev/null
+done
 exec $lane/setpriv-root --reuid=0 --regid=0 --clear-groups env -i PATH=$PATH HOME=/root USER=root LOGNAME=root \\
   LANG=C.UTF-8 TERM=dumb SUDO_UID=\$UID SUDO_GID=$gid "\$@"
 EOF
