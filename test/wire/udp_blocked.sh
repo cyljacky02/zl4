@@ -14,18 +14,22 @@ bin=$(realpath "$1") out=$2
 shift 2
 here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
-[ $# -gt 0 ] || mapfile -t all < <(python3 -IB "$here/udp_blocked.py" --list)
-[ $# -gt 0 ] || set -- "${all[@]}"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'at_term blocked boot dir driver_sha256 exact_ids exit expired fault final kernel nonblocking
+    qdisc qdisc_at_exit received sha256 stop_ms uid unsettled')
+cases=("$@")
+[ $# -gt 0 ] || wire_cases "$here/udp_blocked.py" 5 || exit 2
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 st=0
-for c in "$@"; do
-  rc=0
-  raw=$("${locked[@]}" sudo -n timeout -k 5 45 unshare -n python3 -IuB "$here/udp_blocked.py" "$bin" "$scratch" "$c" \
-    ${FAULT:+--fault "$FAULT"} < /dev/null) || rc=$?
+for c in "${cases[@]}"; do
+  rc=0 raw=$out.now
+  "${locked[@]}" sudo -n timeout -k 5 45 unshare -n python3 -IuB "$here/udp_blocked.py" "$bin" "$scratch" --case "$c" \
+    ${FAULT:+--fault "$FAULT"} > "$raw" < /dev/null || rc=$?
   wire_judge "$out" "$out.raw" "$c" "" "$rc" "$raw" || st=1
 done
 exit "$st"

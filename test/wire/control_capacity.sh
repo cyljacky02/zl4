@@ -27,6 +27,10 @@ if [[ ${#rows[@]} -eq 0 ]]; then
 fi
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--outcome ok --checks list --fields 'boot_id control driver kernel marks ports probes sha256 transitions version_line'
+  --details 'detail')
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [[ $lock != none ]] || locked=()
@@ -51,7 +55,7 @@ for r in "${rows[@]}"; do
   # The shared judgement (wire_verdict.py) of the row the driver wrote: one
   # row for this scenario, order, range and mode, explicit checks all ok,
   # driver status 0.
-  if wire_judge "$out/rows.jsonl" "" "$scenario-$order-$range-$mode" "" "$rc" "$(cat "$row")" scenario="$scenario" order="$order" range="$range" mode="$mode"; then
+  if wire_judge "$out/rows.jsonl" "" "$scenario-$order-$range-$mode" "" "$rc" "$row" scenario="$scenario" order="$order" range="$range" mode="$mode"; then
     echo "PASS $r"
   else
     echo "FAIL $r (exit $rc)"; status=1

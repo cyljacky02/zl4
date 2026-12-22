@@ -18,6 +18,10 @@ rows=("$@")
 [[ ${#rows[@]} -gt 0 ]] || rows=(many:fwd:BQ many:rev:QB scarce:fwd:BQ scarce:rev:BQ stop:fwd:BQ stop:fwd:QB stop:rev:B late:fwd:BQ cutoff:fwd:BQ paused:fwd:BQ greeting:fwd:BQ)
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--outcome ok --checks list --fields 'boot_id health_log kernel sha256 version_line'
+  --details 'detail')
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w 1200 "$lock")
 [[ $lock != none ]] || locked=()
@@ -38,7 +42,7 @@ for r in "${rows[@]}"; do
     ' _ "$here" "$name" "$exe" "$servers" "$listeners" "$out" > "$row" 2> "${row%.json}.err" || rc=$?
   # The shared judgement (wire_verdict.py) of the row the driver wrote: one
   # row for this scenario, explicit checks all ok, driver status 0.
-  if wire_judge "$out/rows.jsonl" "" "$name-$servers-$listeners" "" "$rc" "$(cat "$row")" scenario="$name" servers="$servers" listeners="$listeners"; then
+  if wire_judge "$out/rows.jsonl" "" "$name-$servers-$listeners" "" "$rc" "$row" scenario="$name" servers="$servers" listeners="$listeners"; then
     echo "PASS $r"
   else
     echo "FAIL $r (exit $rc)"; status=1

@@ -17,20 +17,25 @@ set -euo pipefail
 zl4=$(realpath "$1")
 out=$2
 shift 2
-flags=()
+flags=() asked=()  # the policy the row must say it ran
 if [[ ${1:-} == --wildcard ]]; then
-  flags+=(--wildcard); shift
-  if [[ ${1:-} == --pinned ]]; then flags+=(--pinned); shift; fi
+  flags+=(--wildcard) asked+=(wildcard:=true); shift
+  if [[ ${1:-} == --pinned ]]; then flags+=(--pinned) asked+=(pinned:=true); shift; fi
 fi
 orders=(full-first nonfull-first)
 [[ $# -eq 0 ]] || orders=("$@")
 here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--outcome status --fields 'absent claims config connect_errno errors:empty errors_by_category:empty events exit final
+    final_sockets full_worker global_spare health_down identity initial initial_sockets issue
+    log_events occupancy phases pinned probes rings total wildcard')
 init_range=$(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range)
-status=0
+status=0 raw=$out.now
 for order in "${orders[@]}"; do
   rc=0
-  raw=$(sudo -n timeout --kill-after=10s 120s unshare --net --fork bash -ec '
+  sudo -n timeout --kill-after=10s 120s unshare --net --fork bash -ec '
     ns=$(readlink /proc/self/ns/net)
     [[ $ns != $(readlink /proc/1/ns/net) ]]
     ip link set lo up
@@ -38,9 +43,9 @@ for order in "${orders[@]}"; do
     export ISOLATED_NET=$ns INIT_PORT_RANGE=$4
     exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
       python3 -IuB "$3/udp_move_transactional.py" "$1" --order "$2" "${@:5}"
-  ' _ "$zl4" "$order" "$here" "$init_range" "${flags[@]}") || rc=$?
+  ' _ "$zl4" "$order" "$here" "$init_range" "${flags[@]}" > "$raw" || rc=$?
   echo "case order=$order exit=$rc" >&2
-  wire_judge "$out" "$out.raw" "$order" "" "$rc" "$raw" order="$order" || status=1
+  wire_judge "$out" "$out.raw" "$order" "" "$rc" "$raw" order="$order" "${asked[@]}" || status=1
 done
 [[ $(tr -s '\t ' ' ' </proc/sys/net/ipv4/ip_local_port_range) == "$init_range" ]] || { echo "guest port range changed" >&2; exit 3; }
 exit $status

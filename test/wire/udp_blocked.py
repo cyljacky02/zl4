@@ -2,7 +2,7 @@
 """#186/#190 Process / Wire: replies in hand when their session or the proxy ends.
 Run through udp_blocked.sh:
 
-    udp_blocked.py ZL4 SCRATCH [CASE...] [--fault NAME]
+    udp_blocked.py ZL4 SCRATCH [--case NAME] [--fault NAME]     (default: every case)
 
 One JSON row per case, with every requirement it verified under `checks`.
 
@@ -35,6 +35,7 @@ Planted faults, each of which must turn its case's checks red:
   --fault lossy       cutoff: the return path drops some of the 8 replies
   --fault late_early  cutoff: the "late" reply is sent before SIGTERM
 """
+import argparse
 import hashlib
 import http.client
 import json
@@ -365,27 +366,27 @@ def main():
     uid, gid = int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID'])
     require(uid and os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net'), 'isolation')
     require(Path('/sys/module/sch_tbf').exists(), 'sch_tbf must be preloaded')
-    argv, fault = sys.argv[1:], None
-    if '--fault' in argv:
-        at = argv.index('--fault')
-        fault = argv[at + 1]
-        del argv[at:at + 2]
-    binary, scratch = map(Path, argv[:2])
-    cases = argv[2:] or CASES
-    require(set(cases) <= set(CASES) and (fault is None or [FAULTS[fault]] == list(cases)), (cases, fault))
+    ap = argparse.ArgumentParser()
+    ap.add_argument('binary', type=Path)
+    ap.add_argument('scratch', type=Path)
+    ap.add_argument('--case', choices=CASES)
+    ap.add_argument('--fault', choices=tuple(FAULTS))
+    args = ap.parse_args()
+    binary, scratch, fault = args.binary, args.scratch, args.fault
+    cases = (args.case,) if args.case else CASES
+    require(fault is None or cases == (FAULTS[fault],), f'--fault {fault} is for --case {FAULTS.get(fault)}')
     status = 0
     for case in cases:
         row = dict(case=case, kernel=os.uname().release, uid=uid,
                    sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
                    driver_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                    boot=Path('/proc/sys/kernel/random/boot_id').read_text().strip(), fault=fault,
-                   ok=False, verdict='error', checks={})
+                   verdict='error', checks={})
         lab = Lab()
         try:
             (cutoff if case.startswith('cutoff') else exercise)(case, lab, row, binary, uid, gid, scratch, fault)
             row['failed'] = [k for k, v in row['checks'].items() if v is not True]
-            row['ok'] = bool(row['checks']) and not row['failed']
-            row['verdict'] = 'pass' if row['ok'] else 'fail'
+            row['verdict'] = 'pass' if row['checks'] and not row['failed'] else 'fail'
         except Exception as e:  # noqa: BLE001 - the row says why, and is not a pass
             row['error'] = repr(e)
         finally:

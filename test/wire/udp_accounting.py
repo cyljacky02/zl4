@@ -339,9 +339,12 @@ listen udp {endpoint(VIP)} {{
         try:
             deadline = time.monotonic() + 5
             while True:
-                require(proc.poll() is None and time.monotonic() < deadline, log.read_text()[:600])
+                if proc.poll() is not None or time.monotonic() >= deadline:
+                    ROW['log'] = log.read_text()[:600]
+                    require(False, 'proxy not serving')
                 try:
                     ROW['before'] = settled()
+                    require(proc.poll() is None, 'proxy running')
                     break
                 except OSError:
                     time.sleep(.02)

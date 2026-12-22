@@ -52,7 +52,7 @@ Contract:
 process and reports, as JSON, what setsockopt answers: timeouts_refused
 runs it as a plain child, with no Python code between fork and exec.
 
-Every answer counted as a scrape is a complete HTTP/1.x 200 document: a
+Every answer counted as a scrape is a complete HTTP/1.1 200 document: a
 Content-Length header, exactly that many body bytes before the server's
 close, and a `zl4_conns_accepted` sample (`document`, checked offline by
 --selftest against truncated, unsized and status-only answers).
@@ -107,7 +107,7 @@ def relay(name, n=12):
 
 def document(raw):
     """(200, body) when `raw`, everything read up to the server's close, is
-    one complete HTTP/1.x 200 answer read strictly (wire_verdict: one
+    one complete HTTP/1.1 200 answer read strictly (wire_verdict: one
     Content-Length and exactly that many body bytes, every line a comment or
     a sample, no series twice) with a zl4_conns_accepted sample. (None, why)
     otherwise."""

@@ -16,6 +16,13 @@ set -euo pipefail
 out=$1; shift
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/../../test/wire/wire_verdict.sh"
+# A passing row of this driver (wire_verdict.py): its outcome field if not
+# `verdict`, and every other field a row and a check may carry.
+wire_shape=(--fields 'role after_held after_relief ages_by_next_tick_ms ages_ms aggregate_before_relief at_ms
+    backlog batch before_held before_relief binary boot_id bound_ms burst cause complete_ms control
+    count delta driver_sha256 exit final first free geometry kernel offered oldest_age_ms_by_listener
+    oldest_eligible_age_ms paced pid plant pressure pressure_sent rate recovery_ms relief_start_ms
+    sha256 stream tick version violations:empty waiters waiting_at_handoff window_s witness')
 scenario=${2:-} label= prev=
 for a in "$@"; do
   [ "$prev" != --label ] || label=$a
@@ -25,8 +32,8 @@ done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()
-rc=0
-raw=$("${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/credit.py" "$@" < /dev/null) || rc=$?
+rc=0 raw=$out.now
+"${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/credit.py" "$@" > "$raw" < /dev/null || rc=$?
 printf 'rc=%s %s\n' "$rc" "$*" >&2
 st=0
 wire_judge "$out" "$out.raw" "${label:-$scenario}" "$label" "$rc" "$raw" scenario="$scenario" label="$label" || st=$?
