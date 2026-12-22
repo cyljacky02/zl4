@@ -254,7 +254,7 @@ pub const Ports = struct {
     /// Give `fd`'s port back, last used at `last_ms`. The table says so before
     /// anyone can have it.
     fn free(self: *Ports, fd: sys.fd_t, last_ms: u64) void {
-        if (self.rule.table) |t| if (portOf(fd)) |port| t.used(port, last_ms);
+        if (self.rule.table) |t| if (sourceOf(fd)) |a| t.used(a, last_ms);
         sys.closeFd(fd);
     }
 
@@ -285,21 +285,24 @@ pub const Ports = struct {
     /// for what is left.
     pub fn accept(self: *Ports, fd: sys.fd_t) ?u16 {
         const t = self.rule.table orelse return 0;
-        const port = portOf(fd) orelse {
+        const source = sourceOf(fd) orelse {
             sys.closeFd(fd);
             return null;
         };
-        const left = t.restLeft(port, self.rule.after_ms);
-        if (left == 0) return port;
-        t.inUse(port); // resting here from now on
+        const left = t.restLeft(source, self.rule.after_ms);
+        if (left == 0) return source.port;
+        t.inUse(source); // resting here from now on
         quiet(fd);
         self.push(.{ .due_ms = freshMs() + left, .fd = fd, .lid = none });
         return null;
     }
 
-    /// A flow is open on `port`, which `settle` or `accept` returned.
-    pub fn use(self: *Ports, port: u16) void {
-        if (self.rule.table) |t| t.inUse(port);
+    /// A flow to `backend` is open on `port`, which `settle` or `accept`
+    /// returned.
+    pub fn use(self: *Ports, backend: sys.Addr, port: u16) void {
+        var source = backend;
+        source.port = port;
+        if (self.rule.table) |t| t.inUse(source);
     }
 
     fn push(self: *Ports, r: Resting) void {
@@ -331,8 +334,9 @@ fn heard(fd: sys.fd_t) bool {
     return any;
 }
 
-fn portOf(fd: sys.fd_t) ?u16 {
-    return (sys.localAddr(fd) catch return null).port;
+/// The source address and port of a flow's socket.
+fn sourceOf(fd: sys.fd_t) ?sys.Addr {
+    return sys.localAddr(fd) catch null;
 }
 
 // ---------------------------------------------------------------------------
@@ -343,8 +347,9 @@ const SO_NETNS_COOKIE = 71; // Linux 5.14, asm-generic/socket.h
 const TMPFS_MAGIC = 0x01021994; // linux/magic.h
 
 /// When each UDP source port of this network namespace was last used by a
-/// run of this user, in shared memory. One table for IPv4 and IPv6: by
-/// default a port used for one is taken for the other too.
+/// run of this user, in shared memory. One port number is two ports, IPv4's
+/// and IPv6's: with `net.ipv6.bindv6only` 1 the kernel has two sockets on it at
+/// a time, and no datagram for one reaches the other.
 pub const Table = extern struct {
     magic: u64,
     /// The namespace, by the number the kernel gives no other until it
@@ -354,7 +359,7 @@ pub const Table = extern struct {
     /// Uses before this are unknown (`bootNs`).
     unknown_until: u64,
     _: [4096 - 64]u8,
-    ports: [65536]Stamp,
+    ports: [2][65536]Stamp,
 
     /// 0: never used. `in_use`: by a flow, or resting after one, of a run that
     /// lives or did. Otherwise the last use (`bootNs`), rested since or not:
@@ -371,23 +376,30 @@ pub const Table = extern struct {
         return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
     }
 
-    fn inUse(t: *Table, port: u16) void {
-        t.ports[port].store(in_use, .release);
+    /// The entry of the port of `source`: IPv4's where that is what its
+    /// datagrams are, from an IPv6 socket to a mapped address as well.
+    fn at(t: *Table, source: sys.Addr) *Stamp {
+        const as_v4 = source.isV4() or source.mappedV4() != null;
+        return &t.ports[@intFromBool(!as_v4)][source.port];
     }
 
-    /// `port` was last used at `last_ms` on the workers' millisecond clock.
-    fn used(t: *Table, port: u16, last_ms: u64) void {
+    fn inUse(t: *Table, source: sys.Addr) void {
+        t.at(source).store(in_use, .release);
+    }
+
+    /// The port was last used at `last_ms` on the workers' millisecond clock.
+    fn used(t: *Table, source: sys.Addr, last_ms: u64) void {
         // The clocks in this order: a thread held up between them writes a
         // later use, not an earlier one.
         const ago = sys.nowNs() -| last_ms * std.time.ns_per_ms;
-        t.ports[port].store(bootNs() -| ago, .release);
+        t.at(source).store(bootNs() -| ago, .release);
     }
 
-    /// How long `port`, which the kernel has just given to this run, must
+    /// How long the port, which the kernel has just given to this run, must
     /// still rest. One marked in use has lost its user: found now, it rests
     /// from now.
-    fn restLeft(t: *const Table, port: u16, after_ms: u32) u64 {
-        const was = t.ports[port].load(.acquire);
+    fn restLeft(t: *Table, source: sys.Addr, after_ms: u32) u64 {
+        const was = t.at(source).load(.acquire);
         if (was == 0) return 0;
         if (was == in_use) return after_ms;
         return left(was, after_ms);
@@ -493,7 +505,7 @@ pub const Table = extern struct {
         // name.
         const broken = !fresh and t.magic == 0;
         t.magic = 0;
-        for (&t.ports) |*p| p.store(0, .monotonic);
+        for (&t.ports) |*f| for (f) |*p| p.store(0, .monotonic);
         t.netns = cookie;
         t.boot = boot;
         t.unknown_until = if (broken) bootNs() else 0;
@@ -526,6 +538,15 @@ pub const Table = extern struct {
 // ---------------------------------------------------------------------------
 
 const testing = std.testing;
+
+fn portOf(fd: sys.fd_t) ?u16 {
+    return (sourceOf(fd) orelse return null).port;
+}
+
+/// An IPv4 source port.
+fn four(port: u16) sys.Addr {
+    return .{ .family = sys.Addr.AF_INET, .port = port };
+}
 
 /// A backend on loopback and flow sockets connected to it.
 const Lab = struct {
@@ -665,8 +686,8 @@ test "a run turns down the ports an earlier one used too recently or never gave 
         var run = Ports{};
         try run.init(&rule);
         defer run.deinit();
-        run.use(young);
-        run.use(lost);
+        run.use(lab.addr, young);
+        run.use(lab.addr, lost);
         const now = sys.nowMs();
         try testing.expect(run.keep(ended, 0, now, now));
         sys.closeFd(killed);
@@ -695,13 +716,13 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     // Rested, both are free, and the table still says when they were used.
     try testing.expectEqual(Ports.Turn.idle, next.turn(sys.nowMs() + 58_000));
     for ([_]u16{ young, lost }) |_| try testing.expectEqual(@as(u16, Ports.none), next.turn(sys.nowMs() + 61_000).freed.lid);
-    for ([_]u16{ young, lost }) |port| try testing.expect(t.restLeft(port, 60_000) > 50_000);
-    t.used(young, sys.nowMs() - 1_000);
-    try testing.expectEqual(@as(u64, 0), t.restLeft(young, 500));
+    for ([_]u16{ young, lost }) |port| try testing.expect(t.restLeft(four(port), 60_000) > 50_000);
+    t.used(four(young), sys.nowMs() - 1_000);
+    try testing.expectEqual(@as(u64, 0), t.restLeft(four(young), 500));
 
     // Every port too young: a flow is turned away after a bounded search,
     // with no socket, and what it was offered rests.
-    for (&t.ports) |*p| p.store(Table.bootNs(), .monotonic);
+    for (&t.ports[0]) |*p| p.store(Table.bootNs(), .monotonic);
     var fd = try lab.flow();
     try testing.expectEqual(@as(?u16, null), next.settle(&fd, lab.addr, .{}));
     try testing.expectEqual(@as(sys.fd_t, -1), fd);
@@ -723,18 +744,18 @@ test "a port rests as long for the next run, whether this one ends in order or n
     for (&ports) |*port| {
         const fd = try lab.flow();
         port.* = portOf(fd).?;
-        run.use(port.*);
+        run.use(lab.addr, port.*);
         const now = sys.nowMs();
         try testing.expect(run.keep(fd, 0, now - 9_000, now));
     }
     try lab.late(ports[1], "late");
     // Killed now, the run could not have said so: both rest from discovery.
-    for (ports) |port| try testing.expectEqual(@as(u64, 10_000), t.restLeft(port, 10_000));
+    for (ports) |port| try testing.expectEqual(@as(u64, 10_000), t.restLeft(four(port), 10_000));
     // Ended in order, it looks again.
     run.deinit();
-    const quiet_left = t.restLeft(ports[0], 10_000);
+    const quiet_left = t.restLeft(four(ports[0]), 10_000);
     try testing.expect(quiet_left > 0 and quiet_left <= 1_000 + slack_ms);
-    try testing.expect(t.restLeft(ports[1], 10_000) > 9_000);
+    try testing.expect(t.restLeft(four(ports[1]), 10_000) > 9_000);
 }
 
 test "a port that has rested is this run's to use at once, and still young to a run with a longer distance" {
@@ -752,12 +773,54 @@ test "a port that has rested is this run's to use at once, and still young to a 
     for (0..50) |_| {
         const fd = try lab.flow();
         const port = portOf(fd).?;
-        run.use(port);
+        run.use(lab.addr, port);
         const now = sys.nowMs();
         if (run.keep(fd, 0, now, now)) while (run.turn(sys.nowMs()) == .idle) {};
-        try testing.expectEqual(@as(u64, 0), t.restLeft(port, rule.after_ms));
-        try testing.expect(t.restLeft(port, 60_000) > 59_000);
+        try testing.expectEqual(@as(u64, 0), t.restLeft(four(port), rule.after_ms));
+        try testing.expect(t.restLeft(four(port), 60_000) > 59_000);
     }
+}
+
+test "one port number used over IPv4 and over IPv6 is two ports: neither's rest says anything of the other's" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const six = try sys.socket(sys.Addr.AF_INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(six);
+    sys.bind(six, try sys.Addr.parse("[::1]:0")) catch return error.SkipZigTest; // no IPv6 here
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const rule = Rule{ .after_ms = 60_000, .table = Table.adopt(file, "t", 7, boot_a, true).table.? };
+    var ports = Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    // A flow over IPv4 is open on the port.
+    const open = try lab.flow();
+    defer sys.closeFd(open);
+    const port = portOf(open).?;
+    ports.use(lab.addr, port);
+    // With net.ipv6.bindv6only 1 the kernel gives an IPv6 flow the same one.
+    const fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET6, .{});
+    try sys.setOpt(fd, linux.IPPROTO.IPV6, linux.IPV6.V6ONLY, 1);
+    try sys.bind(fd, .{ .family = sys.Addr.AF_INET6, .port = port });
+    const backend = try sys.localAddr(six);
+    try sys.connectDatagram(fd, backend);
+    try testing.expectEqual(@as(?u16, port), ports.accept(fd));
+    // It ends, long silent; the other is still in use.
+    ports.use(backend, port);
+    const now = sys.nowMs();
+    try testing.expect(!ports.keep(fd, 0, now - 61_000, now));
+    try testing.expectEqual(@as(u64, 60_000), rule.table.?.restLeft(four(port), 60_000));
+    // An IPv6 socket to an IPv4-mapped backend sends and receives IPv4.
+    var mapped = try sys.Addr.parse("[::ffff:127.0.0.1]:0");
+    mapped.port = lab.addr.port;
+    const sent = try sys.makeDatagramUpstream(sys.Addr.AF_INET6, .{});
+    try sys.connectDatagram(sent, mapped);
+    const its = portOf(sent).?;
+    ports.use(mapped, its);
+    try testing.expectEqual(@as(u64, 60_000), rule.table.?.restLeft(four(its), 60_000));
+    try testing.expect(!ports.keep(sent, 0, now - 61_000, now));
+    try testing.expectEqual(@as(u64, 0), rule.table.?.restLeft(four(its), 60_000));
 }
 
 test "a table is trusted only as this version wrote it for this namespace; otherwise it is started afresh, or the run waits" {
@@ -765,13 +828,13 @@ test "a table is trusted only as this version wrote it for this namespace; other
     const file = try unnamed();
     defer sys.closeFd(file);
     const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
-    t.inUse(5);
+    t.inUse(four(5));
     // Another namespace, or boot, that got the same name: nothing is known
     // against its ports.
-    try testing.expectEqual(@as(u32, 0), Table.adopt(file, "t", 8, boot_a, false).table.?.ports[5].load(.monotonic));
-    t.inUse(5);
+    try testing.expectEqual(@as(u32, 0), Table.adopt(file, "t", 8, boot_a, false).table.?.ports[0][5].load(.monotonic));
+    t.inUse(four(5));
     try testing.expectEqual(@as(?[]const u8, null), Table.adopt(file, "t", 8, @splat('b'), false).why);
-    try testing.expectEqual(@as(u32, 0), t.ports[5].load(.monotonic));
+    try testing.expectEqual(@as(u32, 0), t.ports[0][5].load(.monotonic));
     // A run that died making the file: known from now on, and the next start
     // waits for what is left of that.
     t.magic = 0;
@@ -821,8 +884,8 @@ test "runs side by side share one table, and a file that is empty or half writte
     // The first run lives, and holds its table, when the second starts.
     const b = Table.open(dir, &names[1]);
     try testing.expectEqual(@as(?[]const u8, null), b.why);
-    a.table.?.inUse(5);
-    try testing.expectEqual(@as(u64, 60_000), b.table.?.restLeft(5, 60_000));
+    a.table.?.inUse(four(5));
+    try testing.expectEqual(@as(u64, 60_000), b.table.?.restLeft(four(5), 60_000));
     // A run made the file and got no further, for want of memory, say. It
     // went on without a table, and what it used is written nowhere.
     var file: [config.max_reuse_dir + 64]u8 = undefined;

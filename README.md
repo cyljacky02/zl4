@@ -407,9 +407,9 @@ upstream kernel option) are read when a worker opens an upstream socket
 and written the first time a deviation is met. The stop's deadline
 (`src/stop_deadline.zig`, #191) is one word, the time the stop was first
 asked for, written once by whichever thread sees the request first. The last
-use of each UDP source port (`src/reuse.zig`, #187) is one word a port in
-shared memory, written by the worker whose flow opens or ends on it and by no
-other: the kernel gives a port to one socket at a time.
+use of each UDP source port (`src/reuse.zig`, #187) is one word a port, IPv4's
+and IPv6's apart, in shared memory, written by the worker that holds the port
+and by no other: the kernel gives it to one socket of a family at a time.
 
 Besides the shared state above, the process-wide structure the data path
 touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
@@ -648,7 +648,7 @@ ended because it was idle that long gives its port back at once.
 * A resting port is no session: it is not in `zl4_udp_sessions_*`, holds no
   slot and no flow credit, and neither a drain nor a stop waits for it.
 * The next run keeps the rule. The last use of each port is kept in shared
-  memory, a file of 530 kB named after the user and the network namespace in
+  memory, a file of 1 MB named after the user and the network namespace in
   `udp_reuse_dir` (`/dev/shm`; any directory on tmpfs), which survives the
   process however it ends. The next run serves new flows at once and turns
   down only the ports still too young. An orderly end looks at each resting
