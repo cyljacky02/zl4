@@ -1088,11 +1088,17 @@ errno:
   socketpair (never the listener or its queue, and counted nowhere): the
   same wait, request read and answer writes a scrape uses must read back
   the whole test request and deliver the whole test answer within the
-  client bound, or the start is refused naming the call and errno, or the
-  bytes read. It proves those calls work in this process, not TCP: an
-  accept, or a refusal specific to TCP sockets, is first met by a real
-  scrape, and a failure after activation is logged once and outlived, not
-  a refusal;
+  client bound, or the start is refused naming the call, its errno and the
+  bytes it moved. Then the listener itself: one poll of it and one
+  `accept4` with the flags a scrape's accept uses. Nothing queued (EAGAIN)
+  shows the accept works; a client already queued, one that connected
+  while the run was staged, is kept and answered once the run serves. An
+  accept refused (by a seccomp profile, say) refuses the start, and so
+  does one that meets a shortage (EMFILE, ENFILE, ENOBUFS, ENOMEM), said
+  as a shortage: an accept that did not work is not verified. These prove
+  the calls work when the start asks them, not on a TCP client's socket
+  and not later: a refusal first met by a real scrape after activation is
+  logged once and outlived, not a refusal;
 - `health`: the checker's memory, had before any worker is staged, and its
   thread;
 - the stats endpoint's thread;
