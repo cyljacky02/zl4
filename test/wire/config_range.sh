@@ -18,6 +18,7 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver="$here/config_range.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -26,7 +27,7 @@ mkdir "$out"
   cat /proc/sys/kernel/random/boot_id
   python3 --version
   setpriv --version
-  sha256sum "$bin" "$driver" "$here/config_range.sh"
+  sha256sum "$bin" "$driver" "$here/config_range.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
@@ -46,13 +47,10 @@ for c in "${cases[@]}"; do
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         env ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
     ' _ "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
-  printf '%s\n' "$raw" > "$out/raw-$c.out"
-  # Exactly one JSON row for this case, and a pass only with driver status 0.
-  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
-n=$(wc -l < "$out/rows.jsonl")
-[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail

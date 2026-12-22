@@ -459,31 +459,7 @@ def run_case(binary, case):
     return row
 
 
-def validate(raw, case, label, rc):
-    """The runner's judgement of one invocation: exactly one JSON row for
-    `case`, and a pass only with driver status 0."""
-    rc, lines = int(rc), raw.splitlines()
-
-    def bad(why):
-        return dict(case=case, label=label, verdict='error', error=why, driver_rc=rc, lines=len(lines))
-    if len(lines) != 1:
-        return bad(f'{len(lines)} output lines, want exactly 1 row (watchdog, crash or extra output)')
-    try:
-        r = json.loads(lines[0])
-    except ValueError:
-        return bad('invalid JSON row')
-    if not isinstance(r, dict) or r.get('case') != case or r.get('verdict') not in ('pass', 'fail', 'error'):
-        return bad('the row is not this case, or has no verdict')
-    if (r['verdict'] == 'pass') != (rc == 0):
-        r.update(verdict='error', error=f"driver status {rc} contradicts verdict {r['verdict']}")
-    r['driver_rc'] = rc
-    return r
-
-
 def main():
-    if sys.argv[1:2] == ['--validate']:
-        print(json.dumps(validate(sys.stdin.read(), *sys.argv[2:5]), sort_keys=True))
-        return 0
     ap = argparse.ArgumentParser()
     ap.add_argument('--bin')
     ap.add_argument('--case', choices=CASES)

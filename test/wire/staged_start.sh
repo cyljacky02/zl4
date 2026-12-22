@@ -17,6 +17,7 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver="$here/staged_start.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -26,7 +27,7 @@ mkdir "$out"
   python3 --version
   strace -V | head -1
   setpriv --version
-  sha256sum "$bin" "$driver" "$here/staged_start.sh"
+  sha256sum "$bin" "$driver" "$here/staged_start.sh" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
@@ -38,18 +39,19 @@ fail=0
 for c in "${cases[@]}"; do
   locked=(flock -x -w 1200 "$lock")
   [ "$lock" != none ] || locked=()
-  row=$("${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
+  rc=0
+  raw=$("${locked[@]}" sudo -n timeout --kill-after=5 150s unshare -n bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
       keep=$1; shift
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         env KEEP_DIR="$keep" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
-    ' _ "$(realpath "$out")" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || true
-  # A watchdog kill or a crashed driver leaves no row: that is an error row.
-  [ -n "$row" ] || row="{\"case\": \"$c\", \"label\": \"$label\", \"verdict\": \"error\", \"error\": \"no row (watchdog or driver crash)\"}"
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+    ' _ "$(realpath "$out")" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail

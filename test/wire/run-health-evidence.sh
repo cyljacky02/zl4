@@ -16,8 +16,9 @@ shift 2
 scenarios=("$@")
 [[ ${#scenarios[@]} -gt 0 ]] || scenarios=(evidence:ABC evidence:CBA descriptors:AB sendres:AB)
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
-{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
+{ uname -a; cat /proc/sys/kernel/random/boot_id; sha256sum "$exe" "$here/health_evidence.py" "$0" "$here/wire_verdict.py" "$here/wire_verdict.sh"; "$exe" --version 2>&1 | head -1; } > "$out/identity.txt"
 # A caller already holding the guest lock can disable the nested acquisition.
 locked=(flock -x -w 1200 "$lock")
 [[ $lock != none ]] || locked=()
@@ -25,7 +26,8 @@ status=0
 for s in "${scenarios[@]}"; do
   name=${s%%:*} order=${s#*:}
   row="$out/$name-$order.json"
-  if "${locked[@]}" sudo -n timeout --kill-after=5 90s unshare -n bash -ec '
+  rc=0
+  "${locked[@]}" sudo -n timeout --kill-after=5 90s unshare -n bash -ec '
       export ISOLATED_NET=$(readlink /proc/self/ns/net)
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
@@ -33,10 +35,13 @@ for s in "${scenarios[@]}"; do
       cd "$1"
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         env RUN_DIR="$5" ISOLATED_NET="$ISOLATED_NET" python3 -IuB health_evidence.py "$2" "$3" "$4"
-    ' _ "$here" "$name" "$exe" "$order" "$out" > "$row" 2> "$out/$name-$order.err"; then
+    ' _ "$here" "$name" "$exe" "$order" "$out" > "$row" 2> "$out/$name-$order.err" || rc=$?
+  # The shared judgement (wire_verdict.py) of the row the driver wrote: one
+  # row for this scenario and order, explicit checks all ok, driver status 0.
+  if wire_judge "$out/rows.jsonl" "" "$name-$order" "" "$rc" "$(cat "$row")" scenario="$name" order="$order"; then
     echo "PASS $name $order"
   else
-    echo "FAIL $name $order (exit $?)"; status=1
+    echo "FAIL $name $order (exit $rc)"; status=1
   fi
 done
 exit $status

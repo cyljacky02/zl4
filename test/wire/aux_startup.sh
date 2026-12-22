@@ -24,6 +24,7 @@ out=$2
 label=${3:-}
 shift 3 || shift $#
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wire_verdict.sh"
 driver=$(realpath "${DRIVER:-$here/aux_startup.py}")
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -33,7 +34,7 @@ mkdir "$out"
   python3 --version
   strace -V | head -1
   setpriv --version
-  sha256sum "$bin" "$driver" "$here/aux_startup.py" "$here/aux_startup.sh" "$here/plan_wire.py"
+  sha256sum "$bin" "$driver" "$here/aux_startup.py" "$here/aux_startup.sh" "$here/plan_wire.py" "$here/wire_verdict.py" "$here/wire_verdict.sh"
   "$bin" -V
 } > "$out/identity.txt"
 cases=("$@")
@@ -58,16 +59,10 @@ for c in "${cases[@]}"; do
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs "${caps[@]}" \
         env KEEP_DIR="$keep" ISOLATED_NET="$ISOLATED_NET" python3 -IuB "$@"
     ' _ "$(realpath "$out")" "${#caps[@]}" "${caps[@]}" "$driver" --bin "$bin" --case "$c" --label "$label" 2>> "$out/stderr.log") || rc=$?
-  printf '%s\n' "$raw" > "$out/raw-$c.out"
-  # Exactly one JSON object for this case, and a passing verdict only with
-  # driver status 0. Anything else (no row, extra lines, invalid JSON, the
-  # wrong case, a status that contradicts the row) is an error row.
-  row=$(printf '%s' "$raw" | python3 -IB "$driver" --validate "$c" "$label" "$rc")
-  printf '%s\n' "$row" >> "$out/rows.jsonl"
-  printf '%s\n' "$row" | python3 -IB "$driver" --summary
-  case $row in *'"verdict": "pass"'*) ;; *) fail=1 ;; esac
+  # One judgement for every runner (wire_verdict.py): no row, extra output,
+  # invalid JSON, another case, missing or failed checks, or a status that
+  # contradicts the row is never a pass.
+  wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
-# The rows file itself: one valid row per requested case, in order.
-n=$(wc -l < "$out/rows.jsonl")
-[ "$n" -eq ${#cases[@]} ] || { echo "rows.jsonl has $n rows for ${#cases[@]} cases" >&2; fail=1; }
+wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1
 exit $fail
