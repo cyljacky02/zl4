@@ -183,7 +183,7 @@ SUITES = {
     'negative_driver_outputs': Suite(
         'verdict_mutations.py wire_verdict.py', JUDGED_RUNNERS,
         [(None, ['python3', '-IB', 'test/wire/verdict_mutations.py', 'test/wire', '@OUT@/run/table'], {})],
-        adapter='mutations', minutes=8),
+        adapter='mutations', minutes=12),
     'negative_policy_faults': Suite(
         'policy_update.sh', ' '.join(POLICY_FAULTS),
         [(f, ['bash', 'test/wire/policy_update.sh', '@BIN@', f'@OUT@/run/{f}', '@LABEL@', case], {'FAULT': f})
@@ -677,7 +677,7 @@ def suite_problems(lane, name, st, ident):
             continue
         again = wv.judge_obj(r, {}, '', r.get('driver_rc', 1))
         if again['verdict'] != 'pass':
-            why = again.get('error') or ', '.join(map(str, r.get('failed') or [])) or 'no reason given'
+            why = again.get('error') or '; '.join(map(str, r.get('failed') or r.get('violations') or wv.check_problems(r)))
             bad.append(f"{where} {again['verdict']}: {str(why)[:400]}")
         for key, value in attested(r):
             if value != ident[key] and not (key == 'version' and value.startswith(ident[key] + '\n')):

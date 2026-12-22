@@ -74,6 +74,12 @@ kernels no longer passes; the gate still accounts for its evidence and
 reports each problem. The seven named peer cases and controls are not the
 full #193 qualification matrix.
 
+`test.yml` can also run every Process / Wire suite of `test/wire` on x86_64
+and both pinned kernels, when a standalone dispatch asks for it
+(`-f process_wire=true`, `.github/process_wire.py`). That is correctness
+evidence for a branch. It builds its own binary, which names the full commit
+id, and neither makes nor reads anything this workflow ships or checks.
+
 The archive holds `zl4`, `LICENSE` (Apache-2.0), `zl4.conf.example`,
 `README.md` and the notes. `zl4` is a static x86_64-linux
 executable for the baseline x86_64 CPU, built with every build option at its
