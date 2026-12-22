@@ -620,7 +620,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
 /// few hundred kilobytes. Bulk data fills its buffers better than a quarter
 /// and meets the bound in bytes first, as before.
 fn buffersHigh(w: *const Worker, lc: *const @import("config.zig").Listener) u32 {
-    return @max(2, 4 * (lc.recv_high / w.br.bsize));
+    return @max(8, 4 * (lc.recv_high / w.br.bsize)); // config: at least two buffers of bytes
 }
 
 fn pauseRecv(w: *Worker, ci: u32, dir: u1) void {
