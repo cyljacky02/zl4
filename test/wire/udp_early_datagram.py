@@ -273,7 +273,9 @@ def stranger_case(a, row, check):
     strays = replies = other = asked = opened = 0
     due = set()
     end = now() + 45  # the flood takes the guest's CPU: some flows a second
-    while now() < end and asked < 1500:
+    # It gets in on a few flows of a hundred. Where it has not by then, the
+    # case has seen nothing yet and goes on for as long as its watchdog leaves.
+    while asked < 1500 and (now() < end or now() < end + 25 and not down(scrape(), 'rejected').get('early')):
         asked += 1
         c.sendto(b'q%d' % asked, VIP)
         try:
