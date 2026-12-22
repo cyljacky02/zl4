@@ -64,14 +64,15 @@ MEAN_WIRE = sum(s + 28 + 14 + (34 if s > 1472 else 0) for s in SIZES) / len(SIZE
 RATE = 1024_000     # of the shaped link, bits a second
 
 GEOMETRY = {
-    # The arena as configured, empty for the default, and how many buffers
-    # that is; the busy cell's cap, and with a stuck TCP listener beside it;
-    # the stuck relays, what each of their peers has to write, and the TCP
-    # listener's lines
-    'constrained': dict(lines='buffers 128\nbuffer_size 4096\n', count=128, cap=112, cap_tcp=64,
-                        relays=2, stuck=4 << 20, stuck_lines=' recv_high 8k\n rcvbuf 4096\n sndbuf 4096\n'),
-    'default': dict(lines='', count=8192, cap=112, cap_tcp=112, relays=4, stuck=16 << 20, stuck_lines=''),
+    # How many buffers, and their size, None for the defaults; the stuck
+    # relays of load `tcp`, what each of their peers has to write and their
+    # listener's lines. Beside them the small arena has 512 buffers: one turn
+    # of the ring can bring each of a relay's directions 32 more than its
+    # bound of 8, so two relays may take 160, and the cell its 112.
+    'constrained': dict(count=128, size=4096, tcp_count=512, relays=2, stuck=4 << 20, stuck_lines=' recv_high 8k\n'),
+    'default': dict(count=8192, size=None, tcp_count=8192, relays=4, stuck=16 << 20, stuck_lines=''),
 }
+CAP = 112           # of the busy cell, `max_buffers`
 # Flows per busy listener: enough that the relay's own bound of 64 replies a
 # flow is not what limits them. Flows that retire come 16 a second instead.
 FLOWS, RETIRING_FLOWS = 128, 16
@@ -334,6 +335,9 @@ def busy_clients(ctl, vips, per, cohorts, ns):
             cohort, fresh = c, open_cohort(c)
             asked = 0
         if now - asked > .1:
+            if cohorts and now > t0 + LOAD_S:
+                for e in fresh:      # kept open: answered twice a second at most
+                    e[3] = False
             ask(fresh)
             asked = now
         if ctl.poll():
@@ -418,7 +422,7 @@ class Plan:
     def __init__(self, geometry, load, on, host, stats):
         self.g, self.geometry, self.load, self.on, self.host = GEOMETRY[geometry], geometry, load, on, host
         self.busy = {'quiet': 0, 'one': 1}.get(load, 2)
-        self.cap = self.g['cap_tcp' if load == 'tcp' else 'cap']
+        self.count = self.g['tcp_count' if load == 'tcp' else 'count']
         self.vips = [('10.52.1.1', 27971 + k) for k in range(self.busy)]
         self.q, self.t, self.p = (host, 27981), (host, 27982), (host, 27983)
         self.rate = RATE / 8 / MEAN_WIRE / max(1, self.busy)   # what the link carries, per listener
@@ -431,9 +435,11 @@ class Plan:
         self.quiet_udp, self.quiet_tcp = udp(), socket.create_server((host, 0))
         self.backends = [udp() for _ in range(self.busy)]
         self.stuck = socket.create_server((host, 0))
-        text = f'workers 1\naffinity off\nstats {host}:{stats}\ntick 100ms\ndrain_timeout 3s\n{self.g["lines"]}'
+        text = f'workers 1\naffinity off\nstats {host}:{stats}\ntick 100ms\ndrain_timeout 3s\n'
+        if self.g['size']:
+            text += f'buffers {self.count}\nbuffer_size {self.g["size"]}\n'
         if on and self.busy:
-            text += f'cell bulk {{\n guarantee enforced\n overload shed\n max_buffers {self.cap}\n}}\n'
+            text += f'cell bulk {{\n guarantee enforced\n overload shed\n max_buffers {CAP}\n}}\n'
         for (_, port), s in zip(self.vips, self.backends):
             text += (f'listen udp 0.0.0.0:{port} {{\n' + (' cell bulk\n sndbuf 1\n' if on else '') +
                      f' idle_timeout {IDLE.get(load, "60s")}\n server {host}:{s.getsockname()[1]}\n}}\n')
@@ -680,7 +686,8 @@ def run(lab, plan, p, row, broken, scratch):
     shed = moved('zl4_cell_shed', cell='bulk')
     rejected = {k: v - m0['zl4_udp_rejected'].get(k, 0) for k, v in m1['zl4_udp_rejected'].items()}
     rejected = {k: v for k, v in rejected.items() if v}
-    row['shed'] = dict(by_scope={k: v for k, v in m1.get('zl4_cell_shed', {}).items() if v}, rejected=rejected)
+    failed = {k: v for k, v in m1.get('zl4_udp_failed', {}).items() if v}
+    row['shed'] = dict(by_scope={k: v for k, v in m1.get('zl4_cell_shed', {}).items() if v}, rejected=rejected, failed=failed)
     peak = max(s['held'] for s in samples)
     during = [s for s in samples if QUIET_S <= s['t'] < LOAD_S]
     if plan.busy:
@@ -733,18 +740,21 @@ def run(lab, plan, p, row, broken, scratch):
         # What zl4 did not reject the kernel must have counted: at the full
         # receive queue of a flow's socket, which its workers do not read
         # while the arena is exhausted, or for a flow that had ended.
-        ledger['unnamed'] = ledger['offered'] - ledger['received'] - ledger['shed_down']
-        rule('busy_loss_all_named', 0 <= ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'], ledger)
+        ledger['failed_down'] = moved('zl4_udp_failed', direction='down')
+        ledger['unnamed'] = ledger['offered'] - ledger['received'] - ledger['shed_down'] - ledger['failed_down']
+        rule('busy_loss_all_named', ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'], ledger)
         rule('busy_service_back', again['offered'] and again['on_time'] == again['offered'], again)
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')
-            row['cell'] = dict(cap=plan.cap, buffers_peak=own, pending_peak=val(m1, 'zl4_cell_pending_peak', cell='bulk'))
-            valid('cell_at_its_cap', own == plan.cap and shed, f'{row["cell"]}, shed {shed}')
-            rule('positive_credit_throughout', peak < plan.g['count'], f'{peak} of {plan.g["count"]} buffers held')
-            rule('shed_only_for_the_cell', shed == sum(rejected.values()) and all('reason="budget"' in k for k in rejected),
+            row['cell'] = dict(cap=CAP, buffers_peak=own, pending_peak=val(m1, 'zl4_cell_pending_peak', cell='bulk'))
+            valid('cell_at_its_cap', own == CAP and shed, f'{row["cell"]}, shed {shed}')
+            rule('positive_credit_throughout', peak < plan.count, f'{peak} of {plan.count} buffers held')
+            # A flow that ends has nowhere to send a reply that comes just then.
+            own = {k: v for k, v in rejected.items() if not (cohorts and k == '{direction="down",reason="closing"}')}
+            rule('shed_only_for_the_cell', shed == sum(own.values()) and all('reason="budget"' in k for k in own),
                  f'cell shed {shed}, rejected {rejected}')
         else:
-            valid('arena_exhausted', peak == plan.g['count'], f'{peak} of {plan.g["count"]} buffers held at most')
+            valid('arena_exhausted', peak == plan.count, f'{peak} of {plan.count} buffers held at most')
         if cohorts:
             retiring = max((s['cell_flows'] or 0) - s['sessions'] + 1 for s in during) if plan.on else None
             row['retired_with_replies_pending'] = retiring

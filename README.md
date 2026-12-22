@@ -289,6 +289,9 @@ listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
   `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
   waits beyond it waits in relay buffers, under the cap. The kernel's queue
   is not charged to any budget: count it with the arena.
+- **Every reply that waits also costs a kernel thread** on a listener bound to
+  `0.0.0.0` or `[::]` (see "UDP"). An empty reply waits without a buffer:
+  where servers send them, add `max_pending`.
 - **Size the cap by time, not by memory.** 112 datagrams of 1,200 bytes are
   about a second of a 1 Mbit/s path. A larger cap delivers more datagrams
   late, not more in time.
@@ -319,9 +322,9 @@ laboratory guests. It is not a deadline on your hardware.
   Give clients that need isolation a listener of their own, in another cell.
 - **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
   Each direction of a relay is bounded by `recv_high`, and by four times the
-  buffers that many bytes fill, plus what its socket's receive buffer held
-  when the bound was met. Size `recv_high`, `rcvbuf` and the number of relays
-  to leave the others their buffers.
+  buffers that many bytes fill, but one turn of the ring can bring it 32
+  buffers more before it stops. Size the arena for that many for each
+  direction of the relays you expect to stall.
 - **Isolation of CPU time.** Listeners of one worker share its thread. Offers
   that saturate a worker slow every listener on it.
 

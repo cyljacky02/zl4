@@ -32,21 +32,23 @@ which cannot be in an enforced cell; isolation of a worker's CPU time.
 `cell_sustain` of `.github/process_wire.py`. One worker, so every service
 shares it. One row is a geometry and a load:
 
-| Geometry | Arena | Shaped path | Busy cell | Flows per busy listener |
-| --- | --- | --- | --- | --- |
-| `constrained` | 128 x 4 KiB | 1,024 kbit/s | `max_buffers 112` | 8 |
-| `default` | 8,192 x 32 KiB | 65,536 kbit/s | `max_buffers 7168` | 128 |
+| Geometry | Arena |
+| --- | --- |
+| `constrained` | 128 x 4 KiB; beside stuck TCP relays 512 x 4 KiB |
+| `default` | the defaults, 8,192 x 32 KiB |
 
-The cap is 7/8 of the arena in both, about a second of the path. The busy
-listeners have `sndbuf 1`.
+Everything else is the same in both. The busy cell has `max_buffers 112`,
+#184's `D`, and its listeners `sndbuf 1`. The busy flows' clients are behind
+one path shaped to 1,024 kbit/s, of which 112 datagrams are about a second.
+Each busy listener has 128 flows.
 
 | Load | What is added to the quiet services |
 | --- | --- |
 | `quiet` | nothing: the quiet control |
 | `one` | one busy UDP listener |
 | `two` | two |
-| `retired` | two, whose flows are silent after one second and end (`idle_timeout 250ms`) with replies still pending; new flows follow |
-| `tcp` | two, and the reverse pressure: a TCP listener with 4 relays whose clients and servers both write all they have and read nothing until the relief. The cell's cap is 64 (`constrained`) or 6,144 (`default`) here, to leave room for what `recv_high` lets those relays hold |
+| `retired` | two, whose flows are silent after one second and end (`idle_timeout 250ms`) with replies still pending; 16 new ones a second and listener follow |
+| `tcp` | two, and the reverse pressure: a TCP listener with 4 relays (`constrained`: 2, `recv_high 8k`) whose clients and servers both write all they have, 16 MiB (4 MiB) each, and read nothing until the relief. zl4 does not isolate from TCP: the arena is sized for what those relays can hold, 40 buffers a direction in the small one |
 | `two-off` | the negative control: the offers of `two` without the profile, no cell and the default send buffer |
 
 - **Credit.** With the profile the arena must never be exhausted (positive
@@ -54,13 +56,13 @@ listeners have `sndbuf 1`.
   for recovery, backlog and TCP bytes hold there all the same: no waiter may
   be stranded.
 - **Offers.** Open loop: by the clock, whatever was answered. From t0, 2 s of
-  quiet offers alone, then steps of 4 s at one, two and four times what the
+  quiet offers alone, then steps of 4 s at one, four and 32 times what the
   path carries, then the relief: the offers stop and the shaping is lifted.
   The quiet offers go on for 4 s more. From 2 s after the relief every open
   busy flow is answered again for 1 s. `two` and `two-off` are offered the
   same schedule of datagrams.
 - **Plateau.** The last step must be past it: it carries at most 1.10 times
-  the bytes of the step before, though it is offered twice as many.
+  the bytes of the step before, though it is offered eight times as many.
 - **Quiet services.** One UDP message and one message on an established TCP
   relay every 10 ms each (1,200 of each under load), of 8 to 1,472 and 16 or
   1,000 bytes. A late answer is one after 50 ms, counted from the send. The
@@ -101,8 +103,9 @@ as missing. A row is **never** invalid for a quiet message that came late.
 ## Verdict
 
 - A row with the profile **passes** if every bound above holds, every busy
-  datagram offered is received whole or lost under a name (a zl4 rejection by
-  reason, or a kernel counter), and the counters that must stay 0 do.
+  datagram offered is received whole or lost under a name (a zl4 rejection or
+  failed send by reason, or a kernel counter), and the counters that must stay
+  0 do.
 - A `two-off` row must be valid and **fail the quiet bound**, and only that.
   If it holds the quiet bound, the load proves nothing and the criterion is
   not met.
@@ -116,7 +119,8 @@ For each row, without a limit: the quiet services' on-time share, median and
 oldest wait (an unanswered message counts until the row's end); useful, late
 and missing busy datagrams by listener and step; sheds by scope and kind; the
 kernel's drops; the time to quiescence; the worker's CPU time in all and per
-busy datagram offered; and the total memory: `VmHWM` and the sampled peak of
+busy datagram offered; the most threads it had, since the kernel makes one for
+each reply that waits on a wildcard listener; and the total memory: `VmHWM` and the sampled peak of
 every zl4 socket's queues, **UDP send queues included**, which no memory
 cgroup charges. Sampled every 100 ms, so not a true maximum. With and without
 the profile these are read at matched offers.
