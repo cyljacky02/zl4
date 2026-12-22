@@ -475,21 +475,30 @@ listen udp {VIP[0]}:{VIP[1]} {{
     # --- the cases ---------------------------------------------------------------------
     def asked_in_phase(self, f, token):
         """Send `token` in the case's phase of B's check, and show the phase
-        held from the request to its answer."""
+        held until A had it: `probe`, B's check still has its socket after
+        that, and B has seen no other; `gap`, its socket was gone before the
+        request, and A had it before B's next check. How long this driver's
+        own looks take on a busy guest then decides nothing."""
         b = self.backends['B']
         n = len(b.probes)
         self.wait_for("B's next check", 2, lambda: len(b.probes) > n)
         t0, _, port = b.probes[n]
-        if self.phase == 'gap':
+        gap = self.phase == 'gap'
+        if gap:
             self.pump(t0 + GAP_MS / 1000 - time.monotonic())
+            during = self.in_flight(port)
         asked = time.monotonic()
         self.send(f, token)
         self.pump(.02, lambda: self.answered(f, token))
-        during = self.in_flight(port)
-        ms = [round((t - t0) * 1000, 1) for t in (asked, time.monotonic())]
+        if not gap:
+            during = self.in_flight(port)
+        looked = time.monotonic()
+        at_a = next((t for t, data, _ in self.backends['A'].data if data == token), None)
+        later = [t for t, _, _ in b.probes[n + 1:]]
+        ms = {k: t and round((t - t0) * 1000, 1) for k, t in (('asked', asked), ('at_a', at_a), ('looked', looked))}
         self.out['phases']['ask'] = {'after_check_ms': ms, 'check_in_flight': during}
-        require(during and ms[1] < TIMEOUT_MS if self.phase == 'probe' else
-                not during and TIMEOUT_MS < ms[0] and ms[1] < INTERVAL_MS and len(b.probes) == n + 1,
+        until = (at_a or looked) if gap else looked
+        require(during != gap and not [t for t in later if t < until] and (not gap or ms['asked'] > TIMEOUT_MS),
                 f'the request missed its phase: {ms} ms after the check, in flight {during}')
 
     def probes_since(self, t0):
