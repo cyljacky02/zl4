@@ -113,6 +113,7 @@ import worker_trace  # noqa: E402  the short submissions' control
 
 # ---------------------------------------------------------------------------
 # seccomp user notification: io_uring_enter, and on request datagram sockets
+# and connects
 # ---------------------------------------------------------------------------
 
 ARCH = {
@@ -121,6 +122,7 @@ ARCH = {
 }
 NR_IO_URING_ENTER = 426
 NR_SOCKET = {'aarch64': 198, 'x86_64': 41}
+NR_CONNECT = {'aarch64': 203, 'x86_64': 42}
 SECCOMP_SET_MODE_FILTER = 1
 SECCOMP_FILTER_FLAG_NEW_LISTENER = 1 << 3
 SECCOMP_RET_ALLOW = 0x7FFF0000
@@ -139,10 +141,11 @@ IOCTL_SEND = _iowr(1, RESP_SIZE)
 libc = ctypes.CDLL(None, use_errno=True)
 
 
-def install_notify_filter(dgram_sockets=False):
+def install_notify_filter(dgram_sockets=False, connects=False):
     """In the child, before exec: io_uring_enter goes to the supervisor, and
     with `dgram_sockets` so does socket(2) for a datagram socket. A stream
-    socket (a health check's, the stats endpoint's) never does."""
+    socket (a health check's, the stats endpoint's) never does. With
+    `connects`, every connect(2) does, a check's too."""
     audit, nr_seccomp = ARCH[platform.machine()]
     more = [
         (0x15, 0, 4, NR_SOCKET[platform.machine()]),  # jeq socket ? next : allow
@@ -150,6 +153,8 @@ def install_notify_filter(dgram_sockets=False):
         (0x54, 0, 0, 0xF),  # and SOCK_TYPE_MASK
         (0x15, 0, 1, int(socket.SOCK_DGRAM)),  # jeq ? notify : allow
     ] if dgram_sockets else []
+    if connects:  # jeq connect ? notify : next
+        more.insert(0, (0x15, len(more), 0 if more else 1, NR_CONNECT[platform.machine()]))
     ins = [
         (0x20, 0, 0, 4),  # ld arch
         (0x15, 0, 3 + len(more), audit),  # jeq audit ? next : allow
@@ -372,7 +377,7 @@ def write_config(root, udp, sq, tick_ms=20, drain_ms=300):
     return path
 
 
-def launch(binary, cfg, log, notify, dgram_sockets=False):
+def launch(binary, cfg, log, notify, dgram_sockets=False, connects=False):
     """Fork, optionally install the notify filter, exec zl4. Returns (pid, fd)."""
     parent_sock, child_sock = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     out = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -383,7 +388,7 @@ def launch(binary, cfg, log, notify, dgram_sockets=False):
             os.dup2(out, 1)
             os.dup2(out, 2)
             if notify:
-                fd = install_notify_filter(dgram_sockets)
+                fd = install_notify_filter(dgram_sockets, connects)
                 socket.send_fds(child_sock, [b'n'], [fd])
                 os.close(fd)
             child_sock.close()
