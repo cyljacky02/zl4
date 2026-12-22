@@ -1417,6 +1417,96 @@ fn sessionWakesOnFlush(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 1), r.stats.buf_exhausted.get());
 }
 
+/// What a session has waiting for zl4 when its `idle_timeout` passes.
+const Waiting = enum { request, reply, nothing };
+
+// #185. While every buffer is held, zl4 reads neither the listener nor the
+// session's own socket. A client or a backend that has sent something is not
+// idle: a session ended then loses the reply, or gives the client's next
+// datagram another source port, a different client to the backend. One with
+// nothing waiting is idle, and ends when it would have without the shortage.
+test "a UDP session does not idle out while a datagram of its client waits for a buffer" {
+    try Relay.inChild(600, requestWaitsPastIdle);
+}
+
+fn requestWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .request);
+}
+
+test "a UDP session does not idle out while a reply to it waits for a buffer" {
+    try Relay.inChild(600, replyWaitsPastIdle);
+}
+
+fn replyWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .reply);
+}
+
+test "a UDP session with nothing waiting idles out on time though every buffer is held" {
+    try Relay.inChild(600, nothingWaitsPastIdle);
+}
+
+fn nothingWaitsPastIdle(r: *Relay) !void {
+    try waitsPastIdle(r, .nothing);
+}
+
+fn waitsPastIdle(r: *Relay, waiting: Waiting) !void {
+    const w = &r.w;
+    const peer = try r.open();
+
+    // Every buffer held, as replies stuck behind a slow peer would hold them:
+    // the listener's receive takes them all and ends ENOBUFS, and the
+    // session's, cancelled, finds none left. Both wait.
+    var bids: [64]u16 = undefined;
+    for (0..64) |_| try std.testing.expectEqual(@as(usize, 4), linux.write(r.client, "fill", 4));
+    if (waiting == .request) try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "waiting", 7));
+    var cqes: [128]linux.io_uring_cqe = undefined;
+    const got = try r.collect(100, &cqes);
+    try std.testing.expectEqual(@as(usize, 65), got.len);
+    for (got[0..64], &bids) |cqe, *bid| {
+        bid.* = wrk.bufferOf(cqe).?;
+        try std.testing.expect(w.br.noteConsumed(bid.*));
+        w.br.take(bid.*, 0, 0);
+    }
+    w.dispatch(got[64]);
+    const si: u32 = 0;
+    try std.testing.expect(w.cancelByUserData(recvUd(si, w.sessions.at(si).gen).pack()));
+    var cancelled: [8]linux.io_uring_cqe = undefined;
+    for (try r.collect(50, &cancelled)) |cqe| w.dispatch(cqe);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.sessions.at(si).arm.state);
+    try std.testing.expectEqual(rearm.State.short_of_buffers, w.listeners[0].arm.state);
+    if (waiting == .reply) try r.answer(&peer, "waiting");
+
+    // Ticks of 250 ms, well past idle_timeout.
+    w.dispatch(.{ .user_data = (UD{ .op = .tick }).pack(), .res = 0, .flags = 0 });
+    for (0..3) |_| _ = try r.run(500);
+    const kept: u32 = @intFromBool(waiting != .nothing);
+    try std.testing.expectEqual(kept, w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1 - kept), r.stats.timeouts.get());
+    if (waiting == .nothing) return;
+
+    // The buffers come back, and what waited passes on the same session.
+    for (bids) |bid| w.br.release(bid);
+    w.publishBuffers();
+    _ = try r.run(100);
+    var into: [64]u8 = undefined;
+    if (waiting == .reply) {
+        try std.testing.expectEqual(@as(?usize, 7), try Relay.receiveOne(r.client, 1000, &into));
+    } else {
+        var from: Relay.Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
+        try std.testing.expectEqual(@as(usize, 7), linux.recvfrom(r.backend, &into, into.len, linux.MSG.DONTWAIT, @ptrCast(&from.sa), &from.len));
+        try std.testing.expect(sys.Addr.fromSockaddr(&from.sa).eql(sys.Addr.fromSockaddr(&peer.sa)));
+    }
+    try std.testing.expectEqualStrings("waiting", into[0..7]);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.udp_sessions_opened.get());
+
+    // The clock runs from there again.
+    _ = try r.run(300);
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    for (0..2) |_| _ = try r.run(500);
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1), r.stats.timeouts.get());
+}
+
 // Without the lap that submits what the last one queued (`Relay.run`), the
 // first datagram's send stays in the submission queue and never reaches the
 // backend, with every receive armed: the fixture's fault, not the relay's.

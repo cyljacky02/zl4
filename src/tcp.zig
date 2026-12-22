@@ -1480,3 +1480,133 @@ test "relay: with no source port towards any backend a client is closed without 
     _ = try t.expectSqe(.CLOSE);
     try t.expectNoSqe();
 }
+
+/// Give a relay's two sockets real peers, so that what the kernel would
+/// report of them is real: `peers[0]` the client's end, `peers[1]` the
+/// backend's.
+fn connectPeers(r: TestRelay) ![2]sys.fd_t {
+    var peers: [2]sys.fd_t = .{ -1, -1 };
+    errdefer for (peers) |fd| sys.closeFd(fd);
+    for ([_]sys.fd_t{ r.client, r.backend }, &peers) |fd, *peer| {
+        var pair: [2]sys.fd_t = undefined;
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair)));
+        defer sys.closeFd(pair[0]);
+        peer.* = pair[1];
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.dup2(pair[0], fd)));
+    }
+    return peers;
+}
+
+/// Hold every buffer that is free, as other relays' sends behind a slow peer
+/// would. Returns how many of `bids` it filled.
+fn holdFreeBuffers(t: *TestWorker, bids: *[TestWorker.buffers]u16) !usize {
+    var n: usize = 0;
+    while (t.w.br.available() > 0) : (n += 1) {
+        bids[n] = t.nextFill();
+        try std.testing.expect(t.w.br.noteConsumed(bids[n]));
+        t.w.br.take(bids[n], 0, 0);
+    }
+    return n;
+}
+
+/// The worker's tick `ms` later, as its timeout completes.
+fn tickAfter(t: *TestWorker, ms: u64) void {
+    t.w.now += ms;
+    t.fail((UD{ .op = .tick }).pack(), .TIME, 0);
+}
+
+// #185. A receive with no buffer to take waits for zl4, not for its peer. The
+// peer's bytes, or its end of stream, sit in the socket meanwhile, and a relay
+// closed then as idle is a stream cut short that nothing reports.
+test "relay: idle_timeout does not end a relay whose peer's bytes or end of stream wait for a buffer" {
+    for ([_]enum { bytes, end }{ .bytes, .end }) |waits| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .idle_timeout_ms = 1000 });
+        defer t.deinit();
+        const r = try openRelay(&t);
+        const peers = try connectPeers(r);
+        defer for (peers) |fd| sys.closeFd(fd);
+
+        var bids: [TestWorker.buffers]u16 = undefined;
+        const held = try holdFreeBuffers(&t, &bids);
+        t.fail(r.recv(0), .NOBUFS, 0);
+        try t.expectNoSqe();
+        switch (waits) {
+            .bytes => try std.testing.expectEqual(@as(usize, 4), linux.write(peers[0], "held", 4)),
+            .end => try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.shutdown(peers[0], linux.SHUT.WR))),
+        }
+        for (0..12) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        try std.testing.expectEqual(@as(u64, 0), t.shared.stats[0].timeouts.get());
+
+        // The buffers come back: the receive is submitted, and what waited is
+        // relayed.
+        for (bids[0..held]) |bid| t.w.br.release(bid);
+        t.w.publishBuffers();
+        const rearmed = while (try t.nextSqe()) |s| {
+            if (s.opcode != .TIMEOUT) break s;
+        } else return error.TestExpectedSubmission;
+        try std.testing.expectEqual(linux.IORING_OP.RECV, rearmed.opcode);
+        try std.testing.expectEqual(r.recv(0), rearmed.user_data);
+        if (waits == .end) {
+            t.complete(r.recv(0), 0, 0);
+            var byte: [1]u8 = undefined;
+            try std.testing.expectEqual(@as(usize, 0), linux.read(peers[1], &byte, 1));
+            continue;
+        }
+        var got: [8]u8 = undefined;
+        try std.testing.expectEqual(@as(usize, 4), linux.read(r.client, &got, got.len));
+        const bid = t.arrive(r.recv(0), got[0..4], true);
+        const s = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(bid)[0..4]);
+        try std.testing.expectEqualStrings("held", sentBytes(s));
+        t.complete(s.user_data, 4, 0);
+
+        // The clock runs from there again: a whole idle_timeout, no more.
+        for (0..3) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        for (0..2) |_| tickAfter(&t, 250);
+        try std.testing.expectEqual(State.closing, r.state(&t));
+        try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+    }
+}
+
+// The same shortage excuses nobody whose peers said nothing: their relay ends
+// when it would have without one.
+test "relay: a relay with nothing waiting ends at idle_timeout though its receives wait for buffers" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+
+    var bids: [TestWorker.buffers]u16 = undefined;
+    _ = try holdFreeBuffers(&t, &bids);
+    for ([_]u1{ 0, 1 }) |dir| t.fail(r.recv(dir), .NOBUFS, 0);
+    for (0..3) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.active, r.state(&t));
+    for (0..2) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].timeouts.get());
+}
+
+// A relay that holds buffers itself is part of the shortage. Were it kept for
+// the bytes it still waits to read, relays whose peers take nothing could hold
+// the whole arena against each other for ever.
+test "relay: a relay whose peer took nothing for idle_timeout ends though its other side waits for a buffer" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .idle_timeout_ms = 1000 });
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const peers = try connectPeers(r);
+    defer for (peers) |fd| sys.closeFd(fd);
+
+    const stuck = t.arrive(r.recv(0), "stuck", true);
+    _ = try expectSend(&t, .SEND, r, 0, 0xFFFF, t.w.br.data(stuck)[0..5]);
+    var bids: [TestWorker.buffers]u16 = undefined;
+    _ = try holdFreeBuffers(&t, &bids);
+    t.fail(r.recv(1), .NOBUFS, 0);
+    try std.testing.expectEqual(@as(usize, 4), linux.write(peers[1], "held", 4));
+    for (0..5) |_| tickAfter(&t, 250);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+}

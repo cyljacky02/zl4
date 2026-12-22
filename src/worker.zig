@@ -3840,6 +3840,36 @@ fn refusedSendRetries(fx: *Fixture) !void {
     try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 7, .aux = 0xFFFF }) != null);
 }
 
+// #185. Bytes zl4 has and the ring will not take wait for zl4: the peer that
+// sent them is not idle, however long the ring refuses.
+test "idle_timeout does not end a relay whose bytes the ring refuses to send" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedSendIsNotIdle);
+}
+
+fn refusedSendIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const ci = w.conns.alloc().?;
+    const c = w.conns.at(ci);
+    c.* = .{ .gen = 9, .state = .active, .fd_c = fx.pair[0], .fd_u = fx.pair[1], .last_ms = w.now };
+    w.conn_wheel.push(w.conns.items, ci, 100);
+    c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
+    fx.ringRefuses();
+    tcp.kick(w, ci, 0);
+    w.now += 150;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.active, c.state);
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+
+    try fx.ringAccepts();
+    w.finishLap();
+    try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 9, .aux = 0xFFFF }) != null);
+    // Taken by the ring, they wait for the peer that does not read them.
+    w.now += 150;
+    fx.tick();
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+}
+
 // The failed send has no notification debt. Its handler re-kicks against a
 // full ring: backoff must lift before refusal, without committing a selection,
 // reference, counter or context borrow. A later lap recovers the same backlog.
