@@ -3,6 +3,9 @@
 # a new one: release.yml ships x86_64-linux for the baseline CPU with every
 # build option at its default, so `zl4 -V` prints the version and the commit
 # alone; test.yml's required kernels are 6.12.115 and 6.18.60 (ADR-0027).
+# This file cannot narrow a release: the gate fails unless the lanes are
+# exactly the kernels in test.yml's matrix and the cases exactly those in
+# wire_case.py, with the udp and tcp suites and the four planted controls.
 # Rows, tab-separated:
 #   target <arch> [<identity suffix after "zl4 <version> (<commit>)">]
 #   lane <kernel version>
