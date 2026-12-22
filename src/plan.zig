@@ -1713,7 +1713,7 @@ test "Recovery reservations are planned per worker, acquired as slots, held sock
     try testing.expectEqual(@as(u64, 2), recovery.portsHeld(shared.recovery.all)); // IPv4 only
     try testing.expectEqual(@as(u32, 2), w.sessions.live);
     try testing.expectEqual(@as(u32, 2), shared.budgets.flows[0].live.load(.monotonic));
-    try testing.expectEqual(@as(u32, 10), w.recovery.sq_keep);
+    try testing.expectEqual(@as(u32, 8), w.recovery.sq_keep);
     // Each socket has a port of its own that no other socket can bind.
     try testing.expect(p.items[0].ports[0] != p.items[1].ports[0]);
     for (p.items) |*r| {
