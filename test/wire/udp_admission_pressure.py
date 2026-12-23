@@ -88,10 +88,10 @@ FLOOR = 0.5          # the declared share
 FIRST_OPEN_MS = 250  # the declared recovery bound
 DRAIN_MS, STOP_SLACK_MS = 1000, 1000  # drain_timeout, and half the workers' grace after it
 RATES = (400, 1600, 6400)
-# Flows offered alone, and the CPU time each may take of the worker. It was 0.8
-# to 2.9 ms where the kernel searched for each, and is 0.13 to 0.35 (#171;
-# arm64, Linux 6.12.115 and 6.18.68, ten times each on a busy host).
-ALONE, ALONE_MS = 250, 0.5
+# Flows offered alone, and the CPU time each may take of the worker. It was
+# 0.50 to 1.48 ms where the kernel searched for each, and is 0.08 to 0.19 (#171;
+# arm64, Linux 6.12.115 and 6.18.68, ten times each).
+ALONE, ALONE_MS = 250, 0.35
 STEP_S = 2.0
 BACKLOG_S = 30  # for a worker that is behind to come to the last flow offered
 now = time.monotonic

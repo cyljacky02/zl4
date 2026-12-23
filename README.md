@@ -890,26 +890,28 @@ finds a port at once there are ports to spare and the guesses end.
   take such a port. Ports that you add are the kernel's to give. If either cannot
   be read, the start says so and nothing is guessed.
 
-So a limit remains, but a lower one. What a new flow cost its worker with that
-block left, 250 flows alone: 0.15 to 0.19 ms of CPU time in the median, and 1.1
-to 1.3 ms before; with 300 free ports scattered over the range 0.14 to 0.18 ms,
-and with ports to spare 0.09 to 0.11 ms, as before. The share of its rate that an
-established flow kept on a worker with a quarter of a core (a cgroup's quota),
-300 neighbouring ports left and 400, 1,600 and 6,400 new flows a second, four
-rounds on each of 6.12.115 and 6.18.68, on a host busy with other work:
+So a limit remains, but a lower one. A new flow with that block left takes 0.11
+to 0.12 ms of the worker's CPU time in the median, 250 flows alone, and took 0.76
+to 0.80 ms before; with 300 free ports scattered over the range 0.09 to 0.11 ms,
+and with ports to spare 0.05 to 0.06 ms, as before. The share of its rate that an
+established flow kept on a worker with a quarter of a core (a cgroup's quota)
+while 300 neighbouring ports were left, four rounds on each of 6.12.115 and
+6.18.68:
 
-| `udp_reuse_after` | Before | Now | Now, ports to spare |
+| `udp_reuse_after`, new flows a second | Before | Now | Now, ports to spare |
 |---|---|---|---|
-| 60 s, while the 300 go | 0.04 to 0.62 | 0.54 to 0.99 | 0.84 to 1.56 |
-| 1 s | 0.15 to 0.55 | 0.31 to 1.33, median 0.67 | 0.47 to 1.90 |
+| 60 s; 400, until the 300 are gone | 0.42 to 0.57 | 0.67 to 0.78 | 0.87 to 1.03 |
+| 1 s; 400, 1,600 and 6,400 | 0.28 to 0.59 | 0.56 to 0.87 | 0.60 to 1.03 |
 
-At 1 s two steps of 24 were under half (0.31 and 0.49), with 1,600 new flows a
-second. There the 300 ports come back all the time, and what the worker spends
-on searches that fail, or that find one after a failure, is bounded by the rests
-above: a ninth and a quarter of its time. New flows beyond what the ports carry
-are refused, as `reuse_distance`. What helps is room: widen
-`net.ipv4.ip_local_port_range`. A shorter `idle_timeout`, and with it
-`udp_reuse_after`, carries more new flows, at the price of more searches.
+On a host busy with other work the same was 0.04 to 0.62 and 0.15 to 0.55
+before. Since then it was 0.54 to 0.99 and 0.31 to 1.33, two steps of 24 under
+half, both with 1,600 new flows a second at 1 s. There the 300 ports come back
+all the time, and what the worker spends on searches that fail, or that find one
+after a failure, is bounded by the rests above: a ninth and a quarter of its
+time. New flows beyond what the ports carry are refused, as `reuse_distance`.
+What helps is room: widen `net.ipv4.ip_local_port_range`. A shorter
+`idle_timeout`, and with it `udp_reuse_after`, carries more new flows, at the
+price of more searches.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
 range), but their ports are taken per destination, and it is slow long before
