@@ -81,7 +81,7 @@ A **set** is what runs as one: `product`, `timed` or `adapter` on one kernel,
 - **Log.** A process on the host, outside every guest, writes down the load
   average every 10 s for every set, from before its start until after its end
   (`hostload.sh`, in the comparison's directory).
-- **Start.** A set starts only after the one-minute load has been under 3.0 for
+- **Start.** A set starts only after the one-minute load has been under 4.0 for
   ten minutes. The log begins with those ten minutes.
 - **Void.** A set in which the one-minute load was above 6.0 at more than six
   samples in a row, or whose log has a gap of over 60 s, is void. That is
@@ -131,6 +131,14 @@ for a connection that broke. In a void lane of #184 this holds for the gates of
 `D`, for a message of `D` that never came after the relief, and for any product
 build that did not end by itself with status 0. In a void comparison it holds
 for `zl4` in each of its forms, and for the account of each direction.
+
+**The start limit was changed from 3.0 to 4.0 on 2026-12-23, 22:00,** before any
+set was started under this rule, and for no row's sake: the run of `6394235e`
+waited for the start of its first set, and was stopped without one. The Mac at
+rest, with nothing of this project running, stood at 3.0 to 3.6 for 25 minutes
+with more than eight of its ten cores idle. Counted sets of `26f4cb33` and
+`e7aa1123` had begun at 1.5 to 3.8 and passed. The limit that makes a set void,
+6.0, and everything else stay.
 
 **Tightened later on 2026-12-23, after a review of this rule and while the
 counted run of `6394235e` was going on.** The rule as first written, which that

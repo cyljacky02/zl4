@@ -458,7 +458,8 @@ CASES = {
     'a red set whose log is cut short, and another': (all_of(again(SET), red('udp_admission_pressure', 'churn_block_actual', *SHARES), lines(SET, lambda x: x[:-9])),
                                                       ('failed', '2 sets that are not void')),
     'a log that begins too late': (lines(SET, lambda x: x[30:]), ('failed', 'ten minutes')),
-    'a set begun on a host that was not quiet': (lines(SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 3.00')] + x[41:]), ('failed', 'under 3.0 for ten minutes')),
+    'a set begun on a host that was not quiet': (lines(SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 4.00')] + x[41:]), ('failed', 'under 4.0 for ten minutes')),
+    'a set begun on a host at rest, just under the limit': (lines(SET, lambda x: [ln.replace('{ 1.50', '{ 3.99') for ln in x[:62]] + x[62:]), None),
     'a log that is none': (lines(SET, lambda x: x[:50] + ['1800000000 up 3 days\n'] + x[50:]), ('failed', 'not a sample')),
     'a log that goes back in time': (lines(SET, lambda x: x + x[-3:]), ('failed', 'back in time')),
     'a log of a sample a minute': (lines(SET, lambda x: x[::6] + x[-1:]), ('failed', 'fewer than half')),
@@ -479,7 +480,7 @@ CASES = {
     'an interrupted set that nobody ran again': (broke_off(SET), ('missing', 'every attempt is void')),
     'a log on a busy host, cut short': (all_of(again(SET), relog(SET, **BUSY), lines(SET, lambda x: x[:-9])), ('failed', 'the log ends ')),
     'a busy log of a set begun on a host that was not quiet': (all_of(again(SET), relog(SET, **BUSY), lines(
-        SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 3.00')] + x[41:])), ('failed', 'under 3.0 for ten minutes')),
+        SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 4.00')] + x[41:])), ('failed', 'under 4.0 for ten minutes')),
     'an attempt 0': (lambda e: shutil.copytree(e / SET / '1', e / SET / '0'), ('failed', '0 is no attempt')),
     'an attempt 01': (lambda e: shutil.copytree(e / SET / '1', e / SET / '01'), ('failed', '01 is no attempt')),
     'a set laid aside': (lambda e: shutil.copytree(e / SET / '1', e / SET / 'old'), ('failed', 'old is no attempt')),

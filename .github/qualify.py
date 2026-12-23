@@ -165,7 +165,7 @@ def lane(v, where, root, kernel, a, names):
 
 # The host's load (the contract, under that name). A log has one line for every
 # sample: the epoch second and what macOS's `sysctl -n vm.loadavg` said.
-BUSY, IN_A_ROW, GAP, QUIET, QUIET_FOR, EVERY = 6.0, 6, 60, 3.0, 600, 10
+BUSY, IN_A_ROW, GAP, QUIET, QUIET_FOR, EVERY = 6.0, 6, 60, 4.0, 600, 10
 
 
 def load_samples(path):

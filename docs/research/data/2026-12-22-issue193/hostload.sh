@@ -2,7 +2,7 @@
 # The host's load beside one counted set, by a process on the host and outside every guest (the contract, "The host's load").
 # macOS; one line per sample: the epoch second and what `sysctl -n vm.loadavg` says.
 #
-#   hostload.sh LOG          first waits until the one-minute load has been under 3.0 for ten minutes. Until then the samples are
+#   hostload.sh LOG          first waits until the one-minute load has been under 4.0 for ten minutes. Until then the samples are
 #                            in LOG.waiting, which begins again at each one that is not. Then LOG appears, with those ten minutes
 #                            in it: the set may start. From there on a sample every 10 s, whatever it says, until SIGTERM, and
 #                            one last one. LOG must not exist. SIGTERM says that the set is complete: the log is sealed.
@@ -34,12 +34,12 @@ wait=$log.waiting; : > "$wait"
 while :; do
   ! alone || exit 1
   sample "$wait"
-  # Not under 3.0, or a pause of its own: the ten minutes begin again.
-  if awk 'END { exit !($3 < 3.0 && (NR == 1 || $1 - before <= 60)) } { if (NR > 1) before = last; last = $1 }' "$wait"; then
+  # Not under 4.0, or a pause of its own: the ten minutes begin again.
+  if awk 'END { exit !($3 < 4.0 && (NR == 1 || $1 - before <= 60)) } { if (NR > 1) before = last; last = $1 }' "$wait"; then
     if awk 'NR == 1 { first = $1 } END { exit !($1 - first >= 600) }' "$wait"; then break; fi
   else
     tail -n 1 "$wait" > "$wait.new"
-    awk '{ exit !($3 < 3.0) }' "$wait.new" || : > "$wait.new"
+    awk '{ exit !($3 < 4.0) }' "$wait.new" || : > "$wait.new"
     mv "$wait.new" "$wait"
   fi
   sleep 10
