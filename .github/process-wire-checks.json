@@ -1,14 +1,16 @@
 {
  "made_by": "process_wire.py checks EVIDENCE...; not by hand",
  "made_from": [
-  "31f3b6d04212523161067ad97095ded5af0225df 6.12 aarch64 adapter",
-  "31f3b6d04212523161067ad97095ded5af0225df 6.18 aarch64 adapter",
-  "44c56723e4b5bdc1185add8ed24b60f913364af5 6.12 aarch64 product",
-  "44c56723e4b5bdc1185add8ed24b60f913364af5 6.18 aarch64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 aarch64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 x86_64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 aarch64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 x86_64 product"
+  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.12 aarch64 adapter",
+  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.12 aarch64 product",
+  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.18 aarch64 adapter",
+  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.18 aarch64 product",
+  "9cdc3ba228d631acd59d89585889e3dbb036d2f9 6.12 aarch64 product",
+  "9cdc3ba228d631acd59d89585889e3dbb036d2f9 6.18 aarch64 product",
+  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.12 aarch64 product",
+  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.12 x86_64 product",
+  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.18 aarch64 product",
+  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.18 x86_64 product"
  ],
  "suites": {
   "negative_driver_outputs": [
@@ -3752,13 +3754,32 @@
     ]
    },
    {
-    "cases": "churn_small churn_actual churn_block_actual",
+    "cases": "churn_small churn_actual",
     "checks": [
      "admission goes on while ports return",
      "each offered datagram is one opened flow or one refusal, for want of a port that has rested",
      "each refusal is counted once everywhere it is counted",
      "every echo is exact and none is lost",
      "its drain ends within the bound, offers or not",
+     "no refusal is the backend's",
+     "no stale completion, no full ring",
+     "the backend received exactly the opened flows",
+     "the established TCP relay keeps its share",
+     "the established UDP flow keeps its share",
+     "the pressure is real: flows were refused",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "churn_block_actual",
+    "checks": [
+     "a new flow costs the worker no long search where the ports left are neighbours",
+     "admission goes on while ports return",
+     "each offered datagram is one opened flow or one refusal, for want of a port that has rested",
+     "each refusal is counted once everywhere it is counted",
+     "every echo is exact and none is lost",
+     "its drain ends within the bound, offers or not",
+     "new flows alone, fewer than the ports left, are all opened",
      "no refusal is the backend's",
      "no stale completion, no full ring",
      "the backend received exactly the opened flows",
@@ -3838,7 +3859,7 @@
     ]
    },
    {
-    "cases": "connected submitted empty_first many",
+    "cases": "connected submitted empty_first many bound",
     "checks": [
      "every rejection is in udp_dropped",
      "no backend is blamed, no completion stale",
