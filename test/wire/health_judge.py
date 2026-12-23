@@ -215,6 +215,25 @@ def fail_count_problems(fails, before, after):
             if f is None or f < 1 or not before[i] - 1 <= f <= after[i]}
 
 
+def fill(offer, held, limit, pause, most=40, looks=20):
+    """Not a rule but a setup: data flows until zl4's descriptor table is full
+    of what stays. `offer(i)`: flow number `i`, from 1: whether it was served.
+    `held()`: descriptors in use. A check's own socket is one of those for a
+    moment, so neither a table that is full at one look nor one refused flow
+    says that the next will be refused. Goes on until a flow is refused and the
+    table is full at each of `looks`, with a `pause` between them, longer than
+    a check can last. How many flows were offered; None if `most` did not do."""
+    for i in range(1, most + 1):
+        if not offer(i):
+            for _ in range(looks):
+                if held() < limit:
+                    break
+                pause()
+            else:
+                return i
+    return None
+
+
 # ---------------------------------------------------------------------------
 # offline controls: each rule passes a good observation and fails each bad one
 # ---------------------------------------------------------------------------
@@ -348,6 +367,25 @@ def selftest():
             ('invented', {1: 5}, {1: 3}, {1: 3}), ('lost', {1: 1}, {1: 3}, {1: 3}),
             ('starved', {1: 0}, {1: 0}, {1: 0}), ('no series', {1: None}, {1: 3}, {1: 3})):
         expect(f'fails: {name}', fail_count_problems(f, b, a), False)
+
+    def table(checks):
+        """A table with room for 8 flows, and a check's socket at the steps
+        `checks`: the flows offered, and whether one more would be refused."""
+        flows, step = [0], [0]
+
+        def held():
+            step[0] += 1
+            return flows[0] + (step[0] in checks)
+
+        def offer(i):
+            flows[0] += (served := held() < 8)
+            return served
+        offered = fill(offer, held, 8, lambda: None)
+        return [] if offered and flows[0] == 8 else [f'{offered} offered, {flows[0]} of 8 held']
+    expect('fill: no check', table(()), True)
+    expect('fill: a check during any one look', [x for at in range(1, 32) for x in table((at,))], True)
+    expect('fill: a check at every third look', table(range(1, 99, 3)), True)
+    expect('fill: bounded, if every flow is served', [] if fill(lambda i: True, lambda: 8, 8, lambda: None) else ['never full'], False)
     snmp = tcp_counters('Ip: A\nIp: 1\nTcp: ActiveOpens AttemptFails\nTcp: 9 2\nUdp: X\nUdp: 1\n')
     expect('Tcp counters read by name', [] if snmp == dict(ActiveOpens=9, AttemptFails=2) else [snmp], True)
     print('selftest', 'FAIL ' + ' | '.join(bad) if bad else 'ok')

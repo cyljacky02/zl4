@@ -45,6 +45,9 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import health_judge  # noqa: E402
+
 if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
         os.readlink('/proc/self/ns/net') != os.environ.get('ISOLATED_NET'):
     raise SystemExit('nonroot isolated loopback required')
@@ -388,6 +391,19 @@ def tcp_bound_by(inodes):
     return sorted((port, '/'.join(sorted(st))) for port, st in by.items())
 
 
+def held_ports(want):
+    """`tcp_bound_by` for zl4's sockets. A funded check that ends between its
+    two queries is in neither: read again, five times at most, while fewer
+    than `want` ports are seen."""
+    for again in range(5):
+        if again:
+            run_for(.02)
+        got = tcp_bound_by(sockets_of_zl4())
+        if len(got) >= want:
+            break
+    return got
+
+
 def data_flow(i, tag, bound=1.0):
     """A data client from a port outside the range; its exact echo or None."""
     c = outside(socket.SOCK_DGRAM, CLIENT_BASE + i)
@@ -538,8 +554,7 @@ def scenario_saturate():
     A, B = peers['A'], peers['B']
     m0 = healthy()
     ctl0 = control_of(m0)
-    zl4_socks = sockets_of_zl4()
-    held_by_zl4 = tcp_bound_by(zl4_socks)
+    held_by_zl4 = held_ports(SLOTS if FUNDED else 0)
     if FUNDED:
         check('acquired: requested 2, acquired 2, nothing unavailable, none in use beyond the checks',
               ctl0['slots'].get('requested') == SLOTS and ctl0['slots'].get('acquired') == SLOTS
@@ -571,18 +586,19 @@ def scenario_saturate():
     # The soft limit only: raising a hard limit again would need privilege.
     HARD[0] = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)[1]
     resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, HARD[0]))
-    i = 1
-    while i < 40 and nfd() < limit:
-        c = outside(socket.SOCK_DGRAM, CLIENT_BASE + i)
-        c.setblocking(False)
-        tag = f'd{i}'.encode()
-        c.sendto(tag, (ADDR, LISTEN))
-        clients.append((c, tag))
-        i += 1
-        run_for(.03)
+    # Until the table is full of what stays: the last one is one more client,
+    # whose flow zl4 must refuse (no descriptor).
+    extra = None
+
+    def offer(i):
+        nonlocal extra
+        extra = data_flow(i, b'd%d' % i, bound=.4)
+        refresh_data()
+        if extra is not None:
+            clients.append((extra, b'd%d' % i))
+        return extra is not None
+    offered = health_judge.fill(offer, nfd, limit, lambda: run_for(.01, refresh_data))
     run_for(.2, refresh_data)
-    # One more client: zl4 must refuse its flow (no descriptor).
-    extra = data_flow(100, b'one-more', bound=.4)
     run_for(2 * INTERVAL / 1000 + .1, refresh_data)
     full = nfd() >= limit
     ports_gone = (ok_ports and holder.exhausted()) if FUNDED else True
@@ -594,7 +610,8 @@ def scenario_saturate():
           full and extra is None and ports_gone,
           {'nfd': nfd(), 'limit': limit, 'held_ports': len(holder.socks), 'zl4_ports': held_by_zl4,
            'flows': len(clients), 'exhausted': [ok_ports, holder.exhausted()]})
-    marks['pressure'] = {'nfd': nfd(), 'limit': limit, 'flows': len(clients), 'held_tcp_ports': len(holder.socks)}
+    marks['pressure'] = {'nfd': nfd(), 'limit': limit, 'flows': len(clients), 'held_tcp_ports': len(holder.socks),
+                         'offered': offered}
     log_mark = len(log())
     # --- the promised checks under saturation --------------------------------
     got, gap, t0, t1 = promised(2.0, 'saturated', refresh_data)
@@ -719,8 +736,8 @@ def scenario_shortfall():
           ctl['slots'].get('acquired') == 1 and ctl.get('unavailable') == 'source_port', ctl)
     check('partial: both peers received checks through the one slot (peer witness)',
           len(A.probes) - a1 >= 3 and len(B.probes) - b1 >= 3, [len(A.probes) - a1, len(B.probes) - b1])
-    check('partial (OS): zl4 holds the returned port itself',
-          [p for p, _ in tcp_bound_by(sockets_of_zl4())] == given, {'given': given, 'zl4': tcp_bound_by(sockets_of_zl4())})
+    held = held_ports(1)
+    check('partial (OS): zl4 holds the returned port itself', [p for p, _ in held] == given, {'given': given, 'zl4': held})
     HOLD.give()
     wait(lambda: lines(r'control: cell ctl ipv4 holds 2 of 2 check slots'), 2, 'both slots acquired')
     run_for(.6)
