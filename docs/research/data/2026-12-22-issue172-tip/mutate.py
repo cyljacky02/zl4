@@ -60,7 +60,7 @@ MUT = {
                     "    if (!guard(fd) or !enableReplies(fd)) return error.socket;"),
                    ('udp', "    if (drawn != null and !recovery.enableReplies(fd)) return", "    if (drawn != null and !recovery.enableReplies(fd) and false) return")],
     # The socket of a refused replacement is kept for the next one.
-    'r-same-socket': [('recovery', "        returnPort(r.fds[@backingInt(family)]);\n        r.fds[@backingInt(family)] = -1;\n"
+    'r-same-socket': [('recovery', "        w.ports.unused(r.fds[@backingInt(family)]);\n        r.fds[@backingInt(family)] = -1;\n"
                        "        r.ports[@backingInt(family)] = 0;\n        self.pool.acquireMissing(w);\n",
                        "        _ = r;\n        _ = family;\n")],
     # A socket is held for IPv4 alone, whatever the servers are.

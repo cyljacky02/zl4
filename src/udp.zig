@@ -688,6 +688,11 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     };
     if (drawn == null) searches.asked(began, sys.nowNs(), port != null);
     if (port == null) return refuse(w, moving, .reuse_distance);
+    // From here the port is marked in use, and `fd` can have been reached.
+    errdefer if (drawn == null) {
+        w.ports.unused(fd);
+        fd = -1;
+    };
     // A replacement goes only to a backend that is up. The view fails open
     // when every backend is down, and a health update can land between the
     // pick and here: neither is permission to move a flow to a DOWN peer.

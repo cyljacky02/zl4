@@ -794,7 +794,7 @@ ended because it was idle that long gives its port back at once.
   down only the ports still too young. An orderly end looks at each resting
   port once more, so a datagram that came until then counts. After a kill, or
   a stop cut at its deadline, nobody can say what came last: a port that was
-  in use or resting then rests anew, from the moment the next run finds it; if
+  in use, resting, or taken for a flow not yet open then rests anew, from the moment the next run finds it; if
   that was every port, new flows wait as long. If the file cannot be had or
   trusted (another owner or mode, not on tmpfs, not this version's, left empty
   or half written), no new UDP flow is opened until `udp_reuse_after` past the
@@ -822,6 +822,9 @@ What this does not cover:
 * **The moment between the last look at a resting socket and its close.** They
   are two steps of one thread, which can be held up between them. A datagram
   that lands there is dropped and starts no rest.
+* **A kill between the kernel's choice of a port, inside `connect`, and the
+  store right after it that marks the port in use; and a datagram that lands
+  on a port nobody holds.** Neither can be seen, by zl4 or by the next run.
 * **A reply later than `udp_reuse_after`.** After that much silence the port
   may be another client's, and a datagram the backend then sends for the first
   one is delivered to the second. The rule makes that rarer the longer the

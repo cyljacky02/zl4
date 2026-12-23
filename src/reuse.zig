@@ -29,9 +29,10 @@
 //!
 //! Across runs. The last use of each port, and which are in use, are in a
 //! small table in shared memory, a file on tmpfs that outlives the process
-//! however it ends. It is written when a flow opens and when its port has
-//! rested, not per datagram: in between the port is marked in use, for what
-//! reaches it while it rests is known only once somebody looks. A run that
+//! however it ends. It is written when a port is taken, before anything is
+//! done with it, and when it has rested, not per datagram: in between the port
+//! is marked in use, for what reaches it while it rests is known only once
+//! somebody looks. A run that
 //! ends in order looks at each resting socket once more and writes down when
 //! its port was last used. A run looks up the port the kernel gave it. Too
 //! young, its socket rests for what is left; still marked in use although the
@@ -46,7 +47,9 @@
 //! before or after zl4; address translation behind zl4; a run of another
 //! user, on another tmpfs, in another time namespace, or before a reboot; and
 //! a datagram that lands between the last look at a socket and its close, two
-//! steps between which the thread can be held up.
+//! steps between which the thread can be held up. Nor one that lands on a port
+//! nobody holds, or on one the kernel has just chosen, inside connect(2) or
+//! bind(2), if the run is killed before it has marked it.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -296,7 +299,9 @@ pub const Ports = struct {
     /// table). Else null, and the socket is no longer the caller's: it rests
     /// for what is left. A `guarded` one has a filter that dropped whatever
     /// reached it so far, which nobody saw: the filter goes, and the socket
-    /// rests for the whole distance.
+    /// rests for the whole distance. Either way the port is marked in use from
+    /// here on, for a run that is killed: a socket can be reached before its
+    /// flow is open. A caller that opens no flow on it gives it to `unused`.
     pub fn accept(self: *Ports, fd: sys.fd_t, ears: enum { open, guarded }) ?u16 {
         const t = self.rule.table orelse return 0;
         const source = sourceOf(fd) orelse {
@@ -304,17 +309,32 @@ pub const Ports = struct {
             return null;
         };
         const left = t.restLeft(source, self.rule.after_ms);
+        t.inUse(source);
         if (left == 0) return source.port;
-        t.inUse(source); // resting here from now on
-        const ignored: i32 = 0;
-        if (ears == .guarded) _ = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.DETACH_FILTER, @ptrCast(&ignored), @sizeOf(i32));
-        quiet(fd);
-        self.push(.{ .due_ms = freshMs() + if (ears == .guarded) self.rule.after_ms else left, .fd = fd, .lid = none });
+        self.rest(fd, if (ears == .guarded) self.rule.after_ms else left);
         return null;
     }
 
+    /// `fd`, whose port `settle` or `accept` returned, carries no flow after
+    /// all: nothing was sent on it. If nothing reached it either, its port is
+    /// as rested as it was, and closed. Else it rests, like an ended flow's.
+    pub fn unused(self: *Ports, fd: sys.fd_t) void {
+        if (self.rule.after_ms > 0 and reached(fd)) return self.rest(fd, self.rule.after_ms);
+        if (self.rule.table) |t| if (sourceOf(fd)) |a| t.rested(a, self.rule.after_ms);
+        sys.closeFd(fd);
+    }
+
+    /// No flow of this run's used `fd`; it rests for `ms`, and hears.
+    fn rest(self: *Ports, fd: sys.fd_t, ms: u64) void {
+        const ignored: i32 = 0;
+        _ = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.DETACH_FILTER, @ptrCast(&ignored), @sizeOf(i32)); // refused if it has none
+        quiet(fd);
+        self.push(.{ .due_ms = freshMs() + ms, .fd = fd, .lid = none });
+    }
+
     /// A flow to `backend` is open on `port`, which `settle` or `accept`
-    /// returned.
+    /// returned. `accept` has marked it, but as the socket's own family: one
+    /// that Recovery held over IPv6 can now be connected over IPv4.
     pub fn use(self: *Ports, backend: sys.Addr, port: u16) void {
         var source = backend;
         source.port = port;
@@ -353,6 +373,16 @@ fn heard(fd: sys.fd_t) bool {
         }
     }
     return true;
+}
+
+/// Whether a datagram has reached `fd`, which nobody has read: one waits, or
+/// the kernel counts one it dropped there, for a filter or for want of room.
+/// A count that cannot be read is no silence.
+fn reached(fd: sys.fd_t) bool {
+    var info: [9]u32 = undefined; // SK_MEMINFO_VARS; the last is SK_MEMINFO_DROPS
+    var len: linux.socklen_t = @sizeOf(@TypeOf(info));
+    const rc = linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.MEMINFO, @ptrCast(&info), &len);
+    return heard(fd) or linux.errno(rc) != .SUCCESS or len < @sizeOf(@TypeOf(info)) or info[8] != 0;
 }
 
 /// The source address and port of a flow's socket.
@@ -414,6 +444,13 @@ pub const Table = extern struct {
         // later use, not an earlier one.
         const ago = sys.nowNs() -| last_ms * std.time.ns_per_ms;
         t.at(source).store(bootNs() -| ago, .release);
+    }
+
+    /// The port had rested when it was taken, and nothing was seen on it
+    /// since: its last use is `after_ms` ago at least. 0, never used, where
+    /// that is before the boot.
+    fn rested(t: *Table, source: sys.Addr, after_ms: u32) void {
+        t.at(source).store(bootNs() -| @as(u64, after_ms) * std.time.ns_per_ms, .release);
     }
 
     /// How long the port, which the kernel has just given to this run, must
@@ -767,6 +804,37 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     try testing.expectEqual(@as(?u16, null), try next.settle(&fd, lab.addr, .{}));
     try testing.expectEqual(@as(sys.fd_t, -1), fd);
     try testing.expectEqual(@as(u32, Ports.tries), next.count());
+}
+
+// A run killed right after the kernel gave it a port has no flow on it yet,
+// and a datagram can have reached it all the same.
+test "a port is marked in use as soon as it is taken, and is as rested as before if no flow opens and nothing reached it" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const lab = try Lab.init();
+    defer sys.closeFd(lab.backend);
+    const file = try unnamed();
+    defer sys.closeFd(file);
+    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
+    const rule = Rule{ .after_ms = 1_000, .table = t };
+    var run = Ports{};
+    try run.init(&rule);
+    defer run.deinit();
+    const Case = enum { never, long_ago, late };
+    for (std.enums.values(Case)) |case| {
+        const fd = try lab.flow();
+        const port = portOf(fd).?;
+        if (case == .long_ago) t.used(four(port), sys.nowMs() - 2_000);
+        try testing.expectEqual(@as(?u16, port), run.accept(fd, .open));
+        try testing.expectEqual(@as(u64, Table.in_use), t.at(four(port)).load(.monotonic));
+        if (case == .late) try lab.late(port, "late");
+        run.unused(fd);
+        const rests = case == .late;
+        try testing.expectEqual(@as(u64, if (rests) 1_000 else 0), t.restLeft(four(port), 1_000));
+        try testing.expectEqual(!rests, try Lab.free(port));
+        try testing.expectEqual(@as(u32, @intFromBool(rests)), run.count());
+        // Not forgotten, for a run with a longer distance.
+        if (case == .long_ago) try testing.expect(t.restLeft(four(port), 60_000) > 55_000);
+    }
 }
 
 test "a port rests as long for the next run, whether this one ends in order or not, and a late datagram counts for both" {

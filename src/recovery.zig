@@ -327,7 +327,7 @@ pub const Pool = struct {
             if (self.whole(r)) closed += 1;
             if (r.rests >= 0) self.settled(w, r);
             for (&r.fds, &r.ports) |*fd, *p| {
-                if (fd.* >= 0) returnPort(fd.*);
+                if (fd.* >= 0) w.ports.unused(fd.*);
                 fd.* = -1;
                 p.* = 0;
             }
@@ -459,7 +459,7 @@ pub const Draw = struct {
     /// be had again now is a shortage like any other.
     pub fn rollback(self: Draw, w: *wrk.Worker, family: Family) void {
         const r = self.item();
-        returnPort(r.fds[@backingInt(family)]);
+        w.ports.unused(r.fds[@backingInt(family)]);
         r.fds[@backingInt(family)] = -1;
         r.ports[@backingInt(family)] = 0;
         self.pool.acquireMissing(w);
@@ -615,7 +615,11 @@ const Port = struct { fd: sys.fd_t, port: u16 };
 /// recently, of this run or an earlier one. This run's still rest, so the
 /// kernel does not offer them; one an earlier run used is turned down like a
 /// new flow's, and rests without its guard, or no late datagram would be heard.
-/// Held, a port is no flow's, so it stays rested.
+/// Held, a port is no flow's, so it stays rested unless something reaches it.
+/// `Ports.unused` finds that out when Recovery gives it back: one a replacement
+/// was refused on, or one still held at the stop. No submission has named the
+/// socket, so that is at once. A port a replacement committed on is that
+/// binding's from then on, and rests once that has ended.
 fn takeRested(ports: *reuse.Ports, family: Family, searches: *port_search.Searches) Fail!Port {
     for (0..reuse.Ports.tries) |_| {
         const h = try takePort(family, searches);
@@ -652,14 +656,6 @@ fn takePort(family: Family, searches: *port_search.Searches) Fail!Port {
     }
     const local = sys.localAddr(fd) catch return error.socket;
     return .{ .fd = fd, .port = local.port };
-}
-
-/// The one way Recovery gives a source port back: one a replacement was
-/// refused on, or one still held at the stop. No submission has named the
-/// socket, so it is closed at once. A port a replacement committed on is that
-/// binding's from then on, and rests once that has ended.
-fn returnPort(fd: sys.fd_t) void {
-    sys.closeFd(fd);
 }
 
 /// An unconnected UDP socket accepts any sender, and connect(2) filters only
@@ -707,11 +703,40 @@ test "a port too young for Recovery rests where a late datagram is heard" {
     try std.testing.expectEqual(reuse.Ports.Turn.idle, ports.turn(due));
 }
 
+// The guard drops what reaches a held port, and the kernel counts it.
+test "a held port that something reached rests when it is given back, and another is free at once" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const table = try std.heap.page_allocator.create(reuse.Table);
+    defer std.heap.page_allocator.destroy(table);
+    @memset(std.mem.asBytes(table), 0);
+    const rule = reuse.Rule{ .after_ms = 10_000, .table = table };
+    var ports = reuse.Ports{};
+    try ports.init(&rule);
+    defer ports.deinit();
+    var searches: port_search.Searches = .{};
+    const peer = try sys.socket(linux.AF.INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(peer);
+    for ([_]bool{ false, true }) |late| {
+        const h = try takeRested(&ports, .ipv4, &searches);
+        try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), table.ports[0][h.port].load(.monotonic));
+        if (late) {
+            var to = sys.Addr.parse("127.0.0.1:0") catch unreachable;
+            to.port = h.port;
+            var ss: posix.sockaddr.storage = undefined;
+            const len = to.toSockaddr(&ss);
+            try std.testing.expectEqual(@as(usize, 4), linux.sendto(peer, "late", 4, 0, @ptrCast(&ss), len));
+        }
+        ports.unused(h.fd);
+        try std.testing.expectEqual(late, table.ports[0][h.port].load(.monotonic) == std.math.maxInt(u64));
+        try std.testing.expectEqual(@as(u32, @intFromBool(late)), ports.count());
+    }
+}
+
 test "a held socket keeps its port through connect, drops what came before the guard is lifted, and no other socket can bind the port" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     var searches: port_search.Searches = .{};
     const h = try takePort(.ipv4, &searches);
-    defer returnPort(h.fd);
+    defer sys.closeFd(h.fd);
     try std.testing.expect(h.port != 0);
     // The backend, and a stranger on another port.
     var peers: [2]sys.fd_t = undefined;
@@ -755,9 +780,9 @@ test "a held IPv6 socket has its own port and reaches an IPv6 backend from it" {
     defer sys.closeFd(backend);
     sys.bind(backend, sys.Addr.parse("[::1]:0") catch unreachable) catch return error.SkipZigTest; // no IPv6 here
     const v4 = try takePort(.ipv4, &searches[0]);
-    defer returnPort(v4.fd);
+    defer sys.closeFd(v4.fd);
     const v6 = try takePort(.ipv6, &searches[1]);
-    defer returnPort(v6.fd);
+    defer sys.closeFd(v6.fd);
     try std.testing.expect(v6.port != 0 and v6.port != v4.port);
     try sys.connectDatagram(v6.fd, try sys.localAddr(backend));
     try std.testing.expect(enableReplies(v6.fd));
