@@ -1358,6 +1358,7 @@ const Relay = struct {
                 self.w.dispatch(cqe);
                 dispatched += 1;
             }
+            self.w.expire();
             self.w.publishBuffers();
             if (done and self.w.ring.sq_ready() == 0) return dispatched;
         }

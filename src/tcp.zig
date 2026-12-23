@@ -454,7 +454,7 @@ fn sendProxyHeader(w: *Worker, ci: u32) bool {
             .INTR => {},
             else => {
                 w.stats.io_errors.inc();
-                beginClose(w, ci);
+                cut(w, ci);
                 return false;
             },
         }
@@ -529,7 +529,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
                     .cqe_flags = cqe.flags,
                 });
             }
-            beginClose(w, ci);
+            cut(w, ci);
             return;
         };
         const n: u32 = @intCast(cqe.res);
@@ -597,7 +597,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             else => |e| {
                 sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
                 if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
-                beginClose(w, ci);
+                cut(w, ci);
             },
         }
     }
@@ -721,7 +721,7 @@ fn onSend(w: *Worker, ci: u32, dir: u1, slot: u16, cqe: linux.io_uring_cqe) void
             // zero-copy one off instead.
             sys.debug("conn {d} dir {d} send failed: {s}{s}", .{ ci, dir, @tagName(e), if (e == .NOMEM) " (plain)" else "" });
             if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
-            beginClose(w, ci);
+            cut(w, ci);
         },
     }
 }
@@ -748,7 +748,8 @@ fn maybeFin(w: *Worker, ci: u32, dir: u1) void {
 
     const lc = w.listeners[c.lid].cfg;
     if (!lc.half_close) {
-        beginClose(w, ci);
+        // This direction is done; what the other one holds is lost.
+        if (c.dirs[1 - dir].send.status() == .empty) beginClose(w, ci) else cut(w, ci);
         return;
     }
 
@@ -767,6 +768,34 @@ fn maybeFin(w: *Worker, ci: u32, dir: u1) void {
 // ---------------------------------------------------------------------------
 // teardown
 // ---------------------------------------------------------------------------
+
+/// End a relay before its streams have ended: a peer aborted, an operation
+/// failed, or a deadline came with bytes still to pass on. What a peer has by
+/// then must not pass for the whole, so each socket is reset, and its peer
+/// reads an error after it (#185). That is so with nothing held too: zl4
+/// cannot see what the kernel lost, nor whether the stream was whole.
+///
+/// Not a socket whose peer has been sent its end of stream: that stream was
+/// whole, and a reset would take back what the peer has not read of it.
+fn cut(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.state == .active) for (&c.dirs, 0..) |*d, dir| {
+        const fd = dstFd(c, @intCast(dir));
+        if (fd >= 0 and !d.flags.fin_sent) sys.resetOnClose(fd);
+    };
+    beginClose(w, ci);
+}
+
+/// End a relay that is there at the drain deadline: cut if anything is left
+/// to pass on, held here or not yet read. Bytes only pinned for a zero-copy
+/// notification are the kernel's already.
+pub fn forceClose(w: *Worker, ci: u32) void {
+    const c = w.conns.at(ci);
+    if (c.state == .active) for (&c.dirs, 0..) |*d, dir| {
+        if (d.send.status() != .empty or (!d.flags.eof and sys.readable(srcFd(c, @intCast(dir))))) return cut(w, ci);
+    };
+    beginClose(w, ci);
+}
 
 pub fn beginClose(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
@@ -869,9 +898,11 @@ pub fn retry(w: *Worker, ci: u32) void {
 /// has not taken yet is such a wait too, and holds the clock at its start
 /// (`Worker.noteUntaken`).
 ///
+/// It is judged once all that had arrived has been dispatched, so the socket
+/// says what is left (`Worker.dispatchReady`).
+///
 /// Ended with bytes a peer has not taken, or that zl4 has not read, a stream
-/// is cut short. Both sockets are then reset, so no peer can take what it has
-/// for the whole. A relay with nothing left to pass on ends with a FIN.
+/// is `cut` short. A relay with nothing left to pass on ends with a FIN.
 pub fn onTimeout(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .free or c.state == .closing) return;
@@ -887,10 +918,7 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
         return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms);
     } else w.stats.local_wait_closed.inc();
     // Bytes left unread mean that it holds some too: without, it was kept.
-    if (holdsForPeer(c)) for ([_]sys.fd_t{ c.fd_c, c.fd_u }) |fd| {
-        if (fd >= 0) sys.resetOnClose(fd);
-    };
-    beginClose(w, ci);
+    if (holdsForPeer(c)) cut(w, ci) else beginClose(w, ci);
 }
 
 /// Whether the relay waits for zl4 itself: for room in the ring to send what
@@ -1667,6 +1695,7 @@ fn tickAfter(t: *TestWorker, ms: u64) void {
     @import("test_worker.zig").kernelHas(&t.w);
     t.w.now += ms;
     t.fail((UD{ .op = .tick }).pack(), .TIME, 0);
+    t.w.expire();
 }
 
 // #185. A receive with no buffer to take waits for zl4, not for its peer. The

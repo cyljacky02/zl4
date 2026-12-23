@@ -303,6 +303,9 @@ pub const Worker = struct {
     /// short of descriptors wait for the tick, so a refused tick is asked for
     /// again before every wait (`armTickIfLost`).
     tick_armed: bool = false,
+    /// A tick has come, and what it decides by a deadline waits for the end
+    /// of the lap's completions (`expire`).
+    expiry_due: bool = false,
     /// Entries were in the ring at the last look (`noteUntaken`).
     enter_short: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
@@ -1094,7 +1097,7 @@ pub const Worker = struct {
     /// ring that takes nothing at all ends the worker (`run`), so this keeps
     /// nothing for ever. After a whole enter it is one look at the ring.
     ///
-    /// The tick looks again, with its own clock, before it judges any: the
+    /// `expire` looks again, with its own clock, before it judges any: the
     /// enter may have taken long, and what this lap has queued since is no
     /// more with the kernel than what an enter left.
     fn noteUntaken(self: *Worker) void {
@@ -1421,14 +1424,53 @@ pub const Worker = struct {
         return out[0..n];
     }
 
-    /// Dispatch the completions there are, as many at a time as `buf` holds.
+    /// Dispatch the completions there are, as many at a time as `buf` holds,
+    /// and only then judge by a deadline: what a peer sent in time may be
+    /// behind the tick, however long the worker was held up. By then it has
+    /// been dispatched, or it is still in its socket, where the judgement
+    /// looks.
+    ///
+    /// With a deadline to judge, a batch that is not full is not the last: the
+    /// look that finds none also fetches what the queue had no room for. A
+    /// flood may not put the judgement off, so it comes at the latest after
+    /// as many completions as could have been there: a receive's data has a
+    /// buffer each, and no connection or session has more than a few other
+    /// operations out.
     pub fn dispatchReady(self: *Worker, buf: []linux.io_uring_cqe) void {
+        var most: usize = self.ring.cq.cqes.len + self.br.count + 8 * (@as(usize, self.conns.cap) + self.sessions.cap);
         while (true) {
             const batch = self.nextBatch(buf);
-            if (batch.len == 0) return;
+            if (batch.len == 0) break;
             self.stats.cqes.add(batch.len);
             self.dispatchBatch(batch);
-            if (batch.len < buf.len) return;
+            if (self.expiry_due or (self.draining and self.now >= self.drain_deadline)) {
+                if (batch.len >= most) break;
+                most -= batch.len;
+            } else if (batch.len < buf.len) break;
+        }
+        self.expire();
+    }
+
+    /// What a tick decides by a deadline, if one has come in this lap.
+    pub fn expire(self: *Worker) void {
+        if (!self.expiry_due) return;
+        self.expiry_due = false;
+        self.noteUntaken();
+        if (self.has_tcp) {
+            var idx = self.conn_wheel.advance(self.conns.items, self.now);
+            while (idx != NIL) {
+                const next = self.conns.at(idx).wheel_next;
+                tcp.onTimeout(self, idx);
+                idx = next;
+            }
+        }
+        if (self.has_udp) {
+            var idx = self.sess_wheel.advance(self.sessions.items, self.now);
+            while (idx != NIL) {
+                const next = self.sessions.at(idx).wheel_next;
+                udp.onTimeout(self, idx);
+                idx = next;
+            }
         }
     }
 
@@ -1593,24 +1635,10 @@ pub const Worker = struct {
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
         self.tick_armed = false;
-        self.noteUntaken();
-        if (self.has_tcp) {
-            var idx = self.conn_wheel.advance(self.conns.items, self.now);
-            while (idx != NIL) {
-                const next = self.conns.at(idx).wheel_next;
-                tcp.onTimeout(self, idx);
-                idx = next;
-            }
-        }
+        self.expiry_due = true;
         if (self.has_udp) {
             udp.sampleTick(self);
             udp.freePorts(self, udp.PORTS_PER_TICK);
-            var idx = self.sess_wheel.advance(self.sessions.items, self.now);
-            while (idx != NIL) {
-                const next = self.sessions.at(idx).wheel_next;
-                udp.onTimeout(self, idx);
-                idx = next;
-            }
             recovery.retry(self);
         }
         // A listener whose accept ran out of descriptors is armed again here.
@@ -1625,8 +1653,6 @@ pub const Worker = struct {
                 sys.info("worker {d}: accept: accepting again, {d} ms after running out", .{ self.id, ms }),
             .waiting => {},
         };
-        // Connections that outlive the drain window are cut off.
-        if (self.draining and self.now >= self.drain_deadline) self.forceClose();
         self.armTick();
     }
 
@@ -1780,7 +1806,7 @@ pub const Worker = struct {
         });
         var i: u32 = 0;
         while (i < self.conns.cap) : (i += 1) {
-            if (self.conns.at(i).state != .free) tcp.beginClose(self, i);
+            if (self.conns.at(i).state != .free) tcp.forceClose(self, i);
         }
         i = 0;
         while (i < self.sessions.cap) : (i += 1) {
@@ -3222,6 +3248,7 @@ const Fixture = struct {
     /// The worker's tick, as its timeout completes.
     fn tick(fx: *Fixture) void {
         fx.w.dispatch(posted(.{ .op = .tick }, negErrno(.TIME), 0));
+        fx.w.expire();
     }
 
     /// The same, once the kernel has had what the laps before it queued.
@@ -5868,6 +5895,25 @@ fn bytesBehindTick(fx: *Fixture, between: u32, comptime batch: usize) !void {
     try r.expectResets(false, false);
 }
 
+// Nothing of the relay's is behind the tick, only more completions than a lap
+// can be asked to look through first.
+test "a flood of completions does not put idle_timeout off" {
+    try Fixture.inChild(.{}, floodBehindTick);
+}
+
+fn floodBehindTick(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 50;
+    const r = try Relayed.open(fx);
+    _ = try w.ring.submit();
+    sys.sleepMs(100);
+    try postTick(w, 300);
+    var cqes: [8]linux.io_uring_cqe = undefined;
+    w.dispatchReady(&cqes);
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(r.ci).state);
+    try std.testing.expect(w.ring.cq_ready() > 0 or w.ring.cq_ring_needs_flush());
+}
+
 /// What a relay has at the drain deadline.
 const AtDeadline = enum {
     nothing,
@@ -5899,6 +5945,7 @@ fn endsAtDeadline(fx: *Fixture, has: AtDeadline) !void {
     const w = &fx.w;
     fx.cfg.drain_timeout_ms = 50;
     if (has == .pinned) fx.lc.zerocopy_min = 1;
+    if (has == .unread) for (0..64) |bid| w.br.take(@intCast(bid), 0, 1);
     const r = try Relayed.open(fx);
     const c = w.conns.at(r.ci);
     if (has == .arrived) _ = try w.ring.submit();
@@ -5909,8 +5956,6 @@ fn endsAtDeadline(fx: *Fixture, has: AtDeadline) !void {
         .nothing, .arrived => {},
         .held => c.dirs[1].send.arrived(tcp.sendEnv(w, r.ci, 1), 0, 100),
         .unread => {
-            for (0..64) |bid| w.br.take(@intCast(bid), 0, 1);
-            w.dispatch(posted(r.recv(0), negErrno(.NOBUFS), 0));
             try std.testing.expectEqual(rearm.State.short_of_buffers, c.dirs[0].arm.state);
             try std.testing.expectEqual(@as(usize, 1), linux.write(r.peer[0], "x", 1));
         },
