@@ -295,6 +295,16 @@ pub const Ports = struct {
         return null;
     }
 
+    /// Whether the table says already that `port` is too young for a flow to
+    /// `backend`. A look before a bind that names the port, to spare it: once
+    /// the port is held, `accept` decides.
+    pub fn young(self: *const Ports, backend: sys.Addr, port: u16) bool {
+        const t = self.rule.table orelse return false;
+        var source = backend;
+        source.port = port;
+        return t.restLeft(source, self.rule.after_ms) > 0;
+    }
+
     /// The port the kernel gave `fd`, if no run used it within Q (0 without a
     /// table). Else null, and the socket is no longer the caller's: it rests
     /// for what is left. A `guarded` one has a filter that dropped whatever

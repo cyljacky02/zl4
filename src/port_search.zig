@@ -31,15 +31,17 @@
 //! `FREE_NS` the next new flow of the family binds the port behind the one it
 //! found by itself, before the kernel is asked, and after a port had that way
 //! the one behind it (`Neighbour`). It is a guess, tried once: if the port may
-//! not be had, the kernel searches as it would have. In a block it is right
-//! until the block ends. After `GUESSES` right ones the kernel is asked all
+//! not be had, the kernel searches as it would have. None is made at a port
+//! that the table knows to be too young (`reuse.Ports.young`). In a block it is
+//! right until the block ends. After `GUESSES` right ones the kernel is asked all
 //! the same, for with ports to spare they would never end, and one search that
 //! was held up for other reasons would give every later flow a port that can
 //! be foreseen. With the free ports scattered a guess is mostly wrong, and
 //! that costs a bind that fails, some microseconds beside a search of tens.
-//! Ports come back in the order they were used, so what was taken in turn is
-//! free again in turn. A guess refuses no flow, and is no search: neither
-//! rest is charged for it.
+//! Where flows end in about the order they began in, what was taken in turn is
+//! also free again in turn. That is up to the traffic: one flow that outlives
+//! those after it leaves a gap. A guess refuses no flow, and is no search:
+//! neither rest is charged for it.
 //!
 //! A bind that names its port heeds neither the automatic range nor the
 //! reserved ports, so a guess stays within both as they were at the start
@@ -116,7 +118,7 @@ pub const Searches = struct {
 
 /// This many guesses in a row are had for one long search. Then the kernel is
 /// asked again: with ports to spare every guess is right, and only its search
-/// says that there are.
+/// says that there are. If it is long, the guesses go on where they were.
 pub const GUESSES = 32;
 
 /// One address family's guess at the next flow's port.

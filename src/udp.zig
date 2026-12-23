@@ -652,13 +652,17 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // Synchronous: no submission has named this descriptor yet.
     errdefer if (drawn) |d| d.rollback(w, family) else if (fd >= 0) sys.closeFd(fd);
     // Where the last search was long, the port behind the one it found is
-    // tried first (port_search.zig). Taken, the socket is as it was, and the
-    // kernel is asked. That call is not part of what the search cost.
+    // tried first (port_search.zig), unless the table says that it is too
+    // young: held, it would take a resting place and one of the flow's tries.
+    // Taken, the socket is as it was, and the kernel is asked.
     const neighbour = &w.port_neighbours[@backingInt(family)];
     const guess: ?u16 = if (drawn == null) neighbour.take(&w.shared.automatic_ports) else null;
     const guess_at = sys.nowNs();
-    const guessed = if (guess) |p| sys.bindPort(fd, server.addr.family, p) else false;
+    const guessed = if (guess) |p| !w.ports.young(server.addr, p) and sys.bindPort(fd, server.addr.family, p) else false;
     const search_at = if (guess != null) sys.nowNs() else guess_at;
+    // What a rest is charged for, on every way out: the socket and the search,
+    // not the guess between them.
+    const charged_from = began + (search_at -| guess_at);
     // A connected datagram socket gives us source filtering and a plain recv
     // for the return path. The session exists only once that connect has
     // succeeded: before it, nothing is published, acquired or counted, and a
@@ -673,7 +677,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
             // not the backend's, so no passive-health penalty. The flow's
             // next datagram asks again, once the search has been rested for.
             error.PortsUnavailable => {
-                searches.asked(began, sys.nowNs(), false);
+                searches.asked(charged_from, sys.nowNs(), false);
                 return refuseSource(w, moving);
             },
             error.SourceUnavailable => return refuseSource(w, moving),
@@ -692,16 +696,17 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // The search this took is rested for like the kernel's own. A held socket
     // has a port that had rested when it was bound.
     const port = if (drawn) |d| d.port(family) else w.ports.settle(&fd, server.addr, opts) catch |e| {
-        searches.asked(began, sys.nowNs(), true); // the ports were there
+        searches.asked(charged_from, sys.nowNs(), true); // the ports were there
         return refuse(w, moving, noSocket(e));
     };
     if (drawn == null) {
         const ended = sys.nowNs();
-        // The guess was no search, unless its port was too young, like any
-        // other can be, and `settle` has asked the kernel after all.
+        // The guess was no search, unless its port was too young after all (a
+        // run beside this one can have used it since the look before the bind)
+        // and `settle` has asked the kernel.
         const held = guessed and (port == guess or port == 0);
         if (held) neighbour.hit(guess.?) else {
-            searches.asked(began + (search_at -| guess_at), ended, port != null);
+            searches.asked(charged_from, ended, port != null);
             const long = ended -| search_at > port_search.FREE_NS;
             if (port) |p| neighbour.found(if (p != 0 or !long) p else (sys.localAddr(fd) catch sys.Addr{}).port, long);
         }
