@@ -120,7 +120,12 @@ ap.add_argument('--load', choices=cell_sustain.LOADS, default='two', help='susta
 ap.add_argument('--first', action='store_true', help='probe new admission at the exhausted parent')
 ap.add_argument('--move-adapter', action='store_true', help='requires cell_budget_move.patch (test build only)')
 ap.add_argument('--label', default='')
+ap.add_argument('--tries', type=int, default=1, help='which run of its setup this is; the runner counts')
 args = ap.parse_args()
+# With several workers the kernel's hash places the flows. It can leave one
+# worker too few to fill its arena, and then nothing has been judged: the
+# runner starts again in another namespace, SETUP_TRIES times at most.
+TRY_AGAIN, SETUP_TRIES = 4, 5
 
 
 def invalid(msg, **extra):
@@ -422,6 +427,8 @@ if sc == 'sustain':
     row.update(geometry=args.geometry, load=args.load, module_sha256=hashlib.sha256(Path(cell_sustain.__file__).read_bytes()).hexdigest(),
                role='control' if args.load == 'quiet' else 'requirement' if on else 'counterexample')
 row['checks'] = {}
+if workers > 1:
+    row['tries'] = args.tries
 
 
 def broken(name, cond):
@@ -762,6 +769,8 @@ with tempfile.TemporaryDirectory() as root:
                     pre_bad.append(f'shed at the wrong scope: {seen["shed"]}')
         elif expect_held is not None:
             if held0 != expect_held and not on:
+                if workers > 1 and args.tries < SETUP_TRIES and p.poll() is None:
+                    sys.exit(TRY_AGAIN)
                 invalid(f'pressure precondition: bufs_held {held0} != {expect_held}', row=row)
             # With several workers the hash decides which listeners' flows a
             # worker holds: one that holds only one listener's flows stops at

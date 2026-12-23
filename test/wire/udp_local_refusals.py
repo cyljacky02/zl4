@@ -293,7 +293,9 @@ listen udp {VIP[0]}:{VIP[1]} {{
                 # descriptors: socket() for a new flow fails with EMFILE.
                 before = settled()
                 log_before = log.read_text().count('\n')
-                free = lowest_free_fd(proc.pid)
+                # A health probe's socket is open for a moment: not one of
+                # the descriptors in use.
+                free = min(lowest_free_fd(proc.pid) for _ in range(50))
                 resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free, limit[1]))
                 result['descriptors_soft_limit'] = free
                 # Pressure precondition, independent of zl4's counters: the

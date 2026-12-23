@@ -22,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # `failed` that the row and a check may carry.
 wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version held_at buffers_held strays_sent
     request_after_strays_ms client_got client_got_again ledger asked requests_at_backend replies strays_at_client
-    sessions flows unanswered refused listener_drops log'
+    sessions flows unanswered refused listener_drops log tries'
   --details 'got again rejected ledger dropped strays other replies opened wrong unanswered exit')
 driver="$here/udp_early_datagram.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
@@ -36,7 +36,7 @@ for c in "${cases[@]}"; do
   locked=(flock -x -w 7200 "$lock")
   [ "$lock" != none ] || locked=()
   rc=0
-  "${locked[@]}" sudo -n timeout --kill-after=10s 150s unshare --net --fork bash -ec '
+  "${locked[@]}" sudo -n timeout --kill-after=10s "$([ "$c" = stranger ] && echo 300s || echo 150s)" unshare --net --fork bash -ec '
       ISOLATED_NET=$(readlink /proc/self/ns/net); export ISOLATED_NET
       [[ $ISOLATED_NET != $(readlink /proc/1/ns/net) ]]
       ip link set lo up

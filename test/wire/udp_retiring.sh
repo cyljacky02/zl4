@@ -29,7 +29,7 @@ here=$(dirname "$(realpath "$0")")
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--outcome status --fields 'issue topology mode spare variant rate order qdisc_before qdisc_after identity config
     initial events slots refused fresh drained late final total placement mid arrived_after_mid counterexample_fresh_refused
-    exit absent:empty receipts replies icmp log_events errors:empty errors_by_category:empty' --details checks)
+    tries exit absent:empty receipts replies icmp log_events errors:empty errors_by_category:empty' --details checks)
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
   wire_cases "$here/udp_retiring.py" 2 || exit 2

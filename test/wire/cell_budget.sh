@@ -26,7 +26,7 @@ wire_shape=(--fields 'role binary boot_id budget bulk_cell busy check_log check_
     held mixed new_while_retiring original pressure probes protected quiescent relief retained
     retiring second_wave window connects idle listener_pending phases plant
     geometry load module_sha256 probe_slip_ms shed busy_service ledger plateau cell stuck samples cost
-    proxy_said quiescent_ms retired_with_replies_pending')
+    proxy_said quiescent_ms retired_with_replies_pending tries')
 scenario=${2:-} label= prev=
 for a in "$@"; do
   [ "$prev" != --label ] || label=$a
@@ -36,8 +36,13 @@ done
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()
-rc=0 raw=$out.now
-"${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/cell_budget.py" "$@" > "$raw" < /dev/null || rc=$?
+raw=$out.now
+# Status 4: its setup was not reached, by chance, and it judged nothing.
+for tries in 1 2 3 4 5; do
+  rc=0
+  "${locked[@]}" sudo -n timeout 90s unshare -n python3 -IuB "$here/cell_budget.py" "$@" --tries "$tries" > "$raw" < /dev/null || rc=$?
+  [ "$rc" = 4 ] || break
+done
 printf 'rc=%s %s\n' "$rc" "$*" >&2
 st=0
 wire_judge "$out" "$out.raw" "${label:-$scenario}" "$label" "$rc" "$raw" scenario="$scenario" label="$label" || st=$?

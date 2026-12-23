@@ -165,7 +165,7 @@ threading.excepthook = _observer_excepthook
 
 
 # The most new connections or flows asked where one of several backends or
-# workers must take one. Each takes at least one in four on average.
+# workers must take one.
 DRAWS = 60
 
 
@@ -2312,9 +2312,13 @@ def case_held_borrow(r):
     old = Cohort(r, 'old_a', tuple(range(5001, 5013)), 's1', 'b1')
     hold = hold_class(px.p.pid)
     time.sleep(0.2)
-    th = hold.threads()
-    workers = [t for t, s in th.items() if s == hold.IO_URING_ENTER and t != px.p.pid]
-    r.checks['held.threads'] = dict(ok=True, threads=th, workers=workers)
+    # A worker in its tick is not idle at that instant: look again, for 2 s.
+    end, tries, workers = time.monotonic() + 2, 0, []
+    while len(workers) != 2 and time.monotonic() < end:
+        time.sleep(0.01 if tries else 0)
+        th, tries = hold.threads(), tries + 1
+        workers = [t for t, s in th.items() if s == hold.IO_URING_ENTER and t != px.p.pid]
+    r.checks['held.threads'] = dict(ok=True, threads=th, workers=workers, tries=tries)
     require(len(workers) == 2, f'two worker threads idle in io_uring_enter: {th}')
     require(hold.locate([1, 0, 1, 0, 1]), f'the policy found once in the process memory: {hold.ev}')
     w, other = workers
@@ -2611,12 +2615,16 @@ class Caught(Exception):
     """A planted fault was seen: the rest of the run says nothing more."""
 
 
-def tcp_key(port, payload):
+def tcp_key(port, payload, held=None):
+    """One new connection asked once, then closed, or kept open in `held`."""
     c = LEDGER.tcp_open(port)
     try:
         return tcp_ask(c, payload)
     finally:
-        c.close()
+        if held is None:
+            c.close()
+        else:
+            held.append(c)
 
 
 def until(cond, timeout):
@@ -2776,12 +2784,15 @@ class Together:
     def tcp_keys(self, name, port, want, n=6):
         """New connections, every one answered exactly and by one of `want`,
         and each of `want` answers: `n` of them if it is one backend. Which of
-        several takes a connection is a draw, so then as many as it takes, up
-        to DRAWS."""
-        seen, took = [], set()
-        while len(seen) < n if len(want) == 1 else len(seen) < DRAWS and not want <= took:
-            seen.append(tcp_key(port, f'{name}-{len(seen)}'.encode()))
+        several takes a connection is a draw that the busier one mostly loses,
+        so then as many as it takes, up to DRAWS, and they stay open until
+        then: the one that took the last is the busier for it."""
+        seen, took, held = [], set(), None if len(want) == 1 else []
+        while len(seen) < n if held is None else len(seen) < DRAWS and not want <= took:
+            seen.append(tcp_key(port, f'{name}-{len(seen)}'.encode(), held))
             took.add(seen[-1]['backend'])
+        for c in held or ():
+            c.close()
         self.check(name, took == want and all(t['echo_ok'] for t in seen), want=sorted(want), asked=len(seen), seen=seen)
 
     # -- phases
@@ -3337,7 +3348,7 @@ def draws_selftest(expect):
     def ask(answers, want=('g1', 'g2'), n=12):
         t, row, left = Together.__new__(Together), {}, iter(answers)
         t.check = lambda name, ok, **seen: row.update(seen, ok=ok)
-        with mock.patch.object(sys.modules[__name__], 'tcp_key', lambda port, payload: dict(zip(('backend', 'echo_ok'), next(left)))):
+        with mock.patch.object(sys.modules[__name__], 'tcp_key', lambda port, payload, held: dict(zip(('backend', 'echo_ok'), next(left)))):
             t.tcp_keys('x', 0, set(want), n=n)
         if not row['ok']:
             raise MetricsEvidence(f"{len(row['seen'])} asked")

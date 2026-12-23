@@ -262,6 +262,9 @@ def held_case(a, row, check, pid_text):
         check('the buffers were all held: a receive found none', m['buf_exhausted'] > before['buf_exhausted'])
 
 
+FLOODS = 5  # none got in on 1 run in 39 of the first 45 s
+
+
 def stranger_case(a, row, check):
     lo, hi = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
     require(hi - lo + 1 == STRANGER_PORTS, f'{STRANGER_PORTS} automatic ports')
@@ -274,8 +277,18 @@ def stranger_case(a, row, check):
     due = set()
     end = now() + 45  # the flood takes the guest's CPU: some flows a second
     # It gets in on a few flows of a hundred. Where it has not by then, the
-    # case has seen nothing yet and goes on for as long as its watchdog leaves.
-    while asked < 1500 and (now() < end or now() < end + 25 and not down(scrape(), 'rejected').get('early')):
+    # case has seen nothing yet, and goes on with another third program.
+    row['tries'] = 1
+    while asked < 1500:
+        if now() >= end:
+            if row['tries'] == FLOODS or down(scrape(), 'rejected').get('early'):
+                break
+            f.proc.kill()
+            f.proc.join()
+            f = child(flood, lo, hi)
+            f.recv()
+            row['tries'] += 1
+            end = now() + 45
         asked += 1
         c.sendto(b'q%d' % asked, VIP)
         try:

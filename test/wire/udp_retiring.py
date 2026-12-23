@@ -62,6 +62,7 @@ STATS = (HOST, 62702)
 BACKENDS = {'A': (HOST, 62710), 'B': (HOST, 62711), 'C': (HOST, 62712), 'D': (HOST, 62713)}
 CHECKS = {'A': (HOST, 62720), 'B': (HOST, 62721)}
 PAYLOAD = 1200
+SETUP_TRIES = 5  # of `simul`: one in about 130 leaves the flows piled up
 LEGACY = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_packets_down', 'udp_dropped',
           'conns_rejected', 'io_errors', 'sq_full', 'udp_sessions_moved', 'cq_overflow', 'bufs_held',
           'stale_gen', 'stale_free', 'udp_moves_attempted', 'udp_moves_deferred', 'udp_moves_failed',
@@ -188,8 +189,8 @@ def qdisc():
 
 
 class Lab:
-    def __init__(self, args, out, tmp):
-        self.args, self.out, self.tmp = args, out, tmp
+    def __init__(self, args, out, tmp, shm):
+        self.args, self.out, self.tmp, self.shm = args, out, tmp, shm
         self.udp = {}
         self.observers = {}
         self.clients = {}
@@ -676,20 +677,20 @@ def run_repeat(lab, args):
     return None
 
 
-def run_simul(lab, args):
-    out = lab.out
-    # Each worker maps max_conns / workers slots, at least 16.
-    per = 16
-    if not lab.start(config_for(args, 2, per)):
-        return 'startup'
+def place(lab, per, n):
+    """Flows from new clients until each ring has two bound to A and four free
+    slots: (that, ring -> [(client, backend, peer)], RECVs). The kernel's hash
+    can pile them onto one ring instead; a full ring would refuse its moves
+    for want of a slot, which is not the case under test."""
     rings = rings_for(lab.proc.pid, 2)
     state = recvs(rings)
-    on = {0: [], 1: []}       # ring -> [(client, backend, peer)]
+    on = {0: [], 1: []}
     for i in range(40):
-        if all(len([x for x in on[w] if x[1] == 'A']) >= 2 for w in (0, 1)):
+        ready = all(len([x for x in on[w] if x[1] == 'A']) >= 2 for w in (0, 1))
+        if ready or any(per - s < 4 for s in state):
             break
-        name = f's{i}'
-        lab.client(name, SLOW, 3000 + i)
+        name = f's{n}.{i}'
+        lab.client(name, SLOW, 3000 + 40 * n + i)
         before = state
         token = f'qopen:{name}'
         lab.clients[name].sendto(token.encode(), VIP)
@@ -700,11 +701,30 @@ def run_simul(lab, args):
         require(sorted(change) == [0, 1], f'ambiguous owner {change}')
         r = lab.receipts_of(token.encode())[0]
         on[change.index(1)].append((name, r[0], tuple(r[2])))
-    require(all(len([x for x in on[w] if x[1] == 'A']) >= 2 for w in (0, 1)), f'setup: {on}')
-    # The kernel's hash can pile the setup onto one ring; a full ring would
-    # refuse its moves for want of a slot, which is not the case under test.
-    state = recvs(rings)
-    require(all(per - n >= 4 for n in state), f'setup: a ring has fewer than 4 free slots {state} of {per}')
+    return ready and all(per - s >= 4 for s in state), on, state
+
+
+def run_simul(lab, args):
+    out = lab.out
+    # Each worker maps max_conns / workers slots, at least 16.
+    per = 16
+    # Only this setup is tried again, with another proxy, other clients and a
+    # port record of its own, so that nothing of an earlier try is counted.
+    for n in range(SETUP_TRIES):
+        out['tries'] = n + 1
+        record = ''
+        if n:
+            (lab.shm / str(n)).mkdir(0o700)
+            record = f'udp_reuse_dir {lab.shm / str(n)}\n'
+        if not lab.start(record + config_for(args, 2, per)):
+            return 'startup'
+        placed, on, state = place(lab, per, n)
+        if placed:
+            break
+        rc = lab.stop()
+        if rc != 0:
+            out['errors'].append(f'[exit] proxy exit {rc} after try {n + 1}')
+    require(placed, f'setup, {SETUP_TRIES} times: two flows on A and four free slots on each ring, last {state} of {per}, {on}')
     lab.client('sib', HOST, 3400)
     sib = lab.exchange('sib', 'open:sib', SIBLING, 'C')
     out['placement'] = on
@@ -896,9 +916,9 @@ def main():
         }
         labelled = ADAPTER in out['identity']['zl4_version']
         require(labelled == (args.topology != 'pinned'), f'{args.topology} runs on the {"product" if labelled else "labelled adapter"} alone')
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory(dir='/dev/shm') as shm:
             args.zl4 = zl4
-            lab = Lab(args, out, Path(tmp))
+            lab = Lab(args, out, Path(tmp), Path(shm))
             for k in 'ABCD':
                 lab.backend(k)
             lab.checks = {k: listen_tcp(a) for k, a in CHECKS.items()}

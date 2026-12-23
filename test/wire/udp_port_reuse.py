@@ -440,8 +440,13 @@ def heard(a, td, row, check, end):
     until(lambda: scrape()['udp_ports_resting'] == 1, 2, 'the flow ends and its port rests')
     if end == 'cut':
         z.pid = z.p.pid
-        tids = [t for t in map(int, os.listdir(f'/proc/{z.pid}/task'))
-                if Path(f'/proc/{z.pid}/task/{t}/syscall').read_text().split()[0] == str(NR['enter'])]
+        # In its tick it does not, at that instant: look again, for 2 s.
+        look_end, tids, row['tries'] = now() + 2, [], 0
+        while len(tids) != 1 and now() < look_end:
+            time.sleep(0.01 if row['tries'] else 0)
+            row['tries'] += 1
+            tids = [t for t in map(int, os.listdir(f'/proc/{z.pid}/task'))
+                    if Path(f'/proc/{z.pid}/task/{t}/syscall').read_text().split()[0] == str(NR['enter'])]
         require(len(tids) == 1, f'one worker waits in its ring: {tids}')
         Stopped(z, tids[0])
     time.sleep(max(0, p.last_use(port) + 2.5 - now()))

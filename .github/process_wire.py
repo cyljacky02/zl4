@@ -275,7 +275,7 @@ ADAPTER_PATCH = 'docs/research/data/2026-12-22-issue172-tip/movement-test-adapte
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
 POLICY_FAULT_ROW = wv.Shape(fields='policy_case said')
-COUNTEREXAMPLE_ROW = wv.Shape(fields='kernel boot_id sha256 version said')
+COUNTEREXAMPLE_ROW = wv.Shape(fields='kernel boot_id sha256 version said tries')
 OWNERSHIP_ROW = wv.Shape(fields='''uid net pid exit stop_ms fds limit warm pressure silent_before silent_after
     held_at_start held_after listener_pids stats_pids metrics_start metrics_after check_sources relays cpu_s
     busiest_thread_s window_s answer_after_release_ms queued_at_stop''')
@@ -509,7 +509,7 @@ def adapt_counterexamples(steps, out):
         checks = dict(one_row=bool(r), counterexample=r.get('role') == 'counterexample',
                       violated=st['rc'] == r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
                       for_the_planted_reason=any('quiet listener 0/12 before relief' in v for v in r.get('violations') or []))
-        rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version')}, case=st['id'], checks=checks,
+        rows.append(judged(dict({k: r.get(k) for k in ('kernel', 'boot_id', 'sha256', 'version', 'tries')}, case=st['id'], checks=checks,
                                 said=r.get('violations')), {'case': st['id']}, 0 if all(checks.values()) else 1, COUNTEREXAMPLE_ROW))
     return rows
 
