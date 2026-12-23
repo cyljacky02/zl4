@@ -37,6 +37,19 @@ def write(path, value):
     path.write_text(value if isinstance(value, str) else json.dumps(value) + '\n')
 
 
+def attempt(rid, ident, **kw):
+    """One attempt of a cell_sustain row as cell_budget.sh keeps it, as good as its case can be."""
+    fault = pw.SUSTAIN_FAULTS.get(rid)
+    counter = '-off#' in rid
+    # The adapter's own checks are listed for a row that must fail; its attempt has the rules of any other.
+    checks = {n: True for n in pwt.names('cell_sustain', 'constrained-one#0' if fault or counter else rid, ident)}
+    why = [f'{fault}: planted'] if fault else ['protected_udp_on_time: late'] if counter else []
+    checks |= {w.split(':')[0]: False for w in why}
+    return dict(scenario='sustain', case=rid, label=rid, role='counterexample' if counter else 'requirement', kernel=ident['kernel'], boot_id=ident['boot_id'],
+                sha256=ident['sha256'], version=ident['version'], checks=checks, violations=why, exit=0, plant=fault and rid.split('-')[2][:-2],
+                verdict='fail' if why else 'pass', driver_rc=1 if why else 0) | kw
+
+
 def lane(root, kernel, sha, arch, names, suffix='', only=''):
     """One lane's evidence, as process_wire_test makes it, for this machine."""
     pwt.KERNEL, pwt.SHA, pwt.BOOT = f'{kernel}-generic', sha, f'boot-{arch}-{kernel}'
@@ -48,8 +61,13 @@ def lane(root, kernel, sha, arch, names, suffix='', only=''):
     for name in names:
         s = pw.SUITES[name]
         status += json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
-                                  rcs={i or name: int(s.fails) for i, _, _ in s.steps})) + '\n'
-        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident)) + '\n' for r in s.rows))
+                                  rcs={i or name: attempt(i, ident)['driver_rc'] if s.again else int(s.fails) for i, _, _ in s.steps})) + '\n'
+        if s.again:
+            write(d / name / 'judged.jsonl', ''.join(json.dumps(attempt(r, ident)) + '\n' for r in s.rows))
+            rows = pw.adapt_sustain([], d / name)
+        else:
+            rows = [pwt.row(name, r, ident) for r in s.rows]
+        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(r) + '\n' for r in rows))
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
 
@@ -238,6 +256,40 @@ def excuse_a_skip(e):
              (f'run test {suite} 1 pass, 2 skip', f'run test {suite} 0 pass, 3 skip'))(e)
 
 
+LATE = {'precondition.probe_sent_on_time': False}
+
+
+def tried(rid, *changes):
+    """The attempts of one row: an invalid one for each change, late as its driver was, then a valid one. A change is what
+    else the attempt shows: checks that failed, and fields."""
+    def edit(e):
+        d = e / 'arm64/6.12.115/timed/6.12.115'
+        ident, path = json.loads((d / 'identity.json').read_text()), d / 'cell_sustain/judged.jsonl'
+        rows = [json.loads(ln) for ln in path.read_text().splitlines()]
+        good, rcs = attempt(rid, ident), {}
+        for n, change in enumerate([*changes, None], 1):
+            label = rid + (f'@{n}' if n > 1 else '')
+            r = good if change is None else good | dict(verdict='error', driver_rc=2, invalid='probe_sent_on_time: the prober fell behind its clock',
+                                                        checks=good['checks'] | LATE | {k: False for k in change.get('broken', ())},
+                                                        violations=good['violations'] + [f'{k}: seen' for k in change.get('broken', ())]) | {
+                                                            k: v for k, v in change.items() if k != 'broken'}
+            r, rcs[label] = r | dict(label=label, case=label), r['driver_rc']
+            rows = [r if x['label'] == rid else x for x in rows] if n == 1 else [*rows, r]
+        path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        write(d / 'cell_sustain/run/rows.jsonl', ''.join(json.dumps(r) + '\n' for r in pw.adapt_sustain([], d / 'cell_sustain')))
+        st = json.loads((d / 'status.jsonl').read_text())
+        pwt.status(d, 'cell_sustain', rcs=st['rcs'] | rcs)
+    return edit
+
+
+def without_attempt(label):
+    def edit(e):
+        tried(label.split('@')[0], {}, {})(e)
+        path = e / 'arm64/6.12.115/timed/6.12.115/cell_sustain/judged.jsonl'
+        path.write_text(''.join(ln + '\n' for ln in path.read_text().splitlines() if json.loads(ln)['label'] != label))
+    return edit
+
+
 def pack(d, lane_dir):
     import tarfile
     d.mkdir(parents=True, exist_ok=True)
@@ -313,6 +365,26 @@ CASES = {
     # 6: a suite's rows without what they are there to show.
     'rows that checked only that they relayed': (lambda e: rows_of(e, 'udp_source_exhaustion', lambda rows: [
         r | dict(checks={'relayed': True}) for r in rows]), ('failed', 'not the checks process-wire-checks.json requires')),
+    # #185: five attempts at a row that is invalid, and what an invalid one still shows.
+    'a row that took five attempts': (tried('constrained-tcp#2', {}, {}, {}, {}), None),
+    'a row that took six': (tried('constrained-tcp#2', {}, {}, {}, {}, {}), ('failed', 'want each once, in order, 5 at most')),
+    'an attempt that is not kept': (without_attempt('constrained-tcp#2@2'), ('failed', 'constrained-tcp#2@2: the attempt that exited 2 is not kept')),
+    'a damaged message in an invalid attempt': (tried('constrained-one#1', dict(broken=['protected_udp_whole_and_once'])),
+                                                ('failed', 'constrained-one#1: fail: in an invalid attempt: protected_udp_whole_and_once')),
+    'the same in a fourth attempt': (tried('constrained-one#1', {}, {}, {}, dict(broken=['busy_whole_and_once'])), ('failed', 'in an invalid attempt: busy_whole')),
+    'lost TCP bytes in an invalid attempt': (tried('default-tcp#0', dict(broken=['stuck_tcp_exact_both_ways'])), ('failed', 'in an invalid attempt: stuck_tcp')),
+    'a counter that moved in an invalid attempt': (tried('default-two-off#4', dict(broken=['no_unexpected_counters'])),
+                                                   ('failed', 'default-two-off#4: fail: in an invalid attempt: no_unexpected')),
+    'a zl4 that ended in an invalid attempt': (tried('default-one#0', dict(exit=-11, ended=-11)), ('failed', 'zl4 ended by itself with status -11')),
+    'a relay that was cut, and with it its driver': (tried('default-one#0', dict(checks={}, exit=3, invalid='assertion: AssertionError("prober crashed: '
+                                                                                'ConnectionResetError: [Errno 104] Connection reset by peer\\n")')),
+                                                     ('failed', 'a connection or a message was cut: ConnectionResetError')),
+    'a driver that failed by itself': (tried('default-one#0', dict(checks={}, exit=3, invalid="assertion: AssertionError('prober said nothing in 15 s')")), None),
+    'an invalid attempt that does not say': (tried('default-one#0', dict(checks=LATE)), ('failed', 'it does not say whether protected_udp_whole_and_once')),
+    'an invalid attempt for another reason': (tried('default-one#0', dict(checks={'proxy_exit_0': True}, invalid='it was slow')), ('failed', 'for no reason of the contract')),
+    'late quiet messages in an invalid attempt': (tried('default-one#0', dict(broken=['protected_udp_on_time', 'recovered_tcp_within_1s'])), None),
+    'an invalid attempt of a planted cut': (tried('constrained-one-cut#0', {}), None),
+    'a reply twice beside a planted cut': (tried('constrained-one-cut#0', dict(ledger=dict(twice=1))), ('failed', 'busy replies: 1 twice')),
     'a repetition missing': (lambda e: edit_comparison(e, lambda r: r[:-1]), ('failed', '4 valid repetitions, want 5')),
     'a comparison control missed': (lambda e: edit_comparison(e, lambda r: [x | dict(account=account()) if x['case'] == 'C-dup-nginx' else x for x in r]),
                                     ('failed', 'control C-dup-nginx was not detected')),

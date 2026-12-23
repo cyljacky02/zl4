@@ -586,7 +586,7 @@ def run(lab, plan, p, row, broken, scratch):
     udp.settimeout(2)
     udp.connect(plan.q)
     udp.send(b'warm')
-    assert udp.recv(64) == b'warm'
+    assert udp.recv(64) == b'warm', 'damaged: the first answer'
     tcp = socket.create_connection(plan.t, 2)
     tcp.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     if plan.busy:

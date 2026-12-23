@@ -91,9 +91,11 @@ class Verdict:
     """The pieces in order: (environment, piece, state, reasons)."""
 
     def __init__(self):
-        self.pieces = []
+        self.pieces, self.notes = [], {}
 
-    def add(self, where, what, reasons=(), missing=False):
+    def add(self, where, what, reasons=(), missing=False, note=''):
+        if note:
+            self.notes[where, what] = note
         reasons = list(dict.fromkeys(reasons))
         self.pieces.append((where, what, 'missing' if missing else 'failed' if reasons else 'present', reasons))
 
@@ -146,7 +148,7 @@ def lane(v, where, root, kernel, a, names):
         elif not (root / kernel / n).is_dir():
             v.add(where, n, ['no rows'], missing=True)
         else:
-            v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'])
+            v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'], note=table.get(n, {}).get('attempts'))
 
 
 def one_dir(root, pattern):
@@ -323,7 +325,7 @@ def show(v, said, commit):
         if w != where:
             print(f'\n{w}')
             where = w
-        print(f'  {state:8} {what}')
+        print(f'  {state:8} {what}' + (f': {v.notes[w, what]}' if (w, what) in v.notes else ''))
         for r in reasons[:8]:
             print(f'             {r[:400]}')
         if len(reasons) > 8:
@@ -374,7 +376,7 @@ def main():
     show(v, said, a.commit)
     if a.json:
         a.json.write_text(json.dumps(dict(commit=a.commit, go=v.go, comparison=list(said), pieces=[
-            dict(zip(('where', 'what', 'state', 'reasons'), p)) for p in v.pieces]), indent=1) + '\n')
+            dict(zip(('where', 'what', 'state', 'reasons'), p), note=v.notes.get(p[:2], '')) for p in v.pieces]), indent=1) + '\n')
     return 0 if v.go else 1
 
 

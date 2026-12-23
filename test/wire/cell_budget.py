@@ -487,7 +487,7 @@ with tempfile.TemporaryDirectory() as root:
         deadline = time.monotonic() + 6
         while f'{workers}/{workers} workers running' not in log.read_text():
             if p.poll() is not None or time.monotonic() > deadline:
-                invalid('proxy did not start', log=log.read_text()[-800:])
+                invalid('proxy did not start', log=log.read_text()[-800:], ended=p.poll())
             time.sleep(.005)
         row['launch_cell_lines'] = [ln for ln in log.read_text().splitlines() if ' cell ' in ln or 'contention' in ln][:40]
 
@@ -1183,7 +1183,9 @@ with tempfile.TemporaryDirectory() as root:
                 rc = p.wait()
                 row['exit'] = 'killed'
             row.setdefault('exit', rc)
-        if broken('proxy_exit_0', row.get('exit') not in (0, None)):
+        elif sc == 'sustain':  # by itself, whatever made the row invalid then
+            row['ended'] = row['exit'] = p.returncode
+        if broken('proxy_exit_0', 'ended' in row or row.get('exit') not in (0, None)):
             row['proxy_log_tail'] = log.read_text()[-800:]
             if status == 0:
                 status = 1

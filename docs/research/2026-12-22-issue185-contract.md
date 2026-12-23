@@ -101,9 +101,25 @@ running. A capability shown on arm64 is not claimed as a deadline on x86_64.
 
 ## What makes a row invalid
 
-An invalid row says nothing about zl4. It is kept, and the row is run once more
-after the list; if that is invalid too, the value is missing, and is reported
-as missing. A row is **never** invalid for a quiet message that came late.
+An invalid attempt says nothing about time. It is kept, and the row is run
+again after the list, **five attempts in all** at most; if the fifth is invalid
+too, the value is missing, and is reported as missing. A row is **never**
+invalid for a quiet message that came late. The verdict wants every attempt
+present, in order, and says beside it how many each row took.
+
+An invalid attempt is still read for what neither the driver's lateness nor any
+other reason below can cause: a message damaged, cut short, at the wrong
+recipient or there twice; TCP bytes lost or altered, or a relay cut; a zl4 that
+ended; a counter that must stay 0. **Any of these is a failure of the row, and
+no further attempt replaces it.** So is a measured attempt that does not say.
+One in which a peer or the driver failed (5) has no account of its messages: it
+is read for a zl4 that ended and for a connection or a first answer that broke.
+
+*Changed on 2026-12-23, before any counted row.* Until then a row had one more
+attempt, and nothing was read in an invalid one. Of 299 first attempts kept
+until then 25 were invalid by rule 1, which at 124 rows a run leaves one of
+them without a value in more than half of all runs, whatever zl4 does. The
+limits below are as they were.
 
 1. The quiet client fell behind its own clock: any send more than 20 ms late,
    or more than 1 % over 10 ms.
@@ -142,7 +158,7 @@ as missing. A row is **never** invalid for a quiet message that came late.
 
 ## Reported beside the verdict
 
-For each row, without a limit: the quiet services' on-time share, median and
+For each row, without a limit: the attempts it took; the quiet services' on-time share, median and
 oldest wait (an unanswered message counts until the row's end); useful, late
 and missing busy datagrams by listener and step; sheds by scope and kind; the
 kernel's drops; the time to quiescence; the worker's CPU time in all and per

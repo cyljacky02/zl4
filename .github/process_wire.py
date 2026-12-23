@@ -109,7 +109,7 @@ class Suite:
                  fails=False, shape=None, own='', lab=False, again=False, readings=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
         self.lab = lab      # timed: only a laboratory guest runs it, by --only
-        self.again = again  # a step whose row is invalid (exit 2) runs once more after the others, labelled @2
+        self.again = again  # a step whose row is invalid (exit 2) runs again after the others: see "Attempts"
         self.readings = readings  # its checks' names hold what was read: see `check_names`
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
@@ -528,18 +528,102 @@ def adapt_unfunded(steps, out):
     return rows
 
 
-def adapt_sustain(steps, out):
-    """The judged rows as they are, but for those without the profile: a pass
-    is one that failed its quiet bound and nothing else. One with a fault
-    planted passes if it failed the rule the fault is for."""
-    path, rows = out / 'judged.jsonl', []
+# Attempts. A row of cell_sustain that is invalid runs again after the list,
+# ATTEMPTS times in all, labelled @2, @3 ...; judged.jsonl keeps every one
+# (docs/research/2026-12-22-issue185-contract.md, "What makes a row invalid").
+# An invalid attempt says nothing about time, but it is read for what no
+# lateness of the driver can cause. If it shows that, it is the row.
+ATTEMPTS = 5
+NOT_BY_LATENESS = ('protected_udp_whole_and_once', 'protected_tcp_exact_both_ways', 'no_unexpected_counters', 'io_errors_are_failed_sends',
+                   'busy_whole_and_once', 'stuck_tcp_exact_both_ways')
+CUT_OFF = 'damaged|ConnectionResetError|ConnectionAbortedError|ConnectionRefusedError|BrokenPipeError|EOFError'
+
+
+def attempt_of(label):
+    """('constrained-tcp#2', 3) of 'constrained-tcp#2@3'."""
+    row, at, n = str(label).partition('@')
+    return row, int(n) if n.isdigit() else 1 if not at else 0
+
+
+def beyond_lateness(r):
+    """What an invalid attempt shows that its driver's lateness, or any other
+    reason for calling it invalid, cannot have caused, or does not say."""
+    label, checks = attempt_of(r.get('label'))[0], r.get('checks') or {}
+    said = {v.partition(':')[0]: v for v in r.get('violations') or []}
+    out = [said.get(k, k) for k in NOT_BY_LATENESS if checks.get(k, True) is not True and k != SUSTAIN_FAULTS.get(label)]
+    busy = r.get('busy_service') or {}
+    # Of a planted cut only the empty replies are the plant's.
+    out += [f'busy replies: {busy["wrong"][:3]} wrong'] if busy.get('wrong') else []
+    out += [f'busy replies: {n} twice' for n in [(r.get('ledger') or {}).get('twice')] if n]
+    out += [f'exchanges: {n} answered twice' for n in [(busy.get('exchange') or {}).get('twice')] if n]
+    why, crashed = str(r.get('invalid') or ''), str(r.get('invalid')).startswith('assertion: ')
+    if r.get('ended') is not None:
+        out.append(f'zl4 ended by itself with status {r["ended"]}')
+    elif r.get('exit') not in ((0, 3, None) if crashed else (0, None)):  # 3: its driver gave up with work still pending
+        out.append(f'zl4 ended with status {r["exit"]}')
+    if crashed:
+        out += [f'a connection or a message was cut: {x}' for x in re.findall(f'(?:{CUT_OFF})[^\\\\"\']*', why)[-1:]]
+        return out
+    if not any(k.startswith('precondition.') and v is not True for k, v in checks.items()):
+        return out + [f'invalid for no reason of the contract: {why[:200]}']
+    load = label.split('#')[0].split('-')[1:2]
+    read = NOT_BY_LATENESS[:4] + ('proxy_exit_0',) + NOT_BY_LATENESS[4:5] * (load != ['quiet']) + NOT_BY_LATENESS[5:] * (load == ['tcp'])
+    return out + [f'it does not say whether {k}' for k in read if k not in checks]
+
+
+def attempts_in(out):
+    """{row: its attempts, in the order they ran} of judged.jsonl."""
+    path, rows = out / 'judged.jsonl', {}
     for r in parsed(path.read_text()) if path.exists() else []:
-        first = str(r.get('label')).removesuffix('@2')
-        if first != r.get('label'):      # the second attempt stands for an invalid first; both stay in judged.jsonl
-            rows = [x for x in rows if x['label'] != first]
-            r.update(label=first, case=first)
+        rows.setdefault(attempt_of(r.get('label'))[0], []).append(r)
+    return rows
+
+
+def attempt_problems(s, out, rcs, ident):
+    """Where a suite's kept attempts are not the ones it made, five at most,
+    each on this machine and binary, or its rows not what they give."""
+    bad, kept = [], attempts_in(out)
+    for label, rows in kept.items():
+        if [r['label'] for r in rows] != [label + (f'@{n}' if n > 1 else '') for n in range(1, len(rows) + 1)] or len(rows) > ATTEMPTS:
+            bad.append(f'{label}: attempts {", ".join(r["label"] for r in rows)}, want each once, in order, {ATTEMPTS} at most')
+        for r in rows[:-1]:
+            if not r.get('invalid') or r.get('verdict') != 'error':
+                bad.append(f'{r["label"]}: another attempt followed one that was not invalid')
+        bad += [f'{r["label"]}: ran with {k} {v[:120]}, not {ident[k]}' for r in rows for k, v in attested(r) if v != ident[k]]
+    made = {r['label']: r.get('driver_rc') for rows in kept.values() for r in rows}
+    bad += [f'{k}: the attempt that exited {rc} is not kept as such' for k, rc in rcs.items() if made.get(k) != rc]
+    bad += [f'{k}: an attempt that this run did not make' for k in made if k not in rcs]
+    try:
+        rows = [wv.loads(ln) for ln in (out / 'run/rows.jsonl').read_text().splitlines()]
+        if rows != [json.loads(json.dumps(r, default=str)) for r in globals()[f'adapt_{s.adapter}']([], out)]:
+            bad.append('rows.jsonl is not what the attempts give')
+    except (OSError, wv.Malformed):
+        pass  # said already
+    return bad
+
+
+def attempts_said(out):
+    """How many attempts the rows took, for beside the verdict."""
+    took = {label: len(rows) for label, rows in attempts_in(out).items()}
+    more = ', '.join(f'{label} {n}' for label, n in took.items() if n > 1)
+    return f'{len(took)} rows in {sum(took.values())} attempts' + (f'; more than one: {more}' if more else '')
+
+
+def adapt_sustain(steps, out):
+    """Of each row the attempt that counts: the first that is valid or shows
+    what lateness cannot cause, or the last. As it is, but for those without
+    the profile: a pass is one that failed its quiet bound and nothing else.
+    One with a fault planted passes if it failed the rule the fault is for."""
+    rows = []
+    for label, tried in attempts_in(out).items():
+        r = next((r for r in tried if not r.get('invalid') or beyond_lateness(r)), tried[-1])
+        r.update(label=label, case=label, attempts=len(tried))
+        if r.get('invalid') and (shown := beyond_lateness(r)):
+            r.update(verdict='fail', violations=[f'in an invalid attempt: {x}' for x in shown])
         rows.append(r)
     for n, r in enumerate(rows):
+        if r.get('invalid') and r['verdict'] == 'fail':
+            continue
         said, fault = r.get('violations') or [], SUSTAIN_FAULTS.get(r['label'])
         if '-off#' not in r['label'] and not fault:
             continue
@@ -549,7 +633,7 @@ def adapt_sustain(steps, out):
         else:
             checks |= dict(counterexample=r.get('role') == 'counterexample',
                            only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
-        rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version')}, case=r['label'],
+        rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version', 'attempts')}, case=r['label'],
                               checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
         rows[n]['label'] = r['label']
     return rows
@@ -939,8 +1023,11 @@ def run_suite(name, s, a, work, deadline):
             stdout = cap.read()
             err.write(stdout)
         steps.append(dict(id=sid, rc=rc, stdout=stdout))
-        if s.again and rc == 2 and not sid.endswith('@2'):
-            todo.append((sid + '@2', argv[:-1] + [argv[-1] + '@2'], env))
+        if s.again and rc == 2:
+            label, n = attempt_of(sid)
+            kept = attempts_in(out).get(label) or [{}]
+            if n < ATTEMPTS and kept[-1].get('invalid') and not beyond_lateness(kept[-1]):
+                todo.append((f'{label}@{n + 1}', argv[:-1] + [f'{label}@{n + 1}'], env))
         if rc == 124 and time.monotonic() >= end:
             break
     (out / 'step.out').unlink()
@@ -959,7 +1046,7 @@ def run_suite(name, s, a, work, deadline):
             os.kill(pid, signal.SIGKILL)
     rcs = {st['id'] or name: st['rc'] for st in steps}
     return dict(suite=name, seconds=round(time.monotonic() - t0, 1),
-                steps=sum(not str(st['id']).endswith('@2') for st in steps), want_steps=len(s.steps), rcs=rcs,
+                steps=sum(not s.again or attempt_of(st['id'])[1] == 1 for st in steps), want_steps=len(s.steps), rcs=rcs,
                 problems=problems)
 
 
@@ -1052,6 +1139,7 @@ def suite_problems(lane, name, st, ident):
         for key, value in attested(r):
             if value != ident[key] and not (key == 'version' and value.startswith(ident[key] + '\n')):
                 bad.append(f'{where} ran with {key} {value[:120]}, not {ident[key]}')
+    bad += attempt_problems(s, lane / name, st['rcs'], ident) if s.again else []
     bad += [f'{rid}: no row' for rid in s.rows if rid not in seen]
     bad += [f'{rid}: {n} rows, want 1' for rid, n in seen.items() if n != 1]
     return bad
@@ -1091,7 +1179,8 @@ def lane_problems(root, kernel, a):
         problems = suite_problems(lane, name, mine[0], ident) if len(mine) == 1 else [f'{len(mine)} runs of this suite, want 1']
         rows = lane / name / 'run/rows.jsonl'
         table.append(dict(suite=name, rows=len(rows.read_text().splitlines()) if rows.exists() else 0,
-                          seconds=mine[0]['seconds'] if mine else 0, problems=problems))
+                          seconds=mine[0]['seconds'] if mine else 0, problems=problems,
+                          attempts=attempts_said(lane / name) if SUITES[name].again else ''))
         bad += [f'{name}: {p}' for p in problems]
     return bad, table
 
@@ -1107,6 +1196,9 @@ def report(kernels, a):
                   '| Suite | Rows | Seconds | |', '|---|---|---|---|']
         lines += [f"| {t['suite']} | {t['rows']} | {t['seconds']} | {'pass' if not t['problems'] else 'FAIL'} |" for t in table]
         rows = sum(t['rows'] for t in table)
+        for t in table:
+            if t['attempts']:
+                print(f"process-wire {k}: {t['suite']}: {t['attempts']}")
         print(f"{'LAB ' if lab(a) else ''}process-wire {k}: {len(table)} suites, {rows} rows, {len(bad)} problems. {NOTE}")
     if os.environ.get('GITHUB_STEP_SUMMARY') and a.cmd == 'verify':
         with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
