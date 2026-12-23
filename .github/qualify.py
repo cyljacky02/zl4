@@ -151,6 +151,17 @@ def lane(v, where, root, kernel, a, names):
             v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'], note=table.get(n, {}).get('attempts'))
 
 
+def attempts(root):
+    """{number: directory} of the attempts at one place."""
+    return {int(d.name): d for d in sorted(root.glob('[0-9]*'), key=lambda d: int(d.name)) if d.is_dir()}
+
+
+def the_set(v, where, root, what):
+    """The directory of the one set of this place that counts, or None."""
+    found = attempts(root)
+    return found[max(found)] if found else None
+
+
 def one_dir(root, pattern):
     found = sorted(root.glob(pattern))
     return found[0] if len(found) == 1 else None
@@ -233,9 +244,10 @@ def arm64(v, root, commit, work):
     for kernel in ARM_KERNELS:
         boots = {}
         for kind in ('product', 'timed', 'adapter'):
-            d, where = root / 'arm64' / kernel / kind, f'arm64 {kernel} {kind}'
-            if not d.is_dir():
-                d = unpacked(d.with_name(kind + '.tar.gz'), work / f'arm64-{kernel}-{kind}')
+            where = f'arm64 {kernel} {kind}'
+            d = the_set(v, where, root / 'arm64' / kernel / kind, 'set') or work / 'none'
+            if not (d / kernel).is_dir():
+                d = unpacked(d / f'{kind}.tar.gz', work / f'arm64-{kernel}-{kind}')
             suffix, ident = '', d / kernel / 'identity.json'
             try:
                 # The suffix is the build's own word; its form is the contract's.
@@ -257,7 +269,8 @@ def matched_cost(v, root, commit):
     if it qualifies on both kernels: it is reported, and is no pass of D."""
     tool, qualify = ROOT / 'test/wire/udp_matched_cost_verify_v4.py', {}
     for kernel in ARM_KERNELS:
-        where, archive, manifest = f'arm64 {kernel}', root / f'matched-cost/{kernel}.tar.gz', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
+        where, manifest = f'arm64 {kernel}', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
+        archive = (the_set(v, where, root / f'matched-cost/{kernel}', "#184's matched-cost lane") or root / 'none') / 'lane.tar.gz'
         gone = [what for what, there in ((f'{tool.name} is not in this tree', tool.exists()), ('no committed manifest', manifest), ('no exported lane', archive.exists())) if not there]
         if gone:
             v.add(where, "#184's matched-cost lane", gone, missing=True)
@@ -286,6 +299,7 @@ def matched_cost(v, root, commit):
 
 
 def comparison(v, root, commit, digest):
+    root = the_set(v, 'comparison', root, 'session') or root / 'none'
     rows, session = root / 'rows.jsonl.gz', root / 'SESSION.json'
     if not rows.exists() or not session.exists():
         v.add('comparison', 'five valid repetitions of every cell', ['no rows.jsonl.gz or no SESSION.json'], missing=True)

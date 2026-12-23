@@ -14,6 +14,7 @@ import shutil
 import subprocess as sp
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -37,6 +38,19 @@ def write(path, value):
     path.write_text(value if isinstance(value, str) else json.dumps(value) + '\n')
 
 
+# When the synthetic sets ran, and the host's load meanwhile: one line every ten seconds, as hostload.sh writes them.
+T0 = 1_800_000_000
+
+
+def load_log(begin, end, busy=(), lead=600, step=10, idle=1.5):
+    """From ten quiet minutes before `begin` to just after `end`; `busy` are (first sample after `begin`, how many, load)."""
+    out = []
+    for i, t in enumerate(range(begin - lead - 10, end + 21, step)):
+        n = i - (lead + 10) // step
+        out.append(f"{t} {{ {next((x for a, k, x in busy if a <= n < a + k), idle):.2f} 2.00 2.00 }}\n")
+    return ''.join(out)
+
+
 def attempt(rid, ident, **kw):
     """One attempt of a cell_sustain row as cell_budget.sh keeps it, as good as its case can be."""
     fault = pw.SUSTAIN_FAULTS.get(rid)
@@ -50,7 +64,7 @@ def attempt(rid, ident, **kw):
                 verdict='fail' if why else 'pass', driver_rc=1 if why else 0) | kw
 
 
-def lane(root, kernel, sha, arch, names, suffix='', only=''):
+def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
     """One lane's evidence, as process_wire_test makes it, for this machine."""
     pwt.KERNEL, pwt.SHA, pwt.BOOT = f'{kernel}-generic', sha, f'boot-{arch}-{kernel}'
     d = root / kernel
@@ -58,9 +72,9 @@ def lane(root, kernel, sha, arch, names, suffix='', only=''):
                              version=pwt.IDENT['version'] + suffix, lab=[only, suffix] if only or suffix else None)
     write(d / 'identity.json', ident)
     status = ''
-    for name in names:
+    for n, name in enumerate(names):
         s = pw.SUITES[name]
-        status += json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
+        status += json.dumps(dict(suite=name, began=at + 60 * n, ended=at + 60 * n + 60, seconds=60.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                   rcs={i or name: attempt(i, ident)['driver_rc'] if s.again else int(s.fails) for i, _, _ in s.steps})) + '\n'
         if s.again:
             write(d / name / 'judged.jsonl', ''.join(json.dumps(attempt(r, ident)) + '\n' for r in s.rows))
@@ -70,6 +84,8 @@ def lane(root, kernel, sha, arch, names, suffix='', only=''):
         write(d / name / 'run/rows.jsonl', ''.join(json.dumps(r) + '\n' for r in rows))
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
+    if arch == 'aarch64':
+        write(root / 'hostload.log', load_log(at, at + 60 * len(names)))
 
 
 def table(name):
@@ -175,7 +191,8 @@ def comparison(root, sha):
 
     def add(case, name, **kw):
         n = sum(r['case'] == case for r in rows)
-        rows.append(dict(id=f'{case}.{n}', case=case, status='ok', invalid=[], failures=[], params=dict(contender=name), env=env, mem_events=dict(oom_kill=0),
+        rows.append(dict(id=f'{case}.{n}', case=case, status='ok', invalid=[], failures=[], params=dict(contender=name), seconds=9.5,
+                         env=env | dict(utc=time.strftime('%FT%TZ', time.gmtime(T0 + 10 * len(rows) + 10))), mem_events=dict(oom_kill=0),
                          identity=dict(binary_sha256=None if name == 'direct' else ids['nginx' if name == 'nginx' else 'zl4']['sha256'])) | kw)
     for case, (_, args, _) in analyse.controls.CASES.items():
         add(case, args['name'], **control(case, args['name']))
@@ -184,18 +201,19 @@ def comparison(root, sha):
         rep = sum(r['case'] == case for r in rows)
         add(case, name, **cell(case, 1.0 if name in ('zl4', 'zl4-aa') or cond == 'base' else 0.6 + rep / 100))
     save(root, rows)
+    write(root / 'hostload.log', load_log(T0, T0 + 10 * len(rows)))
     write(root / 'SESSION.json', dict(window='a test', commit=COMMIT, plan_sha256=q.sha256(analyse.PLAN_FILE.read_bytes()), identities=ids, env=env))
 
 
 def save(root, rows):
     import gzip
-    root.mkdir(exist_ok=True)
+    root.mkdir(parents=True, exist_ok=True)
     (root / 'rows.jsonl.gz').write_bytes(gzip.compress(''.join(json.dumps(r) + '\n' for r in rows).encode(), 1))
 
 
 def edit_comparison(e, f):
-    rows = analyse.read(e / 'comparison/rows.jsonl.gz')
-    save(e / 'comparison', f(rows))
+    rows = analyse.read(e / 'comparison/1/rows.jsonl.gz')
+    save(e / 'comparison/1', f(rows))
 
 
 def without(case, *path):
@@ -263,7 +281,7 @@ def tried(rid, *changes):
     """The attempts of one row: an invalid one for each change, late as its driver was, then a valid one. A change is what
     else the attempt shows: checks that failed, and fields."""
     def edit(e):
-        d = e / 'arm64/6.12.115/timed/6.12.115'
+        d = e / 'arm64/6.12.115/timed/1/6.12.115'
         ident, path = json.loads((d / 'identity.json').read_text()), d / 'cell_sustain/judged.jsonl'
         rows = [json.loads(ln) for ln in path.read_text().splitlines()]
         good, rcs = attempt(rid, ident), {}
@@ -285,7 +303,7 @@ def tried(rid, *changes):
 def without_attempt(label):
     def edit(e):
         tried(label.split('@')[0], {}, {})(e)
-        path = e / 'arm64/6.12.115/timed/6.12.115/cell_sustain/judged.jsonl'
+        path = e / 'arm64/6.12.115/timed/1/6.12.115/cell_sustain/judged.jsonl'
         path.write_text(''.join(ln + '\n' for ln in path.read_text().splitlines() if json.loads(ln)['label'] != label))
     return edit
 
@@ -314,15 +332,15 @@ def evidence(e):
         lane(e / 'x86' / kernel, kernel, binary['x86'], 'x86_64', names)
     for kernel in q.ARM_KERNELS:
         d = e / 'arm64' / kernel
-        lane(d / 'product', kernel, binary['product'], 'aarch64', names, TRIPLE)
+        lane(d / 'product/1', kernel, binary['product'], 'aarch64', names, TRIPLE)
         for kind in ('timed', 'adapter'):
             if q.only(kind):
-                lane(d / kind, kernel, binary['adapter' if kind == 'adapter' else 'product'], 'aarch64', q.only(kind).split(','),
+                lane(d / kind / '1', kernel, binary['adapter' if kind == 'adapter' else 'product'], 'aarch64', q.only(kind).split(','),
                      (' TEST-ADAPTER-172-movement' if kind == 'adapter' else '') + TRIPLE, q.only(kind))
-    comparison(e / 'comparison', binary['product'])
+    comparison(e / 'comparison/1', binary['product'])
 
 
-def rows_of(e, suite, f, where='arm64/6.12.115/product'):
+def rows_of(e, suite, f, where='arm64/6.12.115/product/1'):
     pwt.edit_rows(e / where / '6.12.115', suite, f)
 
 
@@ -331,15 +349,118 @@ def flip(path):
     path.write_bytes(data[:-41] + b'!' + data[-40:])
 
 
-# name: (what is changed, what the verdict must say of it: (state, words), or if it is GO the words on the comparison, or None)
+# The host-load rule (the contract, "The host's load"). A place is where one set belongs; its attempts are 1, 2 ...
+FLOOR, SET = 'arm64/6.12.115', 'arm64/6.12.115/product'
+
+
+def relog(place, n=1, **kw):
+    """The log of attempt `n`, with another load or cut otherwise."""
+    def edit(e):
+        path = e / place / str(n) / 'hostload.log'
+        t = [int(ln.split()[0]) for ln in path.read_text().splitlines()]
+        write(path, load_log(t[0] + 610, t[-1] - 20, **kw))
+    return edit
+
+
+def lines(place, f, n=1):
+    """The log of attempt `n`, as `f` leaves its lines."""
+    def edit(e):
+        path = e / place / str(n) / 'hostload.log'
+        path.write_text(''.join(f(path.read_text().splitlines(keepends=True))))
+    return edit
+
+
+def again(place, n=2):
+    """Attempt `n`, as good as the first was before anything else was done to it."""
+    return lambda e: shutil.copytree(e / place / '1', e / place / str(n))
+
+
+def all_of(*edits):
+    return lambda e: [f(e) for f in edits]
+
+
+def red(suite, rid, *names, place=SET, **kw):
+    """A row of attempt 1 that failed these of its checks."""
+    def edit(e):
+        def f(rows):
+            for r in rows:
+                if r.get('case') == rid or r.get('label') == rid or r.get('id') == rid:
+                    r.update(verdict='fail', driver_rc=1, failed=list(names), checks=r['checks'] | dict.fromkeys(names, False), **kw)
+                    r.pop('status', None)
+            return rows
+        rows_of(e, suite, f, f'{place}/1')
+    return edit
+
+
+BUSY = dict(busy=[(30, 7, 6.01)])
+SHARES = 'the established UDP flow keeps its share', 'the established TCP relay keeps its share'
+# 5e76efb7 on 6.18.68, load 10 to 14: what a busy host does, and what it may not do.
+TODAY = 'every echo is exact and none is lost', 'each offered datagram is one opened flow or one refusal, for want of a port that has rested'
+
+
+def foreign(name):
+    """One message at the wrong recipient in a cell of this contender."""
+    return of_case(f'W2-o1-{name}', lambda r: [r[0] | dict(failures=['quiet-udp: 1 foreign messages'])] + r[1:])
+
+
+# name: (what is changed, what the verdict must say of it: (state, words), or if it is GO the words on the comparison, or None;
+# a third entry is what a void set must be listed with, too)
 CASES = {
     'complete': (lambda e: None, None),
-    'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/6.12.115/product/6.12.115/stop_deadline'),
-                                     pwt.drop_status(e / 'arm64/6.12.115/product/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
+    'a red set under a quiet log stays red': (red('udp_admission_pressure', 'churn_block_actual', *SHARES), ('failed', 'the established UDP flow keeps')),
+    'a red set under a load of 6.0, or above it at six samples in a row': (all_of(
+        red('udp_admission_pressure', 'churn_block_actual', *SHARES), relog(SET, busy=[(10, 60, 6.0), (100, 6, 14), (107, 6, 14)])),
+        ('failed', 'the established UDP flow keeps')),
+    'a green set under a busy log is void': (relog(SET, **BUSY), ('missing', 'every attempt is void'), 'above 6.0 at 7 samples in a row'),
+    'a void set and then one that counts': (all_of(again(SET), relog(SET, **BUSY)), None, 'above 6.0 at 7 samples in a row'),
+    'a set after two that are void': (all_of(again(SET), again(SET, 3), relog(SET, **BUSY), relog(SET, 2, busy=[(0, 90, 13)])), None, 'at 90 samples in a row'),
+    'a void comparison and then one that counts': (all_of(again('comparison'), relog('comparison', **BUSY)), None, 'above 6.0 at 7 samples'),
+    'a red set after a void one': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'credit', pwt.first(
+        verdict='fail', driver_rc=1, violations=['late'], checks={'late': False}), SET + '/2')), ('failed', 'credit-stop: fail')),
+    'a gap of over 60 s in the log': (all_of(again(SET), lines(SET, lambda x: x[:80] + x[86:])), None, 'no sample for 70 s'),
+    'a gap of 60 s': (lines(SET, lambda x: x[:80] + x[85:]), None),
+    'a set without a log': (lambda e: (e / SET / '1/hostload.log').unlink(), ('failed', 'no log of the host')),
+    'a log cut short': (lines(SET, lambda x: x[:-9]), ('failed', 'the log ends ')),
+    'a red set whose log is cut short, and another': (all_of(again(SET), red('udp_admission_pressure', 'churn_block_actual', *SHARES), lines(SET, lambda x: x[:-9])),
+                                                      ('failed', '2 sets that are not void')),
+    'a log that begins too late': (lines(SET, lambda x: x[30:]), ('failed', 'ten minutes')),
+    'a set begun on a host that was not quiet': (lines(SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 3.00')] + x[41:]), ('failed', 'under 3.0 for ten minutes')),
+    'a log that is none': (lines(SET, lambda x: x[:50] + ['1800000000 up 3 days\n'] + x[50:]), ('failed', 'not a sample')),
+    'a log that goes back in time': (lines(SET, lambda x: x + x[-3:]), ('failed', 'back in time')),
+    'a log of a sample a minute': (lines(SET, lambda x: x[::6] + x[-1:]), ('failed', 'fewer than half')),
+    'a set that does not say when it ran': (lambda e: (e / SET / '1/6.12.115/status.jsonl').write_text(''.join(
+        json.dumps({k: v for k, v in json.loads(ln).items() if k != 'ended'}) + '\n' for ln in (e / SET / '1/6.12.115/status.jsonl').read_text().splitlines())),
+        ('failed', 'do not say when they ran')),
+    'two sets that are not void': (again(SET), ('failed', '2 sets that are not void')),
+    'two comparisons that are not void': (again('comparison'), ('failed', '2 sets that are not void')),
+    'a void set after the one that counts': (all_of(again(SET), relog(SET, 2, **BUSY)), ('failed', 'after the one that counts')),
+    'a void set that is not kept': (lambda e: (e / SET / '1').rename(e / SET / '2'), ('failed', 'attempt 1 is not kept')),
+    # A busy host may slow zl4. It may not make it wrong.
+    'late work in a void set': (all_of(again(SET), relog(SET, **BUSY), red('udp_admission_pressure', 'churn_block_actual', *SHARES)), None,
+                                'udp_admission_pressure: churn_block_actual: the established UDP flow keeps its share'),
+    'a setup missed in a void set': (all_of(again(SET), relog(SET, **BUSY), red('aux_startup', 'signals_wait_fault', 'probe_untouched')), None,
+                                     'aux_startup: signals_wait_fault: probe_untouched'),
+    'a lost echo and a refusal uncounted in a void set': (all_of(again(SET), relog(SET, **BUSY), red('udp_admission_pressure', 'churn_block_actual', *SHARES, *TODAY)),
+                                                          ('failed', 'churn_block_actual: ' + TODAY[1]), 'churn_block_actual: ' + SHARES[1]),
+    'a check that nobody called one of time, in a void set': (all_of(again(SET), relog(SET, **BUSY), red('credit', 'credit-stop', 'a new check')),
+                                                              ('failed', 'credit-stop: a new check')),
+    'a driver that gave up in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'udp_accounting', pwt.first(
+        verdict='error', driver_rc=1, checks=None, error="TimeoutError('timed out')"))), None, "cohort: no account: TimeoutError('timed out')"),
+    'a zl4 that crashed in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'udp_accounting', pwt.first(
+        verdict='error', driver_rc=1, checks=None, error='proxy exited -11 before ready'))), ('failed', 'proxy exited -11')),
+    'a relay cut in an invalid attempt of a void set': (all_of(again(FLOOR + '/timed'), relog(FLOOR + '/timed', **BUSY), tried('constrained-one#1', dict(
+        broken=['protected_udp_whole_and_once']))), ('failed', 'constrained-one#1: protected_udp_whole_and_once')),
+    'late quiet messages in a void set of cell_sustain': (all_of(again(FLOOR + '/timed'), relog(FLOOR + '/timed', **BUSY), tried('constrained-one#1', {}, {}, {}, {}, {})),
+                                                          None, 'constrained-one#1: precondition.probe_sent_on_time'),
+    'a void set without rows': (all_of(again(SET), relog(SET, **BUSY), lambda e: shutil.rmtree(e / SET / '1/6.12.115')), None, 'it kept no rows'),
+    'a wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4')), ('failed', 'W2-o1-zl4.0: quiet-udp: 1 foreign')),
+    'NGINX\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('nginx')), None, 'W2-o1-nginx.0: quiet-udp: 1 foreign'),
+    'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/6.12.115/product/1/6.12.115/stop_deadline'),
+                                     pwt.drop_status(e / 'arm64/6.12.115/product/1/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
     'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/6.18.60/6.18.60/together'),
                                               pwt.drop_status(e / 'x86/6.18.60/6.18.60', 'together')), ('missing', 'together')),
-    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/adapter/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
+    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
@@ -348,8 +469,8 @@ CASES = {
     'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
                              ('failed', 'port_left: fail')),
     'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/6.18.68'), ('missing', 'no evidence of this environment')),
-    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/adapter/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', '2 boots')),
+    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', '2 boots')),
     'a run of another commit': (lambda e: write(e / 'ci/run.json', dict(headSha='f' * 40, conclusion='success')), ('failed', 'the run is of ' + 'f' * 40)),
     'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 6.12.115: ')),
     'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
@@ -424,27 +545,34 @@ def matched_cost_cases(tmp):
     """#184's own verifier and synthetic lanes, whose manifests lie in a repository of their own: (name, ok, detail)."""
     sys.path.insert(0, str(q.ROOT / 'test/wire'))
     import udp_matched_cost_verify_v4_selftest as lanes
-    fixture, was = lanes.V4Checks(), q.MATCHED
+    fixture, was, START = lanes.V4Checks(), q.MATCHED, lanes.START
     fixture.setUp()
     for kernel in q.ARM_KERNELS:
-        for name, broken in (('whole', ()), ('no-d', ('D',)), ('no-dd', ('D', 'Dd'))):
+        for name, broken in (('whole', ()), ('no-d', ('D',)), ('no-dd', ('D', 'Dd')), ('late-d', ('D',)), ('wrong-d', ('D',))):
             run = fixture.lane(f'{kernel}-{name}', *lanes.LANES[kernel])
             rows = fixture.rows(run)
             for r in rows:
                 if r['arm'] in broken:
-                    r.update(exit={'p0': 1}, gate_failures=['exit'], violations=["proxy exit {'p0': 1}"])
+                    gate = {'late-d': 'useful', 'wrong-d': 'integrity'}.get(name)
+                    r.update(dict(gate_failures=[gate], violations=[f'{gate}: seen']) if gate else
+                             dict(exit={'p0': 1}, gate_failures=['exit'], violations=["proxy exit {'p0': 1}"]))
             fixture.write(run, rows)
+            at = lambda t: time.strftime('%T', time.gmtime(t))
+            write(run / 'blocks.log', ''.join(f'{at(START + 66 * i + 66)} {r["label"]} rc=0\n' for i, r in enumerate(rows)) + f'lane complete {at(START + 66 * len(rows))}\n')
             lanes.V4.export(run, tmp / f'{kernel}-{name}.tar.gz')
 
-    def judged(kernels, name='whole'):
-        """The verdict on lanes of these kernels, given as those of the two required, each with its manifest under that name."""
+    def judged(kernels, name='whole', first=None, busy=()):
+        """The verdict on lanes of these kernels, given as those of the two required, each with its manifest under that name.
+        `first` is a lane that ran before, on a busy host."""
         root = tmp / f'cost-{len(list(tmp.glob("cost-*")))}'
         q.MATCHED = str(fixture.root / root.name)
         (fixture.root / root.name).mkdir()
-        (root / 'matched-cost').mkdir(parents=True)
         for asked, kernel in zip(q.ARM_KERNELS, kernels):
             fixture.commit(lanes.manifest(*lanes.LANES[kernel]), f'{root.name}/manifest-{asked}.txt')
-            shutil.copy(tmp / f'{kernel}-{name}.tar.gz', root / f'matched-cost/{asked}.tar.gz')
+            for n, (what, load) in enumerate([(first, BUSY['busy'])] * bool(first) + [(name, busy)], 1):
+                d = root / f'matched-cost/{asked}/{n}'
+                write(d / 'hostload.log', load_log(START, START + 66 * 40, busy=load))
+                shutil.copy(tmp / f'{kernel}-{what}.tar.gz', d / 'lane.tar.gz')
         v = q.Verdict()
         q.matched_cost(v, root, lanes.REV)
         return v
@@ -457,6 +585,16 @@ def matched_cost_cases(tmp):
     yield 'the fallback Dd is reported, and is no pass of D', [p[2] for p in v.pieces] == ['failed'] * 3 and 'Dd qualifies on both' in v.pieces[2][3][0], v.pieces
     v = judged((floor, newer), 'no-dd')
     yield 'without D and Dd #184 is not complete', [p[2] for p in v.pieces] == ['failed'] * 3 and 'not complete' in v.pieces[2][3][0], v.pieces
+    states = lambda v: [p[2] for p in v.pieces]
+    v = judged((floor, newer), busy=BUSY['busy'])
+    yield "a lane on a busy host is void, though D qualifies", states(v) == ['void', 'missing'] * 2, v.pieces
+    v = judged((floor, newer), first='late-d')
+    yield 'a void lane, D late in it, and then one that counts', v.go and states(v) == ['void', 'present'] * 2 and any(
+        'D-b1: useful' in r for r in v.pieces[0][3]), v.pieces
+    v = judged((floor, newer), first='wrong-d')
+    yield "a void lane whose D delivered wrongly", states(v) == ['void', 'failed', 'present'] * 2 and 'D-b1: integrity' in v.pieces[1][3][0], v.pieces
+    v = judged((floor, newer), first='no-d')
+    yield "a void lane whose zl4 ended with a failure", states(v) == ['void', 'failed', 'present'] * 2 and 'D-b1: exit' in v.pieces[1][3][0], v.pieces
     q.MATCHED = was
     fixture.doCleanups()
 
@@ -486,17 +624,19 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         whole = Path(tmp, 'whole')
         evidence(whole)
-        for name, (change, want) in CASES.items():
+        for name, (change, want, *listed) in CASES.items():
             e = Path(tmp, 'e')
             shutil.copytree(whole, e)
             change(e)
             for kernel in q.X86_KERNELS:
                 pack(e / f'ci/process-wire-{kernel}-1', e / 'x86' / kernel)
             v, said = q.verdict(COMMIT, e)
-            bad = [p for p in v.pieces if p[2] != 'present']
+            bad = [p for p in v.pieces if p[2] not in ('present', 'void')]
+            void = [r for p in v.pieces if p[2] == 'void' for r in p[3]]
             words = want if isinstance(want, str) else 'cells earn their place'
             hit = isinstance(want, tuple) and any(state == want[0] and (want[1] in what or any(want[1] in r for r in reasons)) for _, what, state, reasons in bad)
-            say(name, not v.go and hit if isinstance(want, tuple) else v.go and len(said) == 3 and words in said[0], bad[:4] or said)
+            ok = not v.go and hit if isinstance(want, tuple) else v.go and len(said) == 3 and words in said[0]
+            say(name, bool(ok) and (any(listed[0] in r for r in void) if listed else not void or bool(hit)), (bad[:4] or said, void[:3]))
             shutil.rmtree(e)
         # What the stand-ins hid.
         q.candidate, q.matched_cost = real
