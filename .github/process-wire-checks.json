@@ -1,12 +1,12 @@
 {
  "made_by": "process_wire.py checks EVIDENCE...; not by hand",
  "made_from": [
-  "443f0561b3f4dfb1f0b8710b1314b8f902140bfa 6.12 aarch64 product",
-  "443f0561b3f4dfb1f0b8710b1314b8f902140bfa 6.18 aarch64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 aarch64 adapter",
+  "31f3b6d04212523161067ad97095ded5af0225df 6.12 aarch64 adapter",
+  "31f3b6d04212523161067ad97095ded5af0225df 6.18 aarch64 adapter",
+  "44c56723e4b5bdc1185add8ed24b60f913364af5 6.12 aarch64 product",
+  "44c56723e4b5bdc1185add8ed24b60f913364af5 6.18 aarch64 product",
   "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 aarch64 product",
   "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 x86_64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 aarch64 adapter",
   "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 aarch64 product",
   "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 x86_64 product"
  ],
@@ -5613,6 +5613,7 @@
     "checks": [
      "config_accepted",
      "io_errors_are_failed_sends",
+     "no_receive_parked",
      "no_unexpected_counters",
      "nothing_held_after_10s",
      "nothing_shed",
@@ -5636,7 +5637,9 @@
      "busy_service_back",
      "busy_whole_and_once",
      "config_accepted",
+     "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
+     "no_receive_parked",
      "no_unexpected_counters",
      "nothing_held_after_10s",
      "positive_credit_throughout",
@@ -5674,7 +5677,9 @@
      "busy_service_back",
      "busy_whole_and_once",
      "config_accepted",
+     "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
+     "no_receive_parked",
      "no_unexpected_counters",
      "nothing_held_after_10s",
      "positive_credit_throughout",
@@ -5704,7 +5709,9 @@
      "busy_service_back",
      "busy_whole_and_once",
      "config_accepted",
+     "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
+     "no_receive_parked",
      "no_unexpected_counters",
      "nothing_held_after_10s",
      "positive_credit_throughout",
@@ -5726,6 +5733,14 @@
      "recovered_udp_within_1s",
      "shed_only_for_the_cell",
      "stuck_tcp_exact_both_ways"
+    ]
+   },
+   {
+    "cases": "constrained-one-cut constrained-one-strand",
+    "checks": [
+     "for_the_planted_reason",
+     "valid",
+     "violated"
     ]
    }
   ],
@@ -6498,6 +6513,8 @@
      "moved.stays",
      "outage.silence_moves_nothing",
      "probes.go_on",
+     "probes.no_gap_unaccounted",
+     "probes.old_result_said_stale",
      "probes.ports_left_as_before",
      "retired.old_socket_gone_one_held_anew",
      "retired.reservation_whole_again",
@@ -6625,6 +6642,15 @@
     "cases": "unfunded-AB-small unfunded-BA-small unfunded-AB-actual unfunded-BA-actual",
     "checks": [
      "for_want_of_the_reservation",
+     "not_a_pass",
+     "one_row",
+     "runner_failed"
+    ]
+   },
+   {
+    "cases": "silent-AB-small silent-BA-actual",
+    "checks": [
+     "for_the_planted_reason",
      "not_a_pass",
      "one_row",
      "runner_failed"

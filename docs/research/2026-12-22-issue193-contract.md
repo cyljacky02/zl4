@@ -30,6 +30,10 @@ for the split where the harness has it, and it names what is not had. In
 return the verdict now fails when a figure that is still asked for is absent
 from any repetition.
 
+And one thing is said that was not: a case may set itself up more than once,
+as below. Before, a setup that chance missed was a red row that said nothing
+about the candidate.
+
 ## The candidate
 
 One full 40-character commit, frozen by the lead. Every row must come from a
@@ -213,6 +217,15 @@ Otherwise `NO-GO`, naming each reason. A missing environment, a skipped or
 repeated row, an invalid control or one failed hard guarantee is enough. A
 failed row is explained and repaired, and then the candidate is a new one:
 nothing is retried until it passes. Every attempt is kept.
+
+A setup is not an attempt. Some cases need what chance decides, as how the
+kernel spreads flows over two workers, or a worker that is not in its tick at
+one instant. Seven such setups of their drivers are looked at or made again,
+a bounded number of times, before anything is judged: in `held_borrow`,
+`heard-cut`, `simul:*`, `isolate2-w2-off`, `stranger`, `together` and
+`udp_local_refusals`. Where a setup is made again the row says how often
+(`tries`, `asked`). A setup that is never reached is a red row, and what a
+case judges is judged once.
 
 `GO` is a recommendation about #167's acceptance. It is not a release, a merge
 or a deployment.
