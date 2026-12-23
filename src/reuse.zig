@@ -49,7 +49,7 @@
 //! a datagram that lands between the last look at a socket and its close, two
 //! steps between which the thread can be held up. Nor one that lands on a port
 //! nobody holds, or on one the kernel has just chosen, inside connect(2) or
-//! bind(2), if the run is killed before it has marked it.
+//! bind(2), if that call then fails or the run is killed before it has marked it.
 
 const std = @import("std");
 const sys = @import("sys.zig");

@@ -45,6 +45,11 @@ A free port is one that no lasting socket of the namespace holds. A UDP check of
 adapter takes one while it is in flight; that is the contention in `move` and
 `unfunded`. The other rows check over TCP, as the product does.
 
+Not covered: a reservation for a server given as an IPv4-mapped IPv6 address. Its
+socket is held as an IPv6 one, and its port is looked up and marked as IPv6's; once
+connected its datagrams are IPv4, whose entry for that port was not asked. Only a
+build that moves flows holds reservations at all.
+
 ## Results
 
 Two arm64 guests, 6.12.115 and 6.18.68, Zig 0.17.0, `-j1 --release`. Binaries of
