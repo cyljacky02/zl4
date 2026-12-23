@@ -21,6 +21,7 @@ const wrk = @import("worker.zig");
 const worker_set = @import("workers.zig");
 const policy = @import("policy.zig");
 const stop_deadline = @import("stop_deadline.zig");
+const port_search = @import("port_search.zig");
 const reuse = @import("reuse.zig");
 
 const linux = sys.linux;
@@ -344,6 +345,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     shared.run_id = run_id;
     shared.inherited = inherited.row();
     shared.ports = reuse.begin(cfg, nofile);
+    shared.automatic_ports = port_search.automaticPorts(cfg);
     if (inherited.any()) {
         const borrowed = try gpa.alloc(bool, cfg.listeners.len);
         for (borrowed, inherited.row()) |*b, fd| b.* = fd >= 0;

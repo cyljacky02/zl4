@@ -24,6 +24,29 @@
 //! Until the kernel itself has found no port, no flow is refused here: the
 //! last free ports are searched for at whatever they cost, as each is had.
 //!
+//! What they cost depends on where they are. The kernel walks from a random
+//! place, so to one block of neighbours it goes a long way each time: with 300
+//! of 28,232 left, 0.4 ms in the median and up to 4 (Linux 6.18), and a
+//! machine slow at it did nothing else. So after a search that took over
+//! `FREE_NS` the next new flow of the family binds the port behind the one it
+//! found by itself, before the kernel is asked, and after a port had that way
+//! the one behind it (`Neighbour`). It is a guess, tried once: if the port may
+//! not be had, the kernel searches as it would have. In a block it is right
+//! until the block ends. After `GUESSES` right ones the kernel is asked all
+//! the same, for with ports to spare they would never end, and one search that
+//! was held up for other reasons would give every later flow a port that can
+//! be foreseen. With the free ports scattered a guess is mostly wrong, and
+//! that costs a bind that fails, some microseconds beside a search of tens.
+//! Ports come back in the order they were used, so what was taken in turn is
+//! free again in turn. A guess refuses no flow, and is no search: neither
+//! rest is charged for it.
+//!
+//! A bind that names its port heeds neither the automatic range nor the
+//! reserved ports, so a guess stays within both as they were at the start
+//! (`automaticPorts`). A port that is reserved or put outside the range while
+//! the run lasts can still be guessed, until the next start; one that is added
+//! is only the kernel's to give.
+//!
 //! Ports of the worker's own flows need no signal of their own. Were each
 //! close to end a rest, a worker whose flows end as fast as new ones come
 //! would search all the time; and as the rest goes on, freed ports collect
@@ -53,6 +76,8 @@
 //! another's, and one that a port is found for is asked freely again.
 
 const std = @import("std");
+const sys = @import("sys.zig");
+const config = @import("config.zig");
 
 /// Rest for this many times what a search took that found no port, or one.
 pub const REST_REFUSED = 8;
@@ -88,6 +113,57 @@ pub const Searches = struct {
         }
     }
 };
+
+/// This many guesses in a row are had for one long search. Then the kernel is
+/// asked again: with ports to spare every guess is right, and only its search
+/// says that there are.
+pub const GUESSES = 32;
+
+/// One address family's guess at the next flow's port.
+pub const Neighbour = struct {
+    /// The port to bind before the kernel is asked, 0 for none.
+    port: u16 = 0,
+    /// Guesses left before the kernel is asked again.
+    left: u8 = 0,
+
+    /// The guess, if it is a guess's turn. It is spent, unless it `hit`s.
+    pub fn take(self: *Neighbour, automatic: *const sys.AutomaticPorts) ?u16 {
+        if (self.left == 0) return null;
+        const p = self.port;
+        self.port = 0;
+        return if (p != 0 and automatic.has(p)) p else null;
+    }
+
+    /// The flow has the guessed `port`: the next one is behind it.
+    pub fn hit(self: *Neighbour, port: u16) void {
+        self.port = port +% 1; // none behind the last
+        self.left -= 1;
+    }
+
+    /// The kernel found `port`. If its search was `long`, over `FREE_NS`, the
+    /// next guess is where the last ones got to, or else behind this port.
+    pub fn found(self: *Neighbour, port: u16, long: bool) void {
+        if (!long) {
+            self.* = .{};
+            return;
+        }
+        if (self.port == 0 and port != 0) self.port = port +% 1;
+        self.left = GUESSES;
+    }
+};
+
+/// Where this run's workers may guess: the automatic ports as they are now.
+/// Called once, before the workers exist. If what they are cannot be read,
+/// nowhere: the kernel is asked for every port, as it is without a guess.
+pub fn automaticPorts(cfg: *const config.Config) sys.AutomaticPorts {
+    for (cfg.listeners) |*l| {
+        if (l.proto == .udp) break;
+    } else return .{};
+    return sys.AutomaticPorts.read() orelse {
+        sys.deviation("udp source ports: net.ipv4.ip_local_port_range or net.ipv4.ip_local_reserved_ports could not be read, so no port is tried before the kernel is asked for one: where few are left, each new UDP flow can cost its worker a long search", .{});
+        return .{};
+    };
+}
 
 /// How often a TCP connect may ask for a port where the last one found none.
 /// Eight times and more what such a search was measured to take.
@@ -205,6 +281,39 @@ test "while ports are short, finding one takes at most a quarter of the time, an
         s.asked(t, t + 20 * us, true);
         t += 20 * us;
     }
+}
+
+test "guesses go on behind one long search, stop for the kernel to be asked again, and go on only if that is long too" {
+    const all = sys.AutomaticPorts{ .range = .{ .lo = 1, .hi = 65535 } };
+    var n: Neighbour = .{};
+    try std.testing.expectEqual(@as(?u16, null), n.take(&all));
+    n.found(100, false);
+    try std.testing.expectEqual(@as(?u16, null), n.take(&all));
+    n.found(100, true);
+    var next: u16 = 101;
+    for (0..3) |_| {
+        for (0..GUESSES) |_| {
+            try std.testing.expectEqual(@as(?u16, next), n.take(&all));
+            n.hit(next);
+            next += 1;
+        }
+        try std.testing.expectEqual(@as(?u16, null), n.take(&all));
+        n.found(500, true); // the block is not left for where the kernel found one
+    }
+    // A miss: from where the kernel found one next.
+    try std.testing.expectEqual(@as(?u16, next), n.take(&all));
+    try std.testing.expectEqual(@as(?u16, null), n.take(&all));
+    n.found(700, true);
+    try std.testing.expectEqual(@as(?u16, 701), n.take(&all));
+    n.hit(701);
+    for (702..700 + GUESSES + 1) |p| {
+        try std.testing.expectEqual(@as(?u16, @intCast(p)), n.take(&all));
+        n.hit(@intCast(p));
+    }
+    // Ports to spare by now.
+    try std.testing.expectEqual(@as(?u16, null), n.take(&all));
+    n.found(900, false);
+    try std.testing.expectEqual(@as(?u16, null), n.take(&all));
 }
 
 test "backends without a port are asked for in turn, a rest apart, and a busy one takes no other's turn" {

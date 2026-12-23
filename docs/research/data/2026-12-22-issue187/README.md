@@ -93,6 +93,12 @@ worker's whole time in searches that all succeed
 rest, so at most free ports / `udp_reuse_after` searches a second succeed. No
 other limit on searches was added.
 
+**That was not enough, 2026-12-23 (#171).** On a slow machine those searches
+still stopped an established flow: with a quarter of a core it kept 0.04 to 0.62
+of its rate. Since then a flow tries the port next to the last one found before
+the kernel searches (`src/port_search.zig`, README "UDP"). The table below is
+from before that, on a quiet host.
+
 | Free ports, `udp_reuse_after 1s` | New flows a second offered | The established flow keeps, 6.12.115 | 6.18.68 |
 |---|---|---|---|
 | 300, the suite's case, 4 rounds | 400, 1,600, 6,400 | 53 to 85% | 67 to 87% |

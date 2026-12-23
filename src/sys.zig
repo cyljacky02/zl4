@@ -298,6 +298,51 @@ pub fn localPortRange() ?PortRange {
     return parsePortRange(buf[0..got]);
 }
 
+/// The ports the kernel gives a socket that asks for none, in this network
+/// namespace: its automatic range less the reserved ones. A bind that names a
+/// port heeds neither. Empty unless both were read.
+pub const AutomaticPorts = struct {
+    range: PortRange = .{ .lo = 1, .hi = 0 },
+    /// `net.ipv4.ip_local_reserved_ports`, IPv6's too: a bit for each port.
+    reserved: [1024]u64 = @splat(0),
+
+    pub fn has(self: *const AutomaticPorts, port: u16) bool {
+        return port >= self.range.lo and port <= self.range.hi and
+            self.reserved[port >> 6] >> @truncate(port) & 1 == 0;
+    }
+
+    /// Null when one of the two cannot be read or understood.
+    pub fn read() ?AutomaticPorts {
+        const range = localPortRange() orelse return null;
+        // Read in one go: the kernel gives the list to the first read alone,
+        // cut to what the buffer takes.
+        var buf: [32 * 1024]u8 = undefined;
+        const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/net/ipv4/ip_local_reserved_ports", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const fd: fd_t = @intCast(rc);
+        defer closeFd(fd);
+        const got = linux.read(fd, &buf, buf.len);
+        if (linux.errno(got) != .SUCCESS) return null;
+        return parse(range, buf[0..got]);
+    }
+
+    /// `reserved` as the kernel writes it: `8080,9148-9150` and a newline,
+    /// without which it is cut short.
+    fn parse(range: PortRange, reserved: []const u8) ?AutomaticPorts {
+        var self = AutomaticPorts{ .range = range };
+        if (!std.mem.endsWith(u8, reserved, "\n")) return null;
+        var it = std.mem.tokenizeAny(u8, reserved, ",\n");
+        while (it.next()) |part| {
+            const dash = std.mem.indexOfScalar(u8, part, '-') orelse part.len;
+            const first = std.fmt.parseInt(u16, part[0..dash], 10) catch return null;
+            const last = if (dash == part.len) first else std.fmt.parseInt(u16, part[dash + 1 ..], 10) catch return null;
+            if (last < first) return null;
+            for (first..@as(usize, last) + 1) |p| self.reserved[p >> 6] |= @as(u64, 1) << @truncate(p);
+        }
+        return self;
+    }
+};
+
 fn parsePortRange(text: []const u8) ?PortRange {
     var it = std.mem.tokenizeAny(u8, text, " \t\n");
     const lo = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
@@ -762,6 +807,15 @@ pub fn bind(fd: fd_t, addr: Addr) Error!void {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
     return check("bind", linux.bind(fd, @ptrCast(&ss), len));
+}
+
+/// Bind `fd` to `port` on every address of its family, as the kernel does
+/// when it chooses the port itself (ADDR_ANY). False when it may not: the port
+/// is taken, mostly. The socket is then as it was, and nothing is logged.
+pub fn bindPort(fd: fd_t, family: u16, port: u16) bool {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = (Addr{ .family = family, .port = port }).toSockaddr(&ss);
+    return linux.errno(linux.bind(fd, @ptrCast(&ss), len)) == .SUCCESS;
 }
 
 pub fn listenFd(fd: fd_t, backlog: u32) Error!void {
@@ -1298,6 +1352,18 @@ test "whether a socket is readable is answered right while signals keep arriving
         try std.testing.expect(readable(pair[1]));
     }
     try std.testing.expect(Storm.taken.load(.monotonic) >= 1_000);
+}
+
+test "the reserved ports are read as the kernel lists them, and a list cut short is none" {
+    const range = PortRange{ .lo = 100, .hi = 65535 };
+    const none = AutomaticPorts.parse(range, "\n").?;
+    try std.testing.expect(!none.has(99) and none.has(100) and none.has(65535));
+    const some = AutomaticPorts.parse(range, "99,127-129,65535\n").?;
+    for ([_]u16{ 100, 126, 130, 65534 }) |p| try std.testing.expect(some.has(p));
+    for ([_]u16{ 0, 99, 127, 128, 129, 65535 }) |p| try std.testing.expect(!some.has(p));
+    for ([_][]const u8{ "", "127-1", "127,", "9-7\n", "a\n", "65536\n" }) |text|
+        try std.testing.expectEqual(@as(?AutomaticPorts, null), AutomaticPorts.parse(range, text));
+    try std.testing.expect(!(AutomaticPorts{}).has(1) and !(AutomaticPorts{}).has(0));
 }
 
 test "no socket can bind a UDP listener's port by asking for SO_REUSEADDR" {

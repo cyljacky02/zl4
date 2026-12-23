@@ -167,6 +167,9 @@ pub const Shared = struct {
     budgets: budget.Budgets = .{},
     /// When a UDP source port may carry another flow (reuse.zig).
     ports: reuse.Rule = .{},
+    /// The ports the kernel may choose for a UDP flow, read at the start:
+    /// where a worker may guess one (`port_search.Neighbour`).
+    automatic_ports: sys.AutomaticPorts = .{},
     /// Every worker's Recovery reservations for the cells that fund them
     /// (#173); empty when none does.
     recovery: recovery.Pools = .{},
@@ -339,6 +342,8 @@ pub const Worker = struct {
     /// What searches for a source port have cost this worker, IPv4's and
     /// IPv6's apart: whether a new UDP flow may ask for one (port_search.zig).
     port_searches: [2]port_search.Searches = @splat(.{}),
+    /// The port each family's next new UDP flow tries by itself first.
+    port_neighbours: [2]port_search.Neighbour = @splat(.{}),
     /// The source ports of ended UDP flows that still rest. None is a
     /// session: neither a drain nor `settle` waits for one.
     ports: reuse.Ports = .{},
@@ -3790,6 +3795,154 @@ fn udpSearchRested(fx: *Fixture) !void {
     try std.testing.expectEqual(sqes, fx.stats.sqes.get());
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u32, 1), w.br.held); // the first flow's request
+}
+
+// #171. Where the kernel finds a port only after a long search, the free ports
+// are few and may be neighbours: the next flow tries the port behind it first.
+// How long a search takes is the wire suite's to show (udp_admission_pressure).
+const Guess = struct {
+    fx: *Fixture,
+    /// Eight neighbouring ports outside the kernel's own range, all free.
+    at: u16,
+    flows: u16 = 0,
+
+    fn init(fx: *Fixture) !Guess {
+        var at: u16 = 20_000;
+        next: while (at < 30_000) : (at += 8) {
+            for (at..at + 8) |p| {
+                const fd = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+                defer sys.closeFd(fd);
+                if (!sys.bindPort(fd, sys.Addr.AF_INET, @intCast(p))) continue :next;
+            }
+            break;
+        }
+        fx.shared.automatic_ports = .{ .range = .{ .lo = at, .hi = at + 5 } };
+        return .{ .fx = fx, .at = at };
+    }
+
+    /// As after a long search that found `port`.
+    fn found(g: *Guess, family: usize, port: u16) void {
+        g.fx.w.port_neighbours[family] = .{};
+        g.fx.w.port_neighbours[family].found(port, true);
+    }
+
+    /// The source port of one more flow.
+    fn flow(g: *Guess) !u16 {
+        const w = &g.fx.w;
+        g.flows += 1;
+        var client = try sys.Addr.parse("127.0.0.1:1");
+        client.port = 4000 + g.flows;
+        const bid = g.flows;
+        const n = datagram(w, bid, client, "ping");
+        const si = w.sessions.live;
+        w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT)));
+        try std.testing.expectEqual(@as(u64, g.flows), g.fx.stats.udp_sessions_opened.get());
+        const fd = w.sessions.at(si).fd_up;
+        // Connected to the backend, whoever chose the port.
+        try std.testing.expect((try sys.peerAddr(fd)).eql(g.fx.servers[0].addr));
+        return (try sys.localAddr(fd)).port;
+    }
+
+    /// One more flow's port is the kernel's own choice: its range is not `at`'s.
+    fn kernels(g: *Guess) !void {
+        const port = try g.flow();
+        try std.testing.expect(port < g.at or port >= g.at + 8);
+    }
+};
+
+const guessing = Fixture.Options{ .proto = .udp, .sessions = 16, .sq_entries = 128 };
+
+test "after a long search new flows take the ports behind the one it found, in turn, until one is taken or the range ends" {
+    try Fixture.inChild(guessing, neighboursInTurn);
+}
+
+fn neighboursInTurn(fx: *Fixture) !void {
+    var g = try Guess.init(fx);
+    const at = g.at;
+    // No search before: the kernel is asked.
+    try g.kernels();
+    const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try std.testing.expect(sys.bindPort(other, sys.Addr.AF_INET, at + 3));
+    // Ports are short: whatever counts as a long search is rested for.
+    fx.w.port_searches[0].short_until = std.math.maxInt(u64);
+    g.found(0, at);
+    try std.testing.expectEqual(at + 1, try g.flow());
+    try std.testing.expectEqual(at + 2, try g.flow());
+    try std.testing.expectEqual(@as(u64, 0), fx.w.port_searches[0].ask_at); // no search, however long it took
+    fx.w.port_searches[0].short_until = 0;
+    // The next is another program's. The flow gets a port all the same, on
+    // the socket it has, and the guess is spent.
+    try g.kernels();
+    try g.kernels();
+    // The last port of the range is one, and there is none behind it.
+    g.found(0, at + 4);
+    try std.testing.expectEqual(at + 5, try g.flow());
+    try g.kernels();
+    g.found(0, 65535);
+    try g.kernels();
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+}
+
+test "a reserved port is never guessed, and none is while the automatic ports are unknown" {
+    try Fixture.inChild(guessing, reservedIsNotGuessed);
+}
+
+fn reservedIsNotGuessed(fx: *Fixture) !void {
+    var g = try Guess.init(fx);
+    const reserved = g.at + 2;
+    fx.shared.automatic_ports.reserved[reserved >> 6] |= @as(u64, 1) << @truncate(reserved);
+    g.found(0, g.at);
+    try std.testing.expectEqual(g.at + 1, try g.flow());
+    try g.kernels();
+    fx.shared.automatic_ports = .{};
+    g.found(0, g.at + 2);
+    try g.kernels();
+}
+
+test "IPv4's and IPv6's guesses are apart, and an IPv4-mapped backend's flow uses IPv6's" {
+    try Fixture.inChild(guessing, guessesByFamily);
+}
+
+fn guessesByFamily(fx: *Fixture) !void {
+    var g = try Guess.init(fx);
+    g.found(1, g.at);
+    try g.kernels(); // IPv4's: none
+    fx.servers[0].addr = try sys.Addr.parse("[::ffff:127.0.0.1]:9");
+    try std.testing.expectEqual(g.at + 1, try g.flow());
+    const six = try sys.socket(sys.Addr.AF_INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    sys.bind(six, try sys.Addr.parse("[::1]:0")) catch return; // no IPv6 here
+    fx.servers[0].addr = try sys.Addr.parse("[::1]:9");
+    try std.testing.expectEqual(g.at + 2, try g.flow());
+    g.found(0, g.at + 3);
+    fx.servers[0].addr = try sys.Addr.parse("127.0.0.1:9");
+    try std.testing.expectEqual(g.at + 4, try g.flow());
+}
+
+test "a guessed port too young for a flow rests like any other, and the flow gets another" {
+    try Fixture.inChild(guessing, youngNeighbourRests);
+}
+
+fn youngNeighbourRests(fx: *Fixture) !void {
+    var g = try Guess.init(fx);
+    const w = &fx.w;
+    const table = try std.heap.page_allocator.create(reuse.Table);
+    @memset(std.mem.asBytes(table), 0);
+    const in_use = std.math.maxInt(u64);
+    // In use by a run that is gone.
+    table.ports[0][g.at + 1].store(in_use, .monotonic);
+    fx.shared.ports = .{ .after_ms = 60_000, .table = table };
+    try w.ports.init(&fx.shared.ports);
+    g.found(0, g.at);
+    try g.kernels();
+    try std.testing.expectEqual(@as(u32, 1), w.ports.count());
+    try std.testing.expectEqual(g.at + 1, (try sys.localAddr(w.ports.resting.items[0].fd)).port);
+    // One that is not is marked before anything is sent, and rests in the end.
+    g.found(0, g.at + 1);
+    try std.testing.expectEqual(g.at + 2, try g.flow());
+    try std.testing.expectEqual(@as(u64, in_use), table.ports[0][g.at + 2].load(.monotonic));
+    // While it rests it is taken, for a guess too.
+    const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try std.testing.expect(!sys.bindPort(other, sys.Addr.AF_INET, g.at + 1));
 }
 
 // What is on a flow's upstream socket before its first request is no reply.

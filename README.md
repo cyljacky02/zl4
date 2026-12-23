@@ -810,7 +810,9 @@ Why the sockets are held and no port is chosen: the kernel is the only one who
 knows which ports other programs, other workers and
 `net.ipv4.ip_local_reserved_ports` have taken. As long as it does the choosing,
 a port that is held is a port nobody gets, with no lock between the workers,
-and a flow is refused only when the kernel really has none. Choosing the port
+and a flow is refused only when the kernel really has none. (Where the kernel
+is slow to find one a flow first tries a port by itself, below. It asks the
+kernel for that port, and gets it only if nobody has it.) Choosing the port
 unused the longest would need only a table, but would find a last free port by
 up to 28,232 binds, and a closed port cannot tell that a late reply came for
 it. Of two ways to keep a held socket from filling up, a filter that drops
@@ -822,8 +824,8 @@ What this does not cover:
 * **The moment between the last look at a resting socket and its close.** They
   are two steps of one thread, which can be held up between them. A datagram
   that lands there is dropped and starts no rest.
-* **A kill between the kernel's choice of a port, inside `connect`, and the
-  store right after it that marks the port in use; a `connect` that fails after
+* **A kill between the choice of a port, inside `connect` or by the bind right
+  before it, and the store right after it that marks the port in use; a `connect` that fails after
   the kernel has chosen one, for want of a route say; and a datagram that lands
   on a port nobody holds.** What reaches the port then is seen by no one, neither
   zl4 nor the next run.
@@ -862,24 +864,52 @@ kernel finding none; the ports still come into use, because searches get
 shorter as free ports collect. Until the kernel first finds none, every flow
 is asked for, whatever its search costs.
 
-So a limit remains: new flows that all get a port can still slow the flows a
-worker has, when few ports are left and those are neighbours. The kernel
-walks the ports from a random place on, so it goes a long way to such a block,
-and a search that took long but found a port is not rested for until one has
-failed. What bounds it is that a port serves once per `udp_reuse_after`: at
-most free ports / `udp_reuse_after` searches a second find one, 300 a second
-for 300 ports and 1 s, and after that the searches fail and are rested for.
-Measured with that 1 s, the shortest it can be, on a range of 28,232 (Linux
-6.12.115 and 6.18.68, loopback, one worker): with a block of 300 ports free and
-400 to 6,400 new flows a second, an established flow kept 53 to 87% of its
-rate; with blocks of 2,000, 5,000 and 10,000 and more new flows than they
-carry, 83 to 91%, 64 to 73% and 63 to 69%, one run each. The flows beyond that
-were refused, as `reuse_distance`. (Before ports rested, 300 ports served 1,600
-flows of 100 ms a second, and on a slow host the searches for them stopped an
-established flow almost entirely.) Refusing earlier would refuse flows a port is
-free for. What helps is room: widen `net.ipv4.ip_local_port_range`. A shorter
-`idle_timeout`, and with it `udp_reuse_after`, carries more new flows, at the
-price of more such searches.
+A search that finds a port can be long too, where few are left and those are
+neighbours: the kernel walks the ports from a random place on, so it goes a long
+way to such a block. With 300 ports of 28,232 left in one block it takes 0.4 ms
+in the median and up to 4 ms (Linux 6.18.68, sockets alone), and new flows that
+all got a port stopped the established flows of a slow machine. So after such a
+search of over 20 us the next new UDP flow of that address family tries the port
+behind the one it found, by binding it, and the next flow the one behind that:
+a block is opened with a few searches. A guess that is wrong costs a failed
+system call, and then the kernel is asked as it would have been; no flow is
+refused for it. After 32 right ones the kernel is asked all the same, and if it
+finds a port at once there are ports to spare and the guesses end.
+
+* While the kernel's searches are long, that is while ports are scarce or the
+  machine stalls, whoever sees one new flow's source port can foresee those of
+  the next, up to 32. With every port free, 0.2 to 14% of 6,000 flows had the
+  port behind the last flow's, by how busy the machine was.
+* A guessed port is open to anyone for one system call longer before it is
+  connected. What comes in then ends the flow as early (above) and is no reply.
+  Under a program that sent to all of 20 free ports all the time (Linux
+  6.12.115), 17 to 50% of the new flows ended so, and 10% without guesses.
+* Guesses stay within `net.ipv4.ip_local_port_range` and off
+  `net.ipv4.ip_local_reserved_ports` as both were when zl4 started. After you
+  reserve a port or narrow the range, restart it: until then a guess can still
+  take such a port. Ports that you add are the kernel's to give. If either cannot
+  be read, the start says so and nothing is guessed.
+
+So a limit remains, but a lower one. What a new flow cost its worker with that
+block left, 250 flows alone: 0.15 to 0.19 ms of CPU time in the median, and 1.1
+to 1.3 ms before; with 300 free ports scattered over the range 0.14 to 0.18 ms,
+and with ports to spare 0.09 to 0.11 ms, as before. The share of its rate that an
+established flow kept on a worker with a quarter of a core (a cgroup's quota),
+300 neighbouring ports left and 400, 1,600 and 6,400 new flows a second, four
+rounds on each of 6.12.115 and 6.18.68, on a host busy with other work:
+
+| `udp_reuse_after` | Before | Now | Now, ports to spare |
+|---|---|---|---|
+| 60 s, while the 300 go | 0.04 to 0.62 | 0.54 to 0.99 | 0.84 to 1.56 |
+| 1 s | 0.15 to 0.55 | 0.31 to 1.33, median 0.67 | 0.47 to 1.90 |
+
+At 1 s two steps of 24 were under half (0.31 and 0.49), with 1,600 new flows a
+second. There the 300 ports come back all the time, and what the worker spends
+on searches that fail, or that find one after a failure, is bounded by the rests
+above: a ninth and a quarter of its time. New flows beyond what the ports carry
+are refused, as `reuse_distance`. What helps is room: widen
+`net.ipv4.ip_local_port_range`. A shorter `idle_timeout`, and with it
+`udp_reuse_after`, carries more new flows, at the price of more searches.
 
 TCP connects have the same search (1.3 to 1.7 ms to find no port on that
 range), but their ports are taken per destination, and it is slow long before

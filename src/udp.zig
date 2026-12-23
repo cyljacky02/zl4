@@ -26,6 +26,7 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const config = @import("config.zig");
 const pool = @import("pool.zig");
+const port_search = @import("port_search.zig");
 const bufring = @import("bufring.zig");
 const rearm = @import("rearm.zig");
 const upstream = @import("upstream.zig");
@@ -639,8 +640,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // (port_search.zig). A replacement's search costs the same and waits too,
     // unless it has a held socket, whose port needs none.
     const searches = &w.port_searches[@backingInt(family)];
-    const began = sys.nowNs();
-    if (drawn == null and !searches.mayAsk(began)) return refuseSource(w, moving);
+    if (drawn == null and !searches.mayAsk(sys.nowNs())) return refuseSource(w, moving);
     // A socket the process or kernel cannot provide is the proxy's
     // shortage: counted by reason and the backend is not blamed. Descriptor
     // and memory shortages are not logged; any other socket failure
@@ -650,6 +650,13 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     var fd = if (drawn) |d| d.socket(family, opts) else sys.makeDatagramUpstream(server.addr.family, opts) catch |e| return refuse(w, moving, noSocket(e));
     // Synchronous: no submission has named this descriptor yet.
     errdefer if (drawn) |d| d.rollback(w, family) else if (fd >= 0) sys.closeFd(fd);
+    // Where the last search was long, the port behind the one it found is
+    // tried first (port_search.zig). Taken, the socket is as it was, and the
+    // kernel is asked: what is accounted for is its search, not this.
+    const neighbour = &w.port_neighbours[@backingInt(family)];
+    const guess: ?u16 = if (drawn == null) neighbour.take(&w.shared.automatic_ports) else null;
+    const guessed = if (guess) |p| sys.bindPort(fd, server.addr.family, p) else false;
+    const began = sys.nowNs();
     // A connected datagram socket gives us source filtering and a plain recv
     // for the return path. The session exists only once that connect has
     // succeeded: before it, nothing is published, acquired or counted, and a
@@ -686,7 +693,17 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         searches.asked(began, sys.nowNs(), true); // the ports were there
         return refuse(w, moving, noSocket(e));
     };
-    if (drawn == null) searches.asked(began, sys.nowNs(), port != null);
+    if (drawn == null) {
+        const ended = sys.nowNs();
+        // The guess was no search, unless its port was too young, like any
+        // other can be, and `settle` has asked the kernel after all.
+        const held = guessed and (port == guess or port == 0);
+        if (held) neighbour.hit(guess.?) else {
+            searches.asked(began, ended, port != null);
+            const long = ended -| began > port_search.FREE_NS;
+            if (port) |p| neighbour.found(if (p != 0 or !long) p else (sys.localAddr(fd) catch sys.Addr{}).port, long);
+        }
+    }
     if (port == null) return refuse(w, moving, .reuse_distance);
     // From here the port is marked in use, and `fd` can have been reached.
     errdefer if (drawn == null) {
