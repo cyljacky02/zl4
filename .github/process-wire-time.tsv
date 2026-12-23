@@ -127,6 +127,7 @@ control_ownership	time	62102 at least 7, no gap over 240ms
 control_ownership	time	62103 at least 7, no gap over 240ms
 control_ownership	time	queued scrape answered within 1 s of release
 control_retirement	time	failstop.within_bound
+udp_admission_pressure	time	a new flow costs the worker no long search where the ports left are neighbours
 udp_admission_pressure	time	the established UDP flow keeps its share
 udp_admission_pressure	time	the established TCP relay keeps its share
 udp_admission_pressure	time	no established flow is left behind

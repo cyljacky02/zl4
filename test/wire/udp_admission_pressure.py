@@ -536,8 +536,9 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 o = ask(peers['offer'], 'udp', 'alone0', RATES[0], ALONE / RATES[0], NEW_UDP)
                 opened = settled(BACKLOG_S, o['offered'], (s0, d0))['udp_sessions_opened'] - s0['udp_sessions_opened']
                 each = max(v - c0.get(t, 0) for t, v in thread_ns(z.pid).items()) / 1e6 / max(1, opened)
-                check('a new flow costs the worker no long search where the ports left are neighbours', opened == ALONE and
-                      each <= ALONE_MS, opened=opened, offered=o['offered'], ms_each=round(each, 3), bound_ms=ALONE_MS)
+                check('new flows alone, fewer than the ports left, are all opened', opened == ALONE, opened=opened, offered=o['offered'])
+                check('a new flow costs the worker no long search where the ports left are neighbours', each <= ALONE_MS,
+                      ms_each=round(each, 3), bound_ms=ALONE_MS)
                 time.sleep(1.3)  # its ports rest
             before = settled(60)
             steps, kind = [], 'tcp' if tcp else 'udp'
