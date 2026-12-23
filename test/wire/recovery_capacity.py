@@ -20,6 +20,10 @@ which answers, and B, which goes silent; RANGE is `small` (40000-40031) or
   unfunded-ORDER-RANGE        the counterexample: move-..-1-probe without
                               `min_moves`. It must fail: the check in flight
                               holds the port the replacement needs
+  silent-ORDER-RANGE          a planted fault: move-..-1-probe in which, from
+                              the outage on, the driver forgets the checks A
+                              received and leaves what zl4 said of A as it was.
+                              It must fail: A went unchecked and nothing said so
   short-ORDER-RANGE           zl4 starts with no port left, so it holds no
                               reservation. Two requests are refused; then a
                               port comes back and the next request moves
@@ -30,6 +34,14 @@ which answers, and B, which goes silent; RANGE is `small` (40000-40031) or
   rollback-ORDER-RANGE        connect(2) of the held socket is refused once
   families-ORDER-RANGE        A is IPv4 and B IPv6: a flow moves to A and,
                               with the outage reversed, back to B
+
+The adapter's UDP checks are never funded, so with one port free the two
+backends' checks contend for it, and one may go without for as long as that
+lasts (#171). It must then be said, for each backend by itself: within the
+freshness bound either a check reached it or a turn is counted as an unknown for
+want of a source port, and a last result older than the bound is reported stale.
+Funded checks, which have ports of their own, are the product's TCP ones
+(control_capacity.py).
 
 Seen independently of zl4: every datagram at the backends with its source
 port, every reply at the clients, and the kernel's table of UDP sockets with
@@ -74,6 +86,9 @@ CHECK_PORTS = {'A': 62620, 'B': 62621}
 CLIENT_BASE = 3000
 PROBE = bytes.fromhex('f00d')
 INTERVAL_MS, TIMEOUT_MS, GAP_MS = 300, 120, 170
+# zl4's documented bound on a real result's age (README, "Health checking"), and
+# what this driver's own looks may be late by.
+FRESH_S, LOOK_S, SLACK_S = (2 * INTERVAL_MS + TIMEOUT_MS) / 1000, .05, .1
 DRAIN_MS = 3000
 SQ_ENTRIES = 4
 RANGES = {'small': (40000, 40031), 'actual': (32768, 60999)}
@@ -87,7 +102,7 @@ PRODUCT = ['product']
 ADAPTER = ([f'move-{p}-{n}-{phase}' for p in PAIRS for n in (1, 2, 3) for phase in ('probe', 'gap')]
            + [f'{k}-{p}' for k in ('short', 'simul') for p in PAIRS]
            + [f'{k}-{p}' for k in ('ingress', 'rollback', 'families') for p in DIAGONAL])
-COUNTEREXAMPLES = [f'unfunded-{p}' for p in PAIRS]
+COUNTEREXAMPLES = [f'{k}-{p}' for k in ('unfunded', 'silent') for p in PAIRS]
 
 Sock = collections.namedtuple('Sock', 'inode family port peer connected queued drops')
 
@@ -181,18 +196,19 @@ class Run:
         self.zl4, self.tmp, self.out = zl4, tmp, out
         self.kind, _, rest = out['case'].partition('-')
         self.order, self.range, *more = (rest or 'AB-small').split('-')
-        self.free = int(more[0]) if more else {'unfunded': 1, 'ingress': 1, 'rollback': 1, 'families': 3}.get(self.kind, 0)
+        self.free = int(more[0]) if more else {'unfunded': 1, 'silent': 1, 'ingress': 1, 'rollback': 1, 'families': 3}.get(self.kind, 0)
         self.phase = more[1] if more else 'probe'
         self.moves = {'simul': 2, 'unfunded': 0, 'product': 0}.get(self.kind, 1)
         # A UDP check takes an automatic UDP port while it is in flight, as
         # nothing else of zl4's Control does. A TCP one leaves them alone.
-        self.udp_checks = self.kind in ('move', 'unfunded')
+        self.udp_checks = self.kind in ('move', 'unfunded', 'silent')
         self.span = range(RANGES[self.range][0], RANGES[self.range][1] + 1)
         self.sent, self.refused, self.flows, self.replies = [], set(), [], collections.defaultdict(list)
         self.holder = Holder(self.span)
         self.child = self.gate = self.why = None
         self.log = tmp / 'zl4.log'
         self.bindings = set()  # inodes that ever carried a flow
+        self.said = None       # what zl4 says of each backend's checks, while watched
 
     def check(self, name, ok, **seen):
         """One rule; evaluated twice, it must hold twice."""
@@ -209,6 +225,8 @@ class Run:
         for f in self.flows:
             poll.register(f['sock'], select.POLLIN)
         while not enough() and (left := end - time.monotonic()) > 0:
+            if self.said is not None and time.monotonic() - self.said[-1][0] >= LOOK_S:
+                self.said.append(self.evidence())
             poll.poll(min(left, .005) * 1000)
             for f in self.flows:
                 while True:
@@ -328,6 +346,17 @@ class Run:
         else:
             require(not [n for n, _ in series if n.startswith('zl4_recovery_')], 'recovery series without min_moves')
         return {k: int(v) for k, v in out.items()}
+
+    def evidence(self):
+        """(when asked, when answered, {backend: (stale, turns not checked for
+        want of a port)}), from one document."""
+        t0 = time.monotonic()
+        with socket.create_connection(STATS, 1) as s:
+            s.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
+            series = wv.samples(wv.document(s.makefile('rb').read()))
+        of = {k: dict(listener=f'udp/{VIP[0]}:{VIP[1]}', server=i) for i, k in enumerate(self.order)}
+        return t0, time.monotonic(), {k: (wv.value(series, 'zl4_health_stale', **lab),
+                                          wv.value(series, 'zl4_health_unissued', reason='source_port', **lab)) for k, lab in of.items()}
 
     @staticmethod
     def changed(after, before):
@@ -522,6 +551,39 @@ listen udp {VIP[0]}:{VIP[1]} {{
     def probes_since(self, t0):
         return {k: sum(t0 <= t < t0 + 1 for t, _, _ in b.probes) for k, b in self.backends.items()}
 
+    def judge_evidence(self):
+        """Each backend by itself, from its own receipts and what zl4 said
+        meanwhile: no longer than the freshness bound without a check or a turn
+        counted as unknown, and stale once no check can be younger than that."""
+        said, self.said = self.said, None
+        if self.kind == 'silent':
+            self.forget('A')
+            said = [(t0, t1, dict(e, A=said[0][2]['A'])) for t0, t1, e in said]
+        out = {}
+        for k, b in self.backends.items():
+            at = [t for t, _, _ in b.probes]
+            silent, unsaid, n = [], [], 0
+            for i, (_, asked, now) in enumerate(said):
+                until = next(((t, e) for t, _, e in said[i:] if t - asked >= FRESH_S + SLACK_S), None)
+                if until and until[1][k][1] == now[k][1] and not any(asked - SLACK_S <= t <= until[0] for t in at):
+                    silent.append(round(asked - said[0][0], 2))
+            for t0, _, e in said:
+                # A check left unanswered is a result only at its timeout.
+                last = max((t for t in at if t <= t0), default=0)
+                if t0 - last > FRESH_S + TIMEOUT_MS / 1000 + SLACK_S:
+                    n += 1
+                    if e[k][0] != 1:
+                        unsaid.append(round(t0 - said[0][0], 2))
+            out[k] = dict(checks=sum(t >= said[0][0] for t in at), unknown=said[-1][2][k][1] - said[0][2][k][1], old=n,
+                          silent=silent[:5], unsaid=unsaid[:5])
+        self.out['phases']['evidence'] = dict(looks=len(said), seconds=round(said[-1][0] - said[0][0], 2), **out)
+        self.check('probes.no_gap_unaccounted', len(said) >= 10 and not any(x['silent'] for x in out.values()), seen=out)
+        self.check('probes.old_result_said_stale', not any(x['unsaid'] for x in out.values()), seen=out)
+
+    def forget(self, name):
+        """The planted fault: the checks this backend received since the outage."""
+        self.backends[name].probes = [p for p in self.backends[name].probes if p[0] < self.watched]
+
     def case_move(self):
         if self.moves:
             self.holds('start.reservation_held', 1, 0)
@@ -536,25 +598,27 @@ listen udp {VIP[0]}:{VIP[1]} {{
                    self.scrape()['udp_moves_attempted'] == 0, at=self.where(b'silent'))
         self.wait_log(f':{PORTS["B"]} is DOWN')
         self.downs['B'] = 1
-        t0 = time.monotonic()
+        self.said = [self.evidence()]
+        t0 = self.watched = time.monotonic()
         self.pump(1)
         before = self.probes_since(t0)
         t0 = time.monotonic()
         self.move(f, 'A', 1, self.asked_in_phase)
         self.pump(t0 + 1.05 - time.monotonic())
         after = self.probes_since(t0)
+        self.judge_evidence()
         self.out['phases']['probes_in_1s'] = {'before': before, 'after': after}
         now_free = len(self.look()[1])
         # The replacement and the refill took none of the ports the checks
         # share. With one, two unfunded checks contend for it whether or not
-        # anything moves (#171's subject), so which of them gets a turn is
-        # recorded there, and judged is that at least half of the checks go on.
+        # anything moves (#171's subject): at least half of the checks go on,
+        # and `judge_evidence` holds zl4 to saying which backend went without.
         self.check('probes.ports_left_as_before', now_free == free, before=free, after=now_free)
         self.check('probes.go_on', min(after.values()) >= 2 if self.free > 1 else sum(after.values()) >= max(2, sum(before.values()) / 2),
                    before=before, after=after)
         self.unrelated([f])
 
-    case_unfunded = case_move
+    case_unfunded = case_silent = case_move
 
     def case_short(self):
         m = self.scrape()

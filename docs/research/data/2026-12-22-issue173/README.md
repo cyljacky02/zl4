@@ -32,6 +32,15 @@ must then agree.
 | A held reservation keeps no drain waiting | every row's stop | `r-drain-waits` |
 | The product refuses `min_moves` with its reason, binds nothing, and moves nothing without it | `product`, 1 | the source before #173 |
 
+*(2026-12-23: `move-*` also hold zl4 to what it says of each backend's checks, taken
+by itself. The adapter's UDP checks are never funded, so with one port free the two
+contend for it, and in some rows below A had no check at all while B had three or four a
+second. The driver added the two up and passed whatever zl4 said. Now, for each backend,
+within the freshness bound (720 ms here) either a check reached it or a turn is counted
+as an unknown for want of a source port, and a result older than the bound is reported
+stale. `silent-*` is the planted fault: the driver forgets A's checks and what zl4 said of
+them, and the row must fail. The results below are of the driver before that.)*
+
 A free port is one that no lasting socket of the namespace holds. A UDP check of the
 adapter takes one while it is in flight; that is the contention in `move` and
 `unfunded`. The other rows check over TCP, as the product does.

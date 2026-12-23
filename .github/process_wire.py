@@ -207,7 +207,9 @@ RECOVERY_PAIRS = [f'{o}-{r}' for r in ('small', 'actual') for o in ('AB', 'BA')]
 RECOVERY_ROWS = [f'move-{p}-{n}-{phase}' for p in RECOVERY_PAIRS for n in (1, 2, 3) for phase in ('probe', 'gap')] + [
     f'{k}-{p}' for k, ps in (('short', RECOVERY_PAIRS), ('simul', RECOVERY_PAIRS), ('ingress', ('AB-small', 'BA-actual')),
                              ('rollback', ('AB-small', 'BA-actual')), ('families', ('AB-small', 'BA-actual'))) for p in ps]
-RECOVERY_NEGATIVES = [f'unfunded-{p}' for p in RECOVERY_PAIRS]
+# Rows that must fail, and by which check: no reservation, and a planted fault.
+RECOVERY_NEGATIVES = {**{f'unfunded-{p}': 'moved.at_the_live_backend_once' for p in RECOVERY_PAIRS},
+                      **{f'silent-{p}': 'probes.no_gap_unaccounted' for p in ('AB-small', 'BA-actual')}}
 RETIRING_ROWS = [f'repeat:{r}' for r in (
     'control:spare=1:variant=fresh:rate=256', 'control:spare=2:variant=fresh:rate=256', 'capped:spare=1:variant=fresh:rate=256',
     'capped:spare=2:variant=fresh:rate=256', 'capped:spare=2:variant=standard:rate=256', 'capped:spare=2:variant=quiet:rate=256',
@@ -506,8 +508,9 @@ def adapt_unfunded(steps, out):
     for st in steps:
         r = got.get(st['id'], {})
         said = ' '.join(r.get('failed') or [])
-        checks = dict(one_row=bool(r), runner_failed=st['rc'] == 1, not_a_pass=r.get('verdict') == 'fail' and r.get('driver_rc') == 1,
-                      for_want_of_the_reservation='moved.at_the_live_backend_once' in said)
+        why = 'for_want_of_the_reservation' if st['id'].startswith('unfunded') else 'for_the_planted_reason'
+        checks = {'one_row': bool(r), 'runner_failed': st['rc'] == 1, 'not_a_pass': r.get('verdict') == 'fail' and r.get('driver_rc') == 1,
+                  why: RECOVERY_NEGATIVES[st['id']] in (r.get('failed') or [])}
         rows.append(judged(dict(case=st['id'], said=said, checks=checks), {'case': st['id']}, 0 if all(checks.values()) else 1, POLICY_FAULT_ROW))
     return rows
 
