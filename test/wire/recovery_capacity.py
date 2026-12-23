@@ -73,6 +73,7 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import health_judge
 import wire_verdict as wv
 from control_retirement import NR_CONNECT, Child, Supervisor, launch
 from udp_move_transactional import MOVE_REASONS, Precondition, listen_tcp, require
@@ -87,8 +88,8 @@ CLIENT_BASE = 3000
 PROBE = bytes.fromhex('f00d')
 INTERVAL_MS, TIMEOUT_MS, GAP_MS = 300, 120, 170
 # zl4's documented bound on a real result's age (README, "Health checking"), and
-# what this driver's own looks may be late by.
-FRESH_S, LOOK_S, SLACK_S = (2 * INTERVAL_MS + TIMEOUT_MS) / 1000, .05, .1
+# how often this driver looks.
+FRESH_S, LOOK_S = (2 * INTERVAL_MS + TIMEOUT_MS) / 1000, .05
 DRAIN_MS = 3000
 SQ_ENTRIES = 4
 RANGES = {'small': (40000, 40031), 'actual': (32768, 60999)}
@@ -348,15 +349,19 @@ class Run:
         return {k: int(v) for k, v in out.items()}
 
     def evidence(self):
-        """(when asked, when answered, {backend: (stale, turns not checked for
-        want of a port)}), from one document."""
+        """(when asked, when answered, {backend: (stale, age of the last result
+        in seconds, turns not checked for want of a port)}), from one document."""
         t0 = time.monotonic()
         with socket.create_connection(STATS, 1) as s:
             s.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
             series = wv.samples(wv.document(s.makefile('rb').read()))
         of = {k: dict(listener=f'udp/{VIP[0]}:{VIP[1]}', server=i) for i, k in enumerate(self.order)}
-        return t0, time.monotonic(), {k: (wv.value(series, 'zl4_health_stale', **lab),
-                                          wv.value(series, 'zl4_health_unissued', reason='source_port', **lab)) for k, lab in of.items()}
+        t1, out = time.monotonic(), {}
+        for k, lab in of.items():
+            age = list(wv.labelled(series, 'zl4_health_last_result_age_ms', **lab).values())   # absent without a result
+            out[k] = (int(wv.value(series, 'zl4_health_stale', **lab)), age[0] / 1000 if age else None,
+                      int(wv.value(series, 'zl4_health_unissued', reason='source_port', **lab)))
+        return t0, t1, out
 
     @staticmethod
     def changed(after, before):
@@ -562,20 +567,11 @@ listen udp {VIP[0]}:{VIP[1]} {{
         out = {}
         for k, b in self.backends.items():
             at = [t for t, _, _ in b.probes]
-            silent, unsaid, n = [], [], 0
-            for i, (_, asked, now) in enumerate(said):
-                until = next(((t, e) for t, _, e in said[i:] if t - asked >= FRESH_S + SLACK_S), None)
-                if until and until[1][k][1] == now[k][1] and not any(asked - SLACK_S <= t <= until[0] for t in at):
-                    silent.append(round(asked - said[0][0], 2))
-            for t0, _, e in said:
-                # A check left unanswered is a result only at its timeout.
-                last = max((t for t in at if t <= t0), default=0)
-                if t0 - last > FRESH_S + TIMEOUT_MS / 1000 + SLACK_S:
-                    n += 1
-                    if e[k][0] != 1:
-                        unsaid.append(round(t0 - said[0][0], 2))
-            out[k] = dict(checks=sum(t >= said[0][0] for t in at), unknown=said[-1][2][k][1] - said[0][2][k][1], old=n,
-                          silent=silent[:5], unsaid=unsaid[:5])
+            # A check that B leaves unanswered is a result only at its timeout.
+            silent, false = health_judge.unaccounted([(t0, t1, *e[k]) for t0, t1, e in said], at, FRESH_S,
+                                                     late=0 if b.answers else TIMEOUT_MS / 1000)
+            out[k] = dict(checks=sum(t >= said[0][0] for t in at), unknown=said[-1][2][k][2] - said[0][2][k][2],
+                          stale=sum(e[k][0] for _, _, e in said), silent=silent[:5], unsaid=false[:5])
         self.out['phases']['evidence'] = dict(looks=len(said), seconds=round(said[-1][0] - said[0][0], 2), **out)
         self.check('probes.no_gap_unaccounted', len(said) >= 10 and not any(x['silent'] for x in out.values()), seen=out)
         self.check('probes.old_result_said_stale', not any(x['unsaid'] for x in out.values()), seen=out)

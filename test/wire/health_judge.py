@@ -124,6 +124,38 @@ def stale_problems(samples, bound, receipts=None, near=60, tol=60):
     return out
 
 
+def unaccounted(looks, receipts, bound, late=0.0, clock=.012):
+    """One backend's checks against what zl4 said of them: (silent stretches,
+    looks that said what cannot be). Seconds throughout.
+
+    `looks`: (asked, answered, stale, age or None, turns counted as unknown), one
+    a scrape. `receipts`: when each check reached the backend. No padding of
+    `bound`: a stretch is silent for as long as it surely was, from the latest
+    the last check or unknown turn can have been to the earliest the next one
+    can. Stale is judged by the age in the same document, and the age by the
+    receipts: a result is no younger than the last check that had come when the
+    scrape was answered, so one that comes during a scrape accuses nobody.
+    `late`: how long after a check its result is dated, for a backend that
+    answers none. `clock`: how far zl4's coarse clock can be behind."""
+    start, end = looks[0][1], looks[-1][0]
+    events = [(t, t) for t in receipts] + [(a[0], b[1]) for a, b in zip(looks, looks[1:]) if a[4] != b[4]]
+    silent, since = [], start
+    for first, last in sorted(events) + [(end, end)]:
+        if min(first, end) - since > bound:
+            silent.append((round(since - start, 3), round(min(first, end) - since, 3)))
+        since = max(since, last)
+    false = []
+    for asked, answered, stale, age, _ in looks:
+        last = max((t for t in receipts if t <= answered), default=None)
+        if age is None:
+            ok = last is None and stale == 1
+        else:
+            ok = stale == int(age > bound) and last is not None and asked - age <= last + late + clock
+        if not ok:
+            false.append((round(asked - start, 3), stale, age, last and round(asked - last, 3)))
+    return silent, false
+
+
 def never_stale_problems(samples, bound):
     """A server whose checks kept being issued: fresh in every sample."""
     bad = [(a, s) for _, _, a, s in samples if s != 0 or a > bound]
@@ -252,6 +284,32 @@ def selftest():
             ('no receipt at all', good, []),
             ('no samples', [], receipts)):
         expect(f'stale: {name}', stale_problems(samples, 600, seen), False)
+    def looks(checks, stale=None, unknown=lambda t: 0, end=4.0, more=()):
+        """A look every 50 ms at a backend whose results are dated as its checks came."""
+        out = []
+        for asked, answered in sorted([(i / 20, i / 20 + .002) for i in range(int(end * 20))] + list(more)):
+            age = round(asked - max(t for t in checks if t <= answered), 3)
+            out.append((asked, answered, int(age > .72) if stale is None else stale, max(age, 0), unknown(asked)))
+        return out
+
+    def both(got):
+        return [x for part in got for x in part]
+    steady = [-.1 + .3 * i for i in range(15)]
+    expect('accounted: a check every 300 ms', both(unaccounted(looks(steady), steady, .72)), True)
+    # Unchecked for 2 s, each turn an unknown, and a check during a look.
+    starved, during = [-.1, 2.001, 2.3, 2.6, 2.9, 3.2, 3.5, 3.8], [(1.9995, 2.003)]
+    turns = looks(starved, unknown=lambda t: int(min(t, 1.9) / .3), more=during)
+    expect('accounted: unknown turns, then a check during a look', both(unaccounted(turns, starved, .72)), True)
+    slow = [-.1 + .9 * i for i in range(5)]
+    for name, seen, came in (
+            ('a check every 900 ms, and nothing said', looks(slow, stale=0), slow),
+            ('a check every 900 ms, said stale but no unknown', looks(slow), slow),
+            ('stale only 200 ms late', [(a, b, int(g > .92), g, u) for a, b, _, g, u in turns], starved),
+            ('an age no check explains', [(a, b, 0, min(g, .3), u) for a, b, _, g, u in turns], starved),
+            ('unknown turns that stop', looks([-.1], unknown=lambda t: int(min(t, 1.9) / .3)), [-.1]),
+            ('no check and no result, not said stale', [(a, b, 0, None, int(a / .3)) for a, b, _, _, _ in turns], [])):
+        expect(f'accounted: {name}', both(unaccounted(seen, came, .72)), False)
+
     expect('issued server fresh', never_stale_problems([(0, 0, 250, 0)], 600), True)
     expect('issued server stale once', never_stale_problems([(0, 0, 250, 0), (0, 0, 601, 1)], 600), False)
     expect('issued server never sampled', never_stale_problems([], 600), False)
