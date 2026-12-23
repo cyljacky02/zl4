@@ -21,7 +21,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # `failed` that the row and a check may carry.
 wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version range workers worker_thread
     held_by_another steps recovery log log_errors'
-  --details 'shares floor judged seen refused opened could got offered reached due first_ms bound_ms freed exit stop_ms slowest unloaded')
+  --details 'shares floor judged seen refused opened could got offered reached due first_ms bound_ms freed exit stop_ms ms_each slowest unloaded')
 driver="$here/udp_admission_pressure.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"

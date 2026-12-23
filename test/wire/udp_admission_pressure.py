@@ -28,7 +28,10 @@ Run it through udp_admission_pressure.sh: a fresh network namespace with only
                              the least `udp_reuse_after` (#187)
   churn_block_actual         the 300 are neighbours, and flows end after
                              100 ms: the kernel searches in port order, so
-                             finding one takes far longer
+                             finding one takes far longer. First new flows
+                             alone, as many as there are ports for: what each
+                             costs the worker in CPU time is bounded, for a
+                             share of the time says as much of the host
   tcp_half_actual            14,500 connections to one backend, just over half
                              the range: the kernel tries every port of one
                              parity before the other, and connections that
@@ -85,7 +88,12 @@ FLOOR = 0.5          # the declared share
 FIRST_OPEN_MS = 250  # the declared recovery bound
 DRAIN_MS, STOP_SLACK_MS = 1000, 1000  # drain_timeout, and half the workers' grace after it
 RATES = (400, 1600, 6400)
+# Flows offered alone, and the CPU time each may take of the worker. It was 0.8
+# to 2.9 ms where the kernel searched for each, and is 0.13 to 0.35 (#171;
+# arm64, Linux 6.12.115 and 6.18.68, ten times each on a busy host).
+ALONE, ALONE_MS = 250, 0.5
 STEP_S = 2.0
+BACKLOG_S = 30  # for a worker that is behind to come to the last flow offered
 now = time.monotonic
 sock = socket.socket
 V4, V6, DG, ST = socket.AF_INET, socket.AF_INET6, socket.SOCK_DGRAM, socket.SOCK_STREAM
@@ -364,15 +372,25 @@ def scrape():
         v for k, v in d.items() if k.startswith('udp_flows_refused{') and k not in (SOURCE, RESTS))}
 
 
-def settled(limit=20):
+def settled(limit=20, offered=0, since=None):
+    """The counters once they stand still for 100 ms. Those of a worker that
+    is held up stand still as well: with `offered` new flows since the
+    counters and kernel drops `since`, only once each of them is accounted
+    for. If some are not by the limit, the counters are given as they are,
+    for the account to be judged."""
     last, end = scrape(), now() + limit
     while now() < end:
         time.sleep(0.1)
         s = scrape()
-        if s == last:
+        if s == last and (not offered or accounted(s, *since) >= offered):
             return s
         last = s
-    raise Precondition(f'counters settle in {limit} s')
+    require(offered, f'counters settle in {limit} s')
+    return last
+
+
+def accounted(s, s0, drops0):
+    return sum(s[k] - s0[k] for k in ('udp_sessions_opened', SOURCE, RESTS, 'refused_other')) + udp_drops(NEW_UDP[1]) - drops0
 
 
 def diff(a, b):
@@ -513,6 +531,14 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
             if not free_case and not churn and not half:
                 require(full(ST if tcp else DG, B_NEW_TCP if tcp else B_NEW_UDP), 'no automatic port is left')
 
+            if case == 'churn_block_actual':
+                s0, d0, c0 = settled(60), udp_drops(NEW_UDP[1]), thread_ns(z.pid)
+                o = ask(peers['offer'], 'udp', 'alone0', RATES[0], ALONE / RATES[0], NEW_UDP)
+                opened = settled(BACKLOG_S, o['offered'], (s0, d0))['udp_sessions_opened'] - s0['udp_sessions_opened']
+                each = max(v - c0.get(t, 0) for t, v in thread_ns(z.pid).items()) / 1e6 / max(1, opened)
+                check('a new flow costs the worker no long search where the ports left are neighbours', opened == ALONE and
+                      each <= ALONE_MS, opened=opened, offered=o['offered'], ms_each=round(each, 3), bound_ms=ALONE_MS)
+                time.sleep(1.3)  # its ports rest
             before = settled(60)
             steps, kind = [], 'tcp' if tcp else 'udp'
             rates = RATES if not tcp else (400, 1000, 3000) if half else (100, 400, 1600)
@@ -534,15 +560,22 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 o6 = ask(sixer, timeout=90)['offered'] if rate and six else 0
                 if rate and six:
                     sixer.proc.kill()
-                s1 = settled(60)
-                n1 = ask(peers['new'], 'counts')[0]
+                t1 = now()
+                s1 = settled(BACKLOG_S, 0 if tcp else o['offered'] + o6, (s0, d0))
+                waited = round(now() - t1, 1)
+                spent = max(v - c0.get(t, 0) for t, v in thread_ns(z.pid).items())
+                n1, end = ask(peers['new'], 'counts')[0], now() + 5
+                while not tcp and sum(n1.values()) - sum(n0.values()) < s1['udp_sessions_opened'] - s0['udp_sessions_opened'] and now() < end:
+                    time.sleep(0.1)  # its queue is still being read
+                    n1 = ask(peers['new'], 'counts')[0]
                 steps.append(dict(rate=rate, offered=o['offered'], offered_six=o6, behind_s=round(o.get('took', 0) - STEP_S, 2),
                                   udp_per_s=round(sum(f['ok'] for f in flows if f['udp']) / STEP_S),
                                   tcp_per_s=round(sum(f['ok'] for f in flows if not f['udp']) / STEP_S),
                                   udp_worst_ms=max(f['worst_ms'] for f in flows if f['udp']),
                                   tcp_worst_ms=max(f['worst_ms'] for f in flows if not f['udp']),
                                   wrong=sum(f['bad'] for f in flows), repeated=sum(f['again'] for f in flows),
-                                  slowest_flow=min(f['ok'] for f in flows), worker_cpu=round(cpu, 2),
+                                  slowest_flow=min(f['ok'] for f in flows), worker_cpu=round(cpu, 2), worker_ms=round(spent / 1e6, 1),
+                                  accounted_after_s=waited,
                                   kernel_dropped=udp_drops(NEW_UDP[1]) - d0, zl4=diff(s1, s0),
                                   reached={k: v - n0.get(k, 0) for k, v in n1.items() if v != n0.get(k, 0)}))
             row['steps'] = steps
