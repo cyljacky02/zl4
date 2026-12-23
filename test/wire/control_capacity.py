@@ -624,6 +624,7 @@ def scenario_saturate():
         ev = {k: evidence_of(m2, k) for k in 'AB'}
         marks['saturated']['evidence'] = ev
         want = int(2000 / INTERVAL) - 2
+        check('saturated: each peer is checked (peer witness)', all(v >= 1 for v in got.values()), got)
         check(f'saturated: each peer accepted at least {want} checks in 2 s (peer witness)',
               all(v >= want for v in got.values()), got)
         check('saturated: no peer waited more than two intervals for a check (peer witness)',
@@ -651,9 +652,11 @@ def scenario_saturate():
         run_for(1.0, refresh_data)
         m3 = scrape_full(limit)
         eb, ea = evidence_of(m3, 'B'), evidence_of(m3, 'A')
+        check('outage: B is DOWN by a fresh fail', eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('stale') == 0, eb)
         check('outage: B DOWN within fall x interval + timeout + slack, a fresh fail',
               took <= FALL * INTERVAL + TIMEOUT + 300 and eb.get('up') == 0 and eb.get('result') == 'fail'
               and eb.get('stale') == 0, {'ms': took, 'B': eb})
+        check('outage: A is checked during it (peer witness)', len(A.probes) > a0, len(A.probes) - a0)
         check('outage: A kept its checks during it (peer witness)', len(A.probes) - a0 >= 2, len(A.probes) - a0)
         check('outage: A up, fresh', ea.get('up') == 1 and ea.get('stale') == 0, ea)
         b0 = len(B.probes)
@@ -661,6 +664,7 @@ def scenario_saturate():
         t_rec = time.monotonic()
         wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP under pressure', refresh_data)
         run_for(INTERVAL / 2500, refresh_data)
+        check(f'recovery: B is UP by {RISE} answered checks, no fewer (peer witness)', len(B.probes) - b0 >= RISE, len(B.probes) - b0)
         check(f'recovery: B UP after {RISE} answered checks under the pressure (peer witness)',
               len(B.probes) - b0 >= RISE and time.monotonic() - t_rec < 2, len(B.probes) - b0)
         m4 = scrape_full(limit)
@@ -734,6 +738,8 @@ def scenario_shortfall():
     ctl = control_of(m)
     check('partial: one slot acquired, the other still unavailable',
           ctl['slots'].get('acquired') == 1 and ctl.get('unavailable') == 'source_port', ctl)
+    check('partial: each peer is checked through the one slot (peer witness)', len(A.probes) > a1 and len(B.probes) > b1,
+          [len(A.probes) - a1, len(B.probes) - b1])
     check('partial: both peers received checks through the one slot (peer witness)',
           len(A.probes) - a1 >= 3 and len(B.probes) - b1 >= 3, [len(A.probes) - a1, len(B.probes) - b1])
     held = held_ports(1)

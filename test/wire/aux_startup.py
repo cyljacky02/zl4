@@ -290,6 +290,11 @@ def selftest():
         print(f"{'ok  ' if got == want else 'FAIL'} calibration {name}: {got}")
         if got != want:
             bad.append(f'calibration {name}')
+    for name, trace, syscall, want in PROBED_SELFTEST:
+        got = probed_once(stop_signal_polls(trace, syscall))
+        print(f"{'ok  ' if got == want else 'FAIL'} probed once, {name}: {got}")
+        if got != want:
+            bad.append(f'probed once, {name}')
     for m, want in (('aarch64', 'ppoll'), ('x86_64', 'poll'), ('riscv64', None)):
         got = POLL_BY_ARCH.get(m)
         print(f"{'ok  ' if got == want else 'FAIL'} poll syscall on {m}: {got}")
@@ -440,7 +445,7 @@ def case_valid(root):
     checks = dict(served(obs),
                   conns_accepted_exact=obs.get('accepted_delta') == 24,
                   probes_each_6_to_14=len(obs.get('probes_1s', [])) == 2 and all(6 <= n <= 14 for n in obs['probes_1s']),
-                  stop_within_4_5s=obs['rc'] == 0 and obs['stop_seconds'] <= 4.5)
+                  stop_status_0=obs['rc'] == 0, stop_within_4_5s=obs['rc'] == 0 and obs['stop_seconds'] <= 4.5)
     return obs, checks
 
 
@@ -705,6 +710,18 @@ ORDINAL_SELFTEST = [
 ]
 
 
+RESTARTED = '? ERESTARTSYS (To be restarted if SA_RESTART is set)'
+# (name, trace, syscall, whether the start's probe is one call answered at once)
+PROBED_SELFTEST = [
+    ('one probe', _arm((101, 5, 'P', PROBED)), 'ppoll', True),
+    ('one that the kernel began twice, as on a busy host', _arm((101, 5, 'P', RESTARTED), (101, 5, 'P', PROBED)), 'ppoll', True),
+    ('the same on x86', _x86((101, 5, 'P', RESTARTED), (101, 5, 'P', PROBED)), 'poll', True),
+    ('two probes', _arm((101, 5, 'P', PROBED), (101, 5, 'P', PROBED)), 'ppoll', False),
+    ('one that was begun and never answered', _arm((101, 5, 'P', RESTARTED)), 'ppoll', False),
+    ('one that sat out its timeout', _arm((101, 5, 'P', T0)), 'ppoll', False),
+]
+
+
 def calibrate(root, name):
     """An unmodified, serving run of the decision cases' configuration with
     the poll traced: its checks and the decision poll's ordinal."""
@@ -725,7 +742,9 @@ def decision_case(root, name, inject, scenario, words=None):
             break
         missed.append(dict(calibrated=k, injected=d['injected_ordinals'], decision=d['decision_ordinal']))
     out['missed'] = missed
-    checks['decision_poll_injected'] = decision_injected(d, scenario)
+    # What zl4 made of the fault: asked where the fault met its call. Where it
+    # did not, that is what the row failed.
+    checks['decision_poll_injected'] = not hit or decision_injected(d, scenario)
     checks['injected_at_calibrated_ordinal'] = hit
     return out, checks
 
@@ -924,7 +943,7 @@ def seccomp_arg(call, action, arg=None, value=None, listener=None):
     return install
 
 
-def stop_signal_polls(trace):
+def stop_signal_polls(trace, poll=POLL):
     """The main thread's two-descriptor polls whose first descriptor is its
     signalfd (the wait's shape, and #177's start-up probe of it), in order:
     the second descriptor, whether the other arguments are the wait's, and
@@ -940,21 +959,28 @@ def stop_signal_polls(trace):
             break
     two, one_refused = [], []
     for _, tid, n, text in cs:
-        if n != POLL:
+        if n != poll:
             continue
         res = re.search(r'\)\s+= (.*)$', text.rstrip())
         res = res.group(1) if res else None
-        if re.match(rf'{POLL}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd=-?\d+[^\]]*\], 2, ', text) and tid == main:
+        if re.match(rf'{poll}\(\[\{{fd={sfd}, events=POLLIN\}}, \{{fd=-?\d+[^\]]*\], 2, ', text) and tid == main:
             two.append(dict(second=int(re.search(r', \{fd=(-?\d+)', text).group(1)), result=res,
-                            wait_args=re.search(rf'\], {WAIT_ARGS[POLL]}', text) is not None
+                            wait_args=re.search(rf'\], {WAIT_ARGS[poll]}', text) is not None
                             or bool(two) and (two[-1]['result'] or '').startswith('? ERESTARTNOHAND')))
         elif re.search(r'\], 1, ', text) and res and res.startswith('-1 E'):
             one_refused.append(text[:120])
     waits = [c for c in two if c['second'] != NEVER_OPEN]
     return dict(signalfd=sfd, main=main, two_fd=two[:6], two_fd_n=len(two), one_fd_refused=one_refused[:3],
-                probes=[c for c in two if c['second'] == NEVER_OPEN], waits_n=len(waits),
+                probes=[c for n, c in enumerate(two) if c['second'] == NEVER_OPEN and not restarted(two[n:n + 2])], waits_n=len(waits),
                 waits_refused=sum((c['result'] or '').startswith('-1 EPERM') for c in waits),
                 same_args=bool(two) and all(c['wait_args'] for c in two))
+
+
+def restarted(two):
+    """Whether the first of these two calls is the second as the kernel began
+    it: a signal came, and it made the same call again by itself."""
+    return len(two) == 2 and (two[0]['result'] or '').startswith('? ERESTARTSYS') and \
+        all(two[0][k] == two[1][k] for k in ('second', 'wait_args'))
 
 
 def probed_once(p):

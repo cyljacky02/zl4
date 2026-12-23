@@ -973,20 +973,19 @@ with tempfile.TemporaryDirectory() as root:
                 assert len(msg) == 3 and msg[0] == 0x51 and j in q_sent and j not in q_got, msg
                 q_got[j] = rel(stamp[0][0] * 10**9 + stamp[0][1])
 
-        tcp_done = {}
+        tcp_done, tcp_got = {}, bytearray()
 
         def tcp_exchange():
             t0 = time.monotonic()
             tc.settimeout(args.window)
             try:
                 tc.sendall(b'x' * 1000)
-                got = b''
-                while len(got) < 1000:
+                while len(tcp_got) < 1000:
                     b = tc.recv(4096)
                     if not b:
                         break
-                    got += b
-                tcp_done['ok'] = got == b'x' * 1000
+                    tcp_got.extend(b)
+                tcp_done['ok'] = tcp_got == b'x' * 1000
             except socket.timeout:
                 tcp_done['ok'] = False
             tcp_done['ms'] = round((time.monotonic() - t0) * 1000, 3)
@@ -1073,6 +1072,13 @@ with tempfile.TemporaryDirectory() as root:
                     recv[n] += 1
         if with_quiet:
             drain_quiet(time.monotonic() + 2, len(q_sent))
+        if with_tcp and not tcp_done.get('ok'):   # late, or never: what comes of it now that nothing presses
+            tc.settimeout(2)
+            try:
+                while len(tcp_got) < 1000 and (b := tc.recv(4096)):
+                    tcp_got.extend(b)
+            except OSError:
+                pass
         time.sleep(.2)
         if first:
             if args.move_adapter:
@@ -1110,6 +1116,10 @@ with tempfile.TemporaryDirectory() as root:
             bad.append(f'quiet listener {pr["quiet_before_relief"]}/{len(q_sent)} before relief')
         if with_tcp and broken('tcp_done_before_relief', not tcp_done.get('ok')):
             bad.append(f'TCP exchange did not complete before relief: {tcp_done}')
+        if with_quiet and broken('quiet_whole_in_the_end', len(q_got) != len(q_sent)):
+            bad.append(f'quiet listener {len(q_got)}/{len(q_sent)} after relief')
+        if with_tcp and broken('tcp_exact_in_the_end', tcp_got != b'x' * 1000):
+            bad.append(f'TCP exchange not exact after relief: {len(tcp_got)} bytes')
         w = row['window']
         charged = not (sc == 'reserve' and args.bulk_cell == 'shared')
         if on:

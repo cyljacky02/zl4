@@ -410,6 +410,7 @@ def successor(a, td, row, check, kill, beside=False):
     got = {p.port_of(k) for k in news} - {None}
     row.update(first_ms=first, start_ms=z.start_ms, turned_down=scrape()['udp_ports_resting'])
     require(now() < min(used.values()) + q, 'all of that within the distance')
+    check(f'{who} serves every new client, each its own reply once', n == 12, served=n)
     check(f'{who} serves new clients at once', n == 12 and first is not None and first <= 100, served=n, first_ms=first)
     check('on no port the run before used too recently', not got & set(used), taken=sorted(got & set(used)))
     # Later every port serves again, each after its rest.

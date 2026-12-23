@@ -683,7 +683,11 @@ def run_strand():
             while len(taken) < crowd and rel(time.time_ns()) <= since + args.bound:
                 time.sleep(.002)
             row['connections'] = dict(offered=crowd, served=len(taken), last_ms=round(max(taken, default=0) - since, 3))
-            rule('strand.connections_served_within_bound', len(taken) == crowd and max(taken) - since <= args.bound,
+            in_time = len(taken)
+            while len(taken) < crowd and rel(time.time_ns()) <= since + args.bound + 1000:   # late, or never
+                time.sleep(.002)
+            rule('strand.connections_all_served', len(taken) == crowd, f'{len(taken)} of {crowd}, {in_time} within the bound')
+            rule('strand.connections_served_within_bound', in_time == crowd and max(taken) - since <= args.bound,
                  f'{row["connections"]}, bound {args.bound}')
         if tracer and bad:
             drain(time.monotonic() + tick_s + .1, lambda: all(got[n] for n in names))
@@ -761,6 +765,11 @@ def on_time(age_ms, early=0):
     """Whether something ended one idle_timeout after its last activity: the
     timer wheel looks at most two ticks late, and one more is the guest's."""
     return age_ms is not None and IDLE_MS - early <= age_ms <= IDLE_MS + 3 * TICK_MS
+
+
+def not_early(age_ms, early=0):
+    """`on_time`, but for how late: whether it ended at all is another rule's."""
+    return age_ms is None or age_ms >= IDLE_MS - early
 
 
 def udp_open(port_no):
@@ -872,6 +881,7 @@ def run_outlast():
          f'the request that waited: {heard["Y"]}')
     row['idle_end_ms'] = {k: round((ended[k] - last[k]) * 1000, 1) if k in ended else None for k in ('tcp', 'udp')}
     for k, age in row['idle_end_ms'].items():
+        rule(f'outlast.idle_{k}_ends_no_earlier', not_early(age, 15), f'the silent {k} flow ended after {age} ms, idle_timeout {IDLE_MS}')
         rule(f'outlast.idle_{k}_ends_on_time', on_time(age, 15), f'the silent {k} flow ended after {age} ms, idle_timeout {IDLE_MS}')
     # The two UDP sessions had their datagram now: a whole idle_timeout more.
     # With the credit off they had it 3.2 s ago.
@@ -880,6 +890,7 @@ def run_outlast():
         while any(udp_open(flow[n][1]) for n in 'XY') and time.monotonic() < began + 3:
             time.sleep(.005)
         age = row['idle_end_ms']['waiters'] = round((time.monotonic() - began) * 1000, 1)
+        rule('outlast.waiters_idle_out_no_earlier', not_early(age, 15), f'{age} ms after what waited, idle_timeout {IDLE_MS}')
         rule('outlast.waiters_idle_out_on_time_afterwards', on_time(age, 15), f'{age} ms after what waited, idle_timeout {IDLE_MS}')
     final = metrics(STRAND_KEYS, IDLE_KEYS)
     moved = {k: (final[k] - before[k]) if final[k] is not None else None for k in ('timeouts', *IDLE_KEYS)}
@@ -925,6 +936,7 @@ def run_stuck():
     row['idle_end_ms'] = dict(tcp=age)
     w['pushed'] = pushed
     # The last byte zl4 moved came before the client could push no more.
+    rule('stuck.ends_no_earlier', not_early(age, 150), f'after {age} ms')
     rule('stuck.ends_on_time', request is not None and on_time(age, 150), f'a request waiting on it arrived after {age} ms')
     rule('stuck.request_served_after', request == b'open', f'the request that waited: {request}')
     final, back = reached(lambda m: m['bufs_held'] == 0 and m['conns_live'] == 0, 1)

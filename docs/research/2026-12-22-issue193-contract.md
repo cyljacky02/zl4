@@ -94,27 +94,54 @@ A **set** is what runs as one: `product`, `timed` or `adapter` on one kernel,
   set, and it is the last one there.
 - **Refused.** A set without a log, with a log that does not cover the times of
   its own rows, or that began on a host that was not quiet, is not void and is
-  not run again. The verdict is `NO-GO`. A log cut short is refused, not void:
-  otherwise cutting it would be a way to run a red set again.
+  not run again. The verdict is `NO-GO`. This is asked of every attempt, and
+  before the question whether it is void: a log cut short is refused even if
+  what is left of it is loud. Otherwise cutting it would be a way to run a red
+  set again.
+- **Sealed.** When its set is complete, the log is sealed with its digest.
+  Nothing is added to it after that, so no gap can come into it any more: only
+  one that was there while the set ran makes it void. The verdict refuses a log
+  that is not sealed, or not as it was sealed.
 
-A set that is interrupted, because its host slept or its script was stopped,
-leaves a log that stops with it. When the next attempt begins, that log gets one
-more sample. The gap then shows, and the set is void like any other. What ends before
-the set's first command in its guest, because a copy failed or a lock was not
-free, is no set: it has no rows, and it is kept outside the places.
+A set that is interrupted, because its script was stopped, leaves a log that
+stops with it. When the next attempt begins, that log gets one more sample and
+is sealed as interrupted. The gap then shows, and the set is void like any other.
+This is for a set that did not come to its end, or did so unwatched. If its own
+rows show that it was complete by the last sample before the gap, the verdict
+refuses it. What ends before the set's first command in its guest, because a
+copy failed or a lock was not free, is no set: it has no rows, and it is kept
+beside the attempts as `not-started-TIME`. The attempts are 1, 2, 3 and so on.
+The verdict refuses anything else that lies there.
 
 **A void set hides nothing.** The verdict prints each of its red rows by name.
 A busy host may slow zl4; it may not make it wrong. So a red check that is not
 about time is a failure in a void set too, and no later set replaces it: a
 message that is wrong, lost, repeated or delivered to someone else, an account
-that does not add up, a zl4 that ended. `.github/process-wire-time.tsv` lists
-the checks that are about time, and those that only say that a case did not get
-its own setup. Every check that is not in that list counts as not about time,
-so a check that nobody thought of is a failure. A row whose driver gave up has
-no account of its messages: it is read for a zl4 that ended and for a connection
-that broke. In a void lane of #184 this holds for the gates of `D`, and for any
-product build that ends with a failure; in a void comparison, for `zl4` in each
-of its forms.
+that does not add up, a zl4 that ended. `.github/process-wire-time.tsv` lists,
+each by its own name, the checks that are a deadline or a rate, and those that
+only say that a case did not get its own setup. Every check that is not in that
+list counts as not about time, so a check that nobody thought of is a failure.
+Where a check of time also asks for something else, that has a check of its own
+beside it, which is not in the list.
+
+A row whose driver gave up has no account of its messages. A timeout and the
+reasons in that list are the host's; any other reason is a failure. Beside any
+red check, one of time included, a row is still read for a zl4 that ended and
+for a connection that broke. In a void lane of #184 this holds for the gates of
+`D`, for a message of `D` that never came after the relief, and for any product
+build that did not end by itself with status 0. In a void comparison it holds
+for `zl4` in each of its forms, and for the account of each direction.
+
+**Tightened later on 2026-12-23, after a review of this rule and while the
+counted run of `6394235e` was going on.** The rule as first written, which that
+candidate carries, could excuse some checks that ask for more than time, and a
+finished set could be made void by one more sample. The paragraphs above on the
+seal, on what is refused, and on what a void set shows are the repair. None of
+it makes a set void that was not, or excuses a check that was not excused. The
+checks added to the drivers ask for nothing that the check beside each did not
+ask already, so no row can fail by them that would have passed. One reading was
+corrected the other way: `aux_startup` took one call that the kernel had begun
+twice, after a signal, for two (`signals_wait_fault`, seen red in `5e76efb7`).
 
 **Added on 2026-12-23, after counted rows had been seen.** Until then this
 contract had no rule for a busy host but `NO-GO`. Seen by then:

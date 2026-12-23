@@ -15,8 +15,8 @@ docs/research/2026-12-22-issue193-contract.md.
         every reason. Exit 0 only for GO. Run it in a clean checkout of C, or
         of a commit that adds records alone.
     qualify.py load LOG
-        What the host-load rule says of one log, by the log alone. Exit 0: the
-        set counts, 3: it is void, 1: it is no log of a set.
+        What the host-load rule says of one sealed log, by the log alone. Exit
+        0: the set counts, 3: it is void, 1: it is no log of a set.
 
 DIR holds:
     ci/run.json, ci/<artifact>/                     `fetch`
@@ -27,7 +27,9 @@ DIR holds:
                                                     raw.tar.gz what a void one left
     comparison/N/rows.jsonl.gz, comparison/N/SESSION.json
 N is 1, 2 ...: every attempt at a set has a place of its own, and in it
-hostload.log, which hostload.sh of the comparison's directory writes.
+hostload.log and hostload.log.seal, which hostload.sh of the comparison's
+directory writes. A start that never came to a set may lie beside them as
+not-started-TIME. Anything else there is refused.
 """
 import argparse
 import calendar
@@ -181,6 +183,19 @@ def load_samples(path):
     return out
 
 
+def sealed(path):
+    """(the samples of a log, how it ended) by its seal, or ValueError. The seal
+    is made once, when the set is complete or, after an interruption, with the
+    last sample; it holds the log's digest, so nothing is added after it."""
+    samples, seal = load_samples(path), path.with_name(path.name + '.seal')
+    m = re.fullmatch(r'([0-9a-f]{64}) (complete|interrupted)\n', seal.read_text() if seal.exists() else '')
+    if not m:
+        raise ValueError('it is not sealed')
+    if m[1] != sha256(path.read_bytes()):
+        raise ValueError('it is not as it was sealed')
+    return samples, m[2]
+
+
 def void_for(samples):
     """Why the set of this log is void, or None: from the log alone."""
     row = longest = 0
@@ -198,40 +213,71 @@ def stamp(t):
     return time.strftime('%FT%TZ', time.gmtime(t))
 
 
-def not_covered(samples, ran):
-    """What is wrong with a log that is not void, for a set whose rows ran in `ran`."""
+def not_covered(samples, how, ran, complete, void):
+    """Why a log cannot speak for its set, whose rows ran in `ran` (None: they
+    do not say): asked before what the log voids, of every attempt."""
     first, last = samples[0][0], samples[-1][0]
-    bad = [f'it has {len(samples)} samples in {last - first} s, fewer than half of one every {EVERY} s'] if len(samples) < (last - first) / EVERY / 2 else []
-    if any(load >= QUIET for t, load in samples if t <= first + QUIET_FOR):
+    span = sum(min(b[0] - a[0], GAP) for a, b in zip(samples, samples[1:]))  # a longer gap is for `void_for`
+    bad = [f'it has {len(samples)} samples in {span} s, fewer than half of one every {EVERY} s'] if len(samples) < span / EVERY / 2 else []
+    if last < first + QUIET_FOR or any(load >= QUIET for t, load in samples if t <= first + QUIET_FOR):
         bad.append(f'the load was not under {QUIET} for ten minutes before the start')
-    if ran is None:
-        return bad + ['its rows do not say when they ran']
-    if ran[0] < first + QUIET_FOR:
+    if ran and ran[0] < first + QUIET_FOR:
         bad.append(f'the rows begin {stamp(ran[0])}, and the log shows no ten minutes before that: it begins {stamp(first)}')
-    if ran[1] > last:
+    if how == 'interrupted':
+        # Its last sample is the one after the interruption.
+        seen = samples[-2][0] if len(samples) > 1 else first
+        if complete and (not ran or ran[1] <= seen):
+            bad.append(f'it says that it was interrupted, and its set was complete{f" at {stamp(ran[1])}" if ran else ""}, with a sample at {stamp(seen)}')
+    elif not ran:
+        if complete or not void:  # one that broke off may have come to no row
+            bad.append('its rows do not say when they ran')
+    elif ran[1] > last:
         bad.append(f'the log ends {stamp(last)}, before the rows do, {stamp(ran[1])}')
     return bad
 
 
-def the_set(v, where, root, what, ran, reading):
-    """The directory of the one set of this place that counts, or None. Its
-    attempts are 1, 2 ...; every one but the last must be void. `ran` gives the
-    time of a set's rows, and `reading` what a void one shows all the same."""
-    found = {int(d.name): d for d in root.glob('[0-9]*') if d.is_dir() and d.name.isdigit()}
-    counts = []
+def attempts_of(v, where, root, what):
+    """{number: directory} of a place. Its attempts are 1, 2, 3 ...; of what else lies there nothing is passed over in silence."""
+    found, strange = {}, []
+    for x in sorted(root.iterdir()) if root.is_dir() else ():
+        if x.is_dir() and re.fullmatch('[1-9][0-9]*', x.name):
+            found[int(x.name)] = x
+        elif x.is_dir() and re.fullmatch('not-started-[0-9]+', x.name):
+            held = sorted(f.name for f in x.iterdir() if not f.name.startswith('hostload.log') and f.name not in ('window', 'guest-dir'))
+            v.add(where, f'{what}, {x.name}', [f'it has a set in it: {", ".join(held[:5])}'] if held else [], note='' if held else 'it ended before its set began')
+        else:
+            strange.append(f'{x.name} is no attempt')
+    if strange:
+        v.add(where, f'{what}: its attempts', strange)
+    return found
+
+
+def the_set(v, where, root, what, ran, complete, reading):
+    """The directory of the one set of this place that counts, or None. Every
+    attempt but the last must be void. `ran` gives the time of a set's rows,
+    `complete` whether it came to its end, and `reading` what a void one shows
+    all the same."""
+    found, counts = attempts_of(v, where, root, what), []
     for n in range(1, max(found, default=0) + 1):
-        piece, d, why, samples = f'{what}, attempt {n}', found.get(n), None, None
+        piece, d, why = f'{what}, attempt {n}', found.get(n), None
         try:
             if d is None:
                 raise ValueError(f'attempt {n} is not kept')
-            samples = load_samples(d / 'hostload.log')
+            samples, how = sealed(d / 'hostload.log')
+            try:
+                at = ran(d)
+            except (OSError, ValueError, KeyError, TypeError, IndexError):
+                at = None
             why = void_for(samples)
+            bad = not_covered(samples, how, at, complete(d), bool(why))
+            v.add(where, f'{piece}: the host\'s load', bad)
+            why = None if bad else why
         except FileNotFoundError:
             v.add(where, piece, ['it has no log of the host\'s load'])
         except ValueError as e:
             v.add(where, piece, [f'its log of the host\'s load: {e}' if d else str(e)])
         if not why:
-            counts.append((n, d, samples))
+            counts.append((n, d))
             continue
         try:
             red, wrong = reading(d)
@@ -246,17 +292,11 @@ def the_set(v, where, root, what, ran, reading):
         v.add(where, what, ['every attempt is void'], missing=True)
         return None
     if len(counts) > 1:
-        v.add(where, what, [f'{len(counts)} sets that are not void, attempts {", ".join(str(n) for n, _, _ in counts)}; want exactly one'])
+        v.add(where, what, [f'{len(counts)} sets that are not void, attempts {", ".join(str(n) for n, _ in counts)}; want exactly one'])
         return None
-    n, d, samples = counts[0]
+    n, d = counts[0]
     if n != max(found):
         v.add(where, what, [f'attempt {max(found)} was made after the one that counts, {n}'])
-    if samples:
-        try:
-            at = ran(d)
-        except (OSError, ValueError, KeyError, TypeError, IndexError):
-            at = None
-        v.add(where, f'{what}, attempt {n}: the host\'s load', not_covered(samples, at))
     return d
 
 
@@ -354,7 +394,7 @@ def arm64(v, root, commit, work):
             def reading(d):
                 red, wrong = pw.void_reading(opened(d) / kernel)
                 return red if (opened(d) / kernel).is_dir() else ['it kept no rows'], wrong
-            d = the_set(v, where, root / 'arm64' / kernel / kind, 'set', ran, reading)
+            d = the_set(v, where, root / 'arm64' / kernel / kind, 'set', ran, lambda d: (opened(d) / kernel / 'complete.json').exists(), reading)
             d = opened(d) if d else work / 'none'
             suffix, ident = '', d / kernel / 'identity.json'
             try:
@@ -390,6 +430,12 @@ def lane_ran(d):
     return min(starts), max(starts) + (h * 3600 + m * 60 + s - max(starts)) % 86400
 
 
+def lane_complete(d):
+    """It came to its end, or to the stop of its own rule."""
+    rows, log = lane_rows(d)
+    return 'lane complete' in log or len(rows) >= 3 and all(r.get('invalid_reasons') or r.get('invalid') for r in rows[-3:])
+
+
 # In a void lane: what of D's gates is about time, and of its two protected
 # services the late messages. Another arm may fail its gates in any lane; a
 # product build that ends with a failure may not.
@@ -405,7 +451,10 @@ def lane_reading(d):
             wrong += [f'{label}: {g}' for g in gates if g not in LATE_GATES]
             wrong += [f'{label}: protected {kind}: {p[k]} {k}' for kind, p in (r.get('protected') or {}).items() if isinstance(p, dict) for k in ('missing',) if p.get(k)]
             wrong += [f'{label}: protected: {n} stray replies' for k in ('udp_stray', 'tcp_stray') if (n := (r.get('protected') or {}).get(k))]
-        elif r.get('arm') not in ('X', 'Xm') and any(type(x) is int and x != 0 for x in (r.get('exit') or {}).values()):
+            # Offered after the relief, when nothing is shed for the budget any more: late is late, and absent is lost.
+            wrong += [f'{label}: recovery: {n} absent' for n in [(r.get('recovery') or {}).get('absent')] if n]
+        # Every end that is not 0, one that had to be killed for it included.
+        if r.get('arm') not in ('X', 'Xm') and any(x != 0 for x in (r.get('exit') or {}).values()):
             wrong.append(f'{label}: exit {r["exit"]}')
     return red or ([] if lane_rows(d)[0] else ['it kept no rows']), wrong
 
@@ -417,7 +466,7 @@ def matched_cost(v, root, commit):
     tool, qualify = ROOT / 'test/wire/udp_matched_cost_verify_v4.py', {}
     for kernel in ARM_KERNELS:
         where, manifest = f'arm64 {kernel}', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
-        archive = (the_set(v, where, root / f'matched-cost/{kernel}', "#184's matched-cost lane", lane_ran, lane_reading) or root / 'none') / 'lane.tar.gz'
+        archive = (the_set(v, where, root / f'matched-cost/{kernel}', "#184's matched-cost lane", lane_ran, lane_complete, lane_reading) or root / 'none') / 'lane.tar.gz'
         gone = [what for what, there in ((f'{tool.name} is not in this tree', tool.exists()), ('no committed manifest', manifest), ('no exported lane', archive.exists())) if not there]
         if gone:
             v.add(where, "#184's matched-cost lane", gone, missing=True)
@@ -462,17 +511,27 @@ def comparison(v, root, commit, digest):
         ends = [(calendar.timegm(time.strptime(r['env']['utc'], '%Y-%m-%dT%H:%M:%SZ')), r['seconds']) for r in rows_in(d)]
         return min(t - s for t, s in ends), max(t for t, _ in ends)
 
+    def ended(d):
+        """Every cell of the plan has a row, or a control was missed, which ends a session."""
+        rows = rows_in(d)
+        controls = [ok for c, ok in analyse.controls.judge(rows).items() if any(r['case'] == c for r in rows)]
+        return not all(controls) or {f'{w}-{g}-{c}' for w, g, c in analyse.order()} <= {r['case'] for r in rows} and len(rows) >= len(analyse.order())
+
     def reading(d):
         red, wrong = [], []
         for r in rows_in(d):
             if r['case'].startswith('C-'):  # a control's fault is planted
                 continue
+            # The client's account, and each direction's from both ends: a message may be doubled or damaged on its way up
+            # and its client see one good answer.
             bad = analyse.failures(r) + [f'{n}: {a["dup"]} dup messages' for n, a in analyse.services(r).items() if a.get('dup')]
+            bad += [f'{n} {way}: {a[way][k]} {k} messages' for n, a in analyse.services(r).items() for way in ('up', 'down')
+                    for k in ('dup', 'corrupt') if (a.get(way) or {}).get(k)]
             red += [f'{r["id"]}: {x}' for x in bad]
             if str(r['params'].get('contender')).startswith('zl4'):
                 wrong += [f'{r["id"]}: {x}' for x in bad if not SLOW.search(x)]
         return red or ([] if rows_in(d) else ['it kept no rows']), wrong
-    root = the_set(v, 'comparison', root, 'session', ran, reading) or root / 'none'
+    root = the_set(v, 'comparison', root, 'session', ran, ended, reading) or root / 'none'
     rows, session = root / 'rows.jsonl.gz', root / 'SESSION.json'
     if not rows.exists() or not session.exists():
         v.add('comparison', 'five valid repetitions of every cell', ['no rows.jsonl.gz or no SESSION.json'], missing=True)
@@ -550,7 +609,8 @@ def main():
         return 0
     if a.cmd == 'load':
         try:
-            why = void_for(load_samples(a.log))
+            samples, how = sealed(a.log)
+            why = void_for(samples)
         except (OSError, ValueError) as e:
             print(f'no log of a set: {e}')
             return 1

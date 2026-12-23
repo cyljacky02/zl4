@@ -601,6 +601,8 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                   shares=[s['tcp_share'] for s in offers], floor=floor, judged=[s['rate'] for s in judged])
             if workers == 2:  # both workers have some of them
                 least = (steps[0]['slowest_flow'] + steps[-1]['slowest_flow']) / 2
+                check('every established flow goes on', not least or all(s['slowest_flow'] > 0 for s in offers),
+                      slowest=[s['slowest_flow'] for s in offers])
                 check('no established flow is left behind', all(s['slowest_flow'] >= 0.25 * least for s in offers),
                       slowest=[s['slowest_flow'] for s in offers], unloaded=least)
             check('every echo is exact and none is lost', all(s['wrong'] == 0 and s['repeated'] == 0 for s in steps))
@@ -631,6 +633,7 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 # is offered.
                 can = leave * (STEP_S - 0.1) / (max(idle_ms / 1e3, 1.0) + 0.05)
                 least = 0.1 if 'block' in case else 0.5
+                check('some flow opens at every rate while ports return', all(z4(s, 'udp_sessions_opened') > 0 for s in offers))
                 check('admission goes on while ports return', all(z4(s, 'udp_sessions_opened') >= least * min(s['offered'], can) for s in offers),
                       opened=[z4(s, 'udp_sessions_opened') for s in offers], could=round(can), floor=least)
                 check('the pressure is real: flows were refused', sum(refusals(s) for s in offers) > 0)
@@ -669,12 +672,16 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                     # Each closes at once and gives its port back, so 64
                     # carry them all; half of them are the other backend's.
                     due = round(rate * (secs - wait - FIRST_OPEN_MS / 1e3) / (2 if case == 'tcp_conns_actual' else 1))
+                    check('a connection reaches the backend once ports return', c > 0, reached=c)
                     check('connections reach the backend again once ports return', c >= 0.9 * due, reached=c, due=due)
                 else:
                     d = diff(settled(), s0)
                     n, at = ask(peers['new'], 'counts')
                     first = round((at['back00'] - back_at) * 1e3, 1) if 'back00' in at else None
                     row['recovery'] = dict(freed=k, offered=o['offered'], first_ms=first, zl4=d)
+                    check('a new flow opens once ports return', first is not None)
+                    check('every flow opened on a returned port reached the backend', d['udp_sessions_opened'] == n.get('back00', 0),
+                          opened=d['udp_sessions_opened'], reached=n.get('back00', 0))
                     check('the first new flow opens within the bound once ports return', first is not None and first <= FIRST_OPEN_MS,
                           first_ms=first, bound_ms=FIRST_OPEN_MS)
                     # Each is out for a second at a time, so in the rest of

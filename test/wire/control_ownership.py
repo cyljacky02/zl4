@@ -133,6 +133,7 @@ def mixed():
         times = [0] + [t for t, addr in got[p]] + [1100]
         ports.update(addr[1] for t, addr in got[p])
         check(f'{p} at least 7, no gap over 240ms', len(got[p]) >= 7 and max(b-a for a, b in zip(times, times[1:])) <= 240)
+    check('each funded peer is checked under the pressure', all(got[p] for p in (62101, 62102, 62103)))
     check('shared one held port', len(ports) == 1 and ports.isdisjoint(before.values()))
     if transient:
         other_fill.close()
@@ -366,6 +367,7 @@ def stats_emfile():
         pass
     c.close()
     result['answer_after_release_ms'] = round((clock() - t1) * 1000)
+    check('queued scrape answered', got.startswith(b'HTTP/1.1 200 OK'))
     check('queued scrape answered within 1 s of release', got.startswith(b'HTTP/1.1 200 OK') and result['answer_after_release_ms'] < 1000)
     check('later scrape answered', scrape(STATS_OUT) is not None)
     # Pressure again with a client queued: the stop must not wait on it.
