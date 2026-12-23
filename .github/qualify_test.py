@@ -72,9 +72,10 @@ def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
                              version=pwt.IDENT['version'] + suffix, lab=[only, suffix] if only or suffix else None)
     write(d / 'identity.json', ident)
     status = ''
+    long = 60 if len(names) > 10 else 600
     for n, name in enumerate(names):
         s = pw.SUITES[name]
-        status += json.dumps(dict(suite=name, began=at + 60 * n, ended=at + 60 * n + 60, seconds=60.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
+        status += json.dumps(dict(suite=name, began=at + long * n, ended=at + long * n + long, seconds=float(long), steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                   rcs={i or name: attempt(i, ident)['driver_rc'] if s.again else int(s.fails) for i, _, _ in s.steps})) + '\n'
         if s.again:
             write(d / name / 'judged.jsonl', ''.join(json.dumps(attempt(r, ident)) + '\n' for r in s.rows))
@@ -85,7 +86,7 @@ def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
     if arch == 'aarch64':
-        write(root / 'hostload.log', load_log(at, at + 60 * len(names)))
+        write(root / 'hostload.log', load_log(at, at + long * len(names)))
 
 
 def table(name):
@@ -450,8 +451,8 @@ CASES = {
         verdict='error', driver_rc=1, checks=None, error='proxy exited -11 before ready'))), ('failed', 'proxy exited -11')),
     'a relay cut in an invalid attempt of a void set': (all_of(again(FLOOR + '/timed'), relog(FLOOR + '/timed', **BUSY), tried('constrained-one#1', dict(
         broken=['protected_udp_whole_and_once']))), ('failed', 'constrained-one#1: protected_udp_whole_and_once')),
-    'late quiet messages in a void set of cell_sustain': (all_of(again(FLOOR + '/timed'), relog(FLOOR + '/timed', **BUSY), tried('constrained-one#1', {}, {}, {}, {}, {})),
-                                                          None, 'constrained-one#1: precondition.probe_sent_on_time'),
+    'late quiet messages in a void set of cell_sustain': (all_of(again(FLOOR + '/timed'), relog(FLOOR + '/timed', **BUSY), red(
+        'cell_sustain', 'constrained-one#1', 'protected_udp_on_time', place=FLOOR + '/timed')), None, 'cell_sustain: constrained-one#1: protected_udp_on_time'),
     'a void set without rows': (all_of(again(SET), relog(SET, **BUSY), lambda e: shutil.rmtree(e / SET / '1/6.12.115')), None, 'it kept no rows'),
     'a wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4')), ('failed', 'W2-o1-zl4.0: quiet-udp: 1 foreign')),
     'NGINX\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('nginx')), None, 'W2-o1-nginx.0: quiet-udp: 1 foreign'),
@@ -575,6 +576,7 @@ def matched_cost_cases(tmp):
                 shutil.copy(tmp / f'{kernel}-{what}.tar.gz', d / 'lane.tar.gz')
         v = q.Verdict()
         q.matched_cost(v, root, lanes.REV)
+        v.pieces = [p for p in v.pieces if p[2] != 'present' or not p[1].endswith("the host's load")]
         return v
     floor, newer = q.ARM_KERNELS
     v = judged((floor, newer))
@@ -587,7 +589,7 @@ def matched_cost_cases(tmp):
     yield 'without D and Dd #184 is not complete', [p[2] for p in v.pieces] == ['failed'] * 3 and 'not complete' in v.pieces[2][3][0], v.pieces
     states = lambda v: [p[2] for p in v.pieces]
     v = judged((floor, newer), busy=BUSY['busy'])
-    yield "a lane on a busy host is void, though D qualifies", states(v) == ['void', 'missing'] * 2, v.pieces
+    yield "a lane on a busy host is void, though D qualifies", states(v) == ['void', 'missing', 'missing'] * 2, v.pieces
     v = judged((floor, newer), first='late-d')
     yield 'a void lane, D late in it, and then one that counts', v.go and states(v) == ['void', 'present'] * 2 and any(
         'D-b1: useful' in r for r in v.pieces[0][3]), v.pieces
