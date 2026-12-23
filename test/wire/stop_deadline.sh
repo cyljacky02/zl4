@@ -51,6 +51,7 @@ for c in "${cases[@]}"; do
   "${locked[@]}" sudo -n timeout -k 5 120s env CAPS="$caps" unshare -n bash -ec '
       [[ $(readlink /proc/self/ns/net) != $(readlink /proc/1/ns/net) ]]
       ip link set lo up
+      bash "$(dirname "$0")/lo_steer.sh"
       # Replies sent from port 23102 leave at 32 kbit/s, everything else at once.
       tc qdisc add dev lo root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
       tc qdisc add dev lo parent 1:4 tbf rate 32kbit burst 1540 limit 1048576

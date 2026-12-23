@@ -38,6 +38,7 @@ for case in "${cases[@]}"; do
       for m in sch_prio sch_tbf cls_u32; do
         [[ -e /sys/module/$m ]] || { echo "$m is not loaded" >&2; exit 2; }
       done
+      bash "$3/lo_steer.sh"
       tc qdisc add dev lo root handle 1: prio bands 2 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
       tc qdisc add dev lo parent 1:1 handle 10: tbf rate 32kbit burst 1540 limit 1048576
       tc filter add dev lo parent 1: protocol ip prio 1 u32 \

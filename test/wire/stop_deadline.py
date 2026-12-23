@@ -1476,8 +1476,16 @@ def release_lag(r, n):
         if k % 200 == 199:
             c.sendall(b'x')
             c.settimeout(5)
-            if c.recv(1) != b'x':
-                raise RuntimeError(f'relay control failed at {k}')
+            try:
+                got = c.recv(1)
+            except OSError as e:
+                got = e
+            if got != b'x':
+                try:
+                    said = {n: v for n, v in scrape().items() if v and any(w in n for w in ('conns_', 'connect', 'resets', 'errors'))}
+                except OSError as e:
+                    said = f'gave no counters: {e!r}'
+                raise RuntimeError(f'relay control failed at {k}: {got!r}, zl4 {said}')
     end = time.monotonic() + 5
     while (live := scrape()['zl4_conns_live']) < n and time.monotonic() < end:
         time.sleep(0.05)

@@ -43,6 +43,7 @@ for c in "${cases[@]}"; do
       case $4 in
         stranger) sysctl -q -w net.ipv4.ip_local_port_range="40000 40019" ;;
         dry)
+          bash "$(dirname "$0")/lo_steer.sh"
           tc qdisc add dev lo root handle 1: prio
           tc qdisc add dev lo parent 1:3 handle 30: tbf rate 8kbit burst 1600 limit 4000000
           tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff match ip dport 2901 0xffff flowid 1:3 ;;

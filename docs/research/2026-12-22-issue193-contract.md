@@ -39,6 +39,16 @@ about the candidate.
 "The host's load". It says which rows, and why the rule does not favour a
 result. No bound and no check of any row is changed by it.
 
+**Changed on 2026-12-24, after counted rows had been seen:** where a test, not
+zl4, puts a qdisc on its namespace's loopback device, it now also keeps the
+packets of one socket on one CPU (`test/wire/lo_steer.sh`). `4ab9e8b9` was
+`NO-GO` for one row of `stop_deadline`, a relay closed without its echo. On
+Linux 6.18.68 that setup resets connections with no proxy present, and through
+zl4 it gives that symptom
+(`docs/research/data/2026-12-24-lo-qdisc-reset/`, which also says what is not
+known). The `NO-GO` stands: no row of `4ab9e8b9` counts for a later candidate.
+No bound, check, retry or number of rows is changed.
+
 ## The candidate
 
 One full 40-character commit, frozen by the lead. Every row must come from a

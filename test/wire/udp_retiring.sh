@@ -59,6 +59,7 @@ for spec in "${cases[@]}"; do
     ip link set lo up
     sysctl -q -w net.ipv4.ip_local_port_range="40000 40127"
     if [[ $4 != 0 ]]; then
+      bash "$2/lo_steer.sh"
       tc qdisc add dev lo root handle 1: prio bands 3 priomap 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1
       tc qdisc add dev lo parent 1:3 handle 30: tbf rate "$4"kbit burst 1540 latency 45s
       tc filter add dev lo parent 1: protocol ip prio 1 u32 match ip dst 127.0.0.9/32 flowid 1:3

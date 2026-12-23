@@ -82,6 +82,7 @@ for c in "${cases[@]}"; do
       if [[ $* == *" --case together "* ]]; then
         sysctl -q -w net.ipv4.ip_local_port_range="40000 40255"
         # Replies of the busy listener leave at 256 kbit/s, the rest at once.
+        bash "$(dirname "$0")/lo_steer.sh"
         tc qdisc add dev lo root handle 1: prio bands 4 priomap 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0
         tc qdisc add dev lo parent 1:4 tbf rate 256kbit burst 1540 limit 1048576
         tc filter add dev lo parent 1: protocol ip u32 match ip protocol 17 0xff match ip sport 7801 0xffff flowid 1:4

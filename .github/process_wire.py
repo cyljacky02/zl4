@@ -442,6 +442,7 @@ SUITES = {
 
 # Runners that are not a suite of this lane, and why.
 EXCLUDED = {
+    'lo_steer.sh': 'no runner: what the runners with a qdisc on lo call to keep a socket on one CPU',
     'cell_budget_lane.sh': 'builds its own binary; its rows are suite cell_budget',
     'cell_budget_regress.sh': 'a lab wrapper of suites already here',
     'udp_retention.sh': "#184's comparison of retention designs: needs its patched arms",
