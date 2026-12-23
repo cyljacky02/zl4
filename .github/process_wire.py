@@ -224,7 +224,7 @@ SUSTAIN_ROWS = {f'{i}#{r}': f"sustain --geometry {i.split('-')[0]} --load {i.spl
                 for r in range(5) for i in SUSTAIN[2 * r:] + SUSTAIN[:2 * r]}
 # The same with a fault planted, once each after them, and the rule that must
 # fail for it.
-SUSTAIN_FAULTS = {'constrained-one-cut#0': 'busy_whole_and_once'}
+SUSTAIN_FAULTS = {'constrained-one-cut#0': 'busy_whole_and_once', 'constrained-one-strand#0': 'every_busy_flow_exchanges'}
 SUSTAIN_ROWS |= {i: f"sustain --geometry constrained --load one --plant {i.split('-')[2].removesuffix('#0')}" for i in SUSTAIN_FAULTS}
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()

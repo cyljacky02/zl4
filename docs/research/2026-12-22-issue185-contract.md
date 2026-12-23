@@ -11,7 +11,8 @@ rows keep the version they ran under.
 #167 found faults that a row let through. No bound is changed or loosened. New:
 empty replies are matched to what their own flow was offered, no longer to the
 whole listener's; a loss counted that did not happen fails as one not counted
-does; the rows with a planted fault.
+does; after the relief every busy flow has an exchange, and the kernel is asked
+for the receives it holds; the rows with a planted fault.
 
 ## What is promised
 
@@ -23,7 +24,7 @@ buffers. For each valid repetition, UDP and TCP judged apart:
 | --- | --- |
 | Quiet service, during the overload | every message answered, whole and once; at least **99.9 %** within **50 ms**; none shed |
 | After the overload ends | every message sent from **1 s** after it on answered within 50 ms |
-| Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket |
+| Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket, and no receive parked: the kernel has one for every UDP listener, UDP flow and direction of a TCP relay. From 3 s after the relief every busy flow there is has one exchange of its own, answered within 1 s |
 | Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
 | TCP bytes | never lost, altered or cut short, on any relay. One exception: a relay that `idle_timeout` ends because its peer took none of the bytes zl4 held for it is cut short, and is therefore reset, so that neither peer reads an end of stream, and counted (`zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too) |
 
@@ -68,8 +69,10 @@ what is still to be served.
   quiet offers alone, then steps of 4 s at one, four and 32 times what the
   path carries, then the relief: the offers stop and the shaping is lifted.
   The quiet offers go on for 4 s more. From 2 s after the relief every open
-  busy flow is answered again for 1 s. `two` and `two-off` are offered the
-  same schedule of datagrams.
+  busy flow is answered again for 1 s, in turn. From 3 s after it each of those
+  flows sends one tagged request, spread over 0.8 s, which the backend returns:
+  an exchange for every flow, whether or not it had a reply in that second.
+  `two` and `two-off` are offered the same schedule of datagrams.
 - **Plateau.** The last step must be past it: it carries at most 1.10 times
   the bytes of the step before, though it is offered eight times as many.
 - **Quiet services.** One UDP message and one message on an established TCP
@@ -121,15 +124,18 @@ as missing. A row is **never** invalid for a quiet message that came late.
   failed send by reason, or a kernel counter), no more of them than are missing,
   and the counters that must stay 0 do. The counters are the whole worker's, so
   the quiet service's own replies that zl4 shed, which only `two-off` may have,
-  are taken off by what its two peers say. One loss has no counter: a reply that reaches a flow's socket in the
-  very lap that ends the flow. `retired` allows one for each flow that ended.
+  are taken off by what its two peers say. One loss has no counter: a reply that
+  reaches a flow's socket in the very lap that ends the flow. `retired` allows
+  one for each flow that ended.
 - A `two-off` row must be valid and **fail the quiet bound**, and only that.
   If it holds the quiet bound, the load proves nothing and the criterion is
   not met.
 - The rows with a **planted fault**, run once each after the list, must fail by
   the rule named: `constrained-one-cut`, in which the driver takes one busy
-  reply for an empty one, by `busy_whole_and_once`. If one does not, the rows
-  that passed prove less than they say, and the criterion is not met.
+  reply for an empty one, by `busy_whole_and_once`; `constrained-one-strand`,
+  in which the backend never has one flow's exchange, as if zl4 had stopped
+  reading for that flow, by `every_busy_flow_exchanges`. If one does not, the
+  rows that passed prove less than they say, and the criterion is not met.
 - The criterion is met on a kernel when all five repetitions of all twelve
   rows are as required. One failure is a failure: it is a defect to explain
   and repair, and the run is repeated whole on the repaired build.

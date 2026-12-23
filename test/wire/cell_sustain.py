@@ -25,8 +25,8 @@ pending; `tcp` two, and a TCP listener whose relays are stuck both ways.
 
 Time, from t0: 2 s quiet, then 4 s each of 1, 4 and 32 times what the shaped
 link carries, then the relief: offers stop and the shaping goes. The quiet
-offers go on for 4 s more; 2 s after the relief every busy flow is answered
-again for 1 s.
+offers go on for 4 s more; 2 s after the relief the backend answers the busy
+flows again for 1 s, and after that every one of them has an exchange of its own.
 """
 import array
 import hashlib
@@ -49,6 +49,7 @@ QUIET_S, STEP_S, STEPS = 2.0, 4.0, (1, 4, 32)
 LOAD_S = QUIET_S + STEP_S * len(STEPS)      # the relief, from t0
 AFTER_S = 4.0
 AGAIN_AT, AGAIN_S = 2.0, 1.0
+EXCHANGE_AT, EXCHANGE_S = 3.0, .8          # one with every busy flow, spread over this
 PROBE_EVERY = .010
 DEADLINE = .050
 ON_TIME = .999
@@ -229,9 +230,10 @@ def busy_schedule(rate):
     return out + [(LOAD_S + AGAIN_AT, AGAIN_S, rate / 2)]
 
 
-def busy_backend(ctl, socks, rate):
+def busy_backend(ctl, socks, rate, plant):
     """Answer each busy listener's flows on the schedule, round robin over
-    those of the newest cohort that have asked."""
+    those of the newest cohort that have asked. A tagged request is sent back
+    at once, whenever it comes."""
     ctl.send('ready')
     t0 = ctl.recv()
     newest = [(-1, {}, []) for _ in socks]   # cohort, its flows, and in turn
@@ -242,13 +244,19 @@ def busy_backend(ctl, socks, rate):
         s.setblocking(False)
 
     def listen():
-        nonlocal asked
+        nonlocal asked, plant
         for k, s in enumerate(socks):
             while True:
                 try:
                     m, a = s.recvfrom(64)
                 except BlockingIOError:
                     break
+                if m[:4] == b'tag:':
+                    if plant == 'strand':
+                        plant = None
+                    else:
+                        s.sendto(m, a)
+                    continue
                 asked += 1
                 flow = int.from_bytes(m[4:8], 'big')
                 if flow // 1000 > newest[k][0]:
@@ -281,6 +289,9 @@ def busy_backend(ctl, socks, rate):
                 log[k][0].append(now)
                 log[k][1].append(flow)
                 seq[k] += 1
+    while time.monotonic() < t0 + LOAD_S + EXCHANGE_AT + EXCHANGE_S + BUSY_DEADLINE:
+        listen()
+        time.sleep(.005)
     ctl.send(dict(log=log, slip=slip, skipped=skipped, asked=asked))
 
 
@@ -298,6 +309,7 @@ def busy_clients(ctl, vips, per, cohorts, ns, plant):
     when = [array.array('d') for _ in vips]
     empties = [(array.array('d'), array.array('l')) for _ in vips]     # when, flow
     wrong, asks = [], 0
+    exchange = {}           # (listener, flow) -> [asked, answered, answers]
     poll = select.epoll()
     of = {}                 # fd -> [socket, listener, flow, answered]
 
@@ -341,9 +353,16 @@ def busy_clients(ctl, vips, per, cohorts, ns, plant):
                     e[3] = False
             ask(fresh)
             asked = now
+        # The flows there are after the relief, whatever each was offered. The
+        # tag names the flow, so only its own answer is one.
+        upto = len(fresh) * (now - t0 - LOAD_S - EXCHANGE_AT) / EXCHANGE_S
+        for s, k, flow, _ in fresh[len(exchange):max(0, int(upto))]:
+            exchange[k, flow] = [now, 0, 0]
+            s.sendto(b'tag:' + flow.to_bytes(4, 'big') + bytes([k]), vips[k])
         if ctl.poll():
             ctl.recv()
-            ctl.send(dict(seen=seen, when=when, empties=empties, wrong=wrong[:20], wrong_n=len(wrong), asks=asks))
+            ctl.send(dict(seen=seen, when=when, empties=empties, wrong=wrong[:20], wrong_n=len(wrong), asks=asks,
+                          exchange=list(exchange.values())))
             return
         for fd, _ in poll.poll(.01):
             e = of[fd]
@@ -359,6 +378,9 @@ def busy_clients(ctl, vips, per, cohorts, ns, plant):
                     m = plant = b''
                 if src != vips[k]:
                     wrong.append(('source', src, len(m)))
+                elif m == b'tag:' + flow.to_bytes(4, 'big') + bytes([k]) and (k, flow) in exchange:
+                    x = exchange[k, flow]
+                    x[1], x[2] = x[1] or now, x[2] + 1
                 elif not m:
                     empties[k][0].append(now)
                     empties[k][1].append(flow)
@@ -500,6 +522,24 @@ def sockets(diag, pid):
     return out
 
 
+def armed_receives(pid):
+    """RECVMSG and RECV operations the kernel holds waiting on the worker's
+    ring, one for each UDP listener, UDP flow and direction of a TCP relay
+    whose receive is with the kernel; None if it could not look."""
+    for fd in os.listdir(f'/proc/{pid}/fd'):
+        try:
+            if os.readlink(f'/proc/{pid}/fd/{fd}') != 'anon_inode:[io_uring]':
+                continue
+            for _ in range(20):
+                text = Path(f'/proc/{pid}/fdinfo/{fd}').read_text()
+                if 'PollList:' in text:     # left out while the ring is in use
+                    return len(re.findall(r'^\s*op=(?:10|27),', text, re.M))
+                time.sleep(.001)
+        except OSError:
+            pass
+    return None
+
+
 def run_later(ctl, argv, out):
     """Become `argv` when told: a process made before there may be no room
     for one."""
@@ -550,7 +590,7 @@ def run(lab, plan, p, row, broken, scratch):
         lab.cmd(f'tc qdisc add dev slow root tbf rate {RATE} burst 1540 limit 16777216')
         role('relief', run_later, 'tc qdisc change dev slow root tbf rate 10gbit burst 1048576 limit 16777216'.split(), None)
         role('qdisc', run_later, 'tc -s -j qdisc show dev slow'.split(), f'{scratch}/qdisc')
-        role('busy_backend', busy_backend, plan.backends, plan.rate)
+        role('busy_backend', busy_backend, plan.backends, plan.rate, plan.plant)
         role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child, plan.plant)
     if plan.load == 'tcp':
         size = STUCK
@@ -591,11 +631,16 @@ def run(lab, plan, p, row, broken, scratch):
     def status(name):
         return int(re.search(rf'^{name}:\s+(\d+)', Path(f'/proc/{p.pid}/status').read_text(), re.M).group(1))
 
-    def look():
+    def look(receives=False):
         m, socks = scrape(), sockets(diag, p.pid)
         udp_t = sum(s['t'] for s in socks if s['proto'] == 'u')
+        # Receives zl4 should have with the kernel and has not. Not asked
+        # during the load: the look holds the ring's lock.
+        due = 1 + plan.busy + val(m, 'zl4_udp_sessions_active') + 2 * val(m, 'zl4_conns_active')
+        armed = armed_receives(p.pid) if receives else None
         samples.append(dict(
-            t=round(time.monotonic() - t0, 3), held=val(m, 'zl4_bufs_held'), pending=total(m, 'zl4_udp_pending'),
+            t=round(time.monotonic() - t0, 3), receives_missing=None if armed is None else due - armed,
+            held=val(m, 'zl4_bufs_held'), pending=total(m, 'zl4_udp_pending'),
             cell_held=val(m, 'zl4_cell_buffers_held', cell='bulk'), cell_pending=val(m, 'zl4_cell_pending', cell='bulk'),
             cell_flows=val(m, 'zl4_cell_flows', cell='bulk'), sessions=val(m, 'zl4_udp_sessions_active'), udp_sendq=udp_t,
             tcp_sendq=sum(s['w'] for s in socks if s['proto'] == 't'), receiveq=sum(s['r'] for s in socks),
@@ -622,13 +667,14 @@ def run(lab, plan, p, row, broken, scratch):
     relief = time.monotonic() - t0
     quiescent = None
     while time.monotonic() < t0 + LOAD_S + QUIESCENT_S:
-        s = look()
+        s = look(receives=True)
         # What the quiet offers and the last answers hold comes and goes in
         # these samples: quiescent is the first of three clear ones after the
         # last offer has gone.
-        clear = not (s['held'] or s['pending'] or s['cell_held'] or s['cell_pending'] or s['udp_sendq'] or s['unread'])
+        clear = not (s['held'] or s['pending'] or s['cell_held'] or s['cell_pending'] or s['udp_sendq'] or s['unread'] or
+                     s['receives_missing'] != 0)
         quiescent = (quiescent or s['t']) if clear else None
-        if quiescent and s['t'] - quiescent > .25 and s['t'] > LOAD_S + AFTER_S + .5:
+        if quiescent and s['t'] - quiescent > .25 and s['t'] > LOAD_S + AFTER_S + 1:
             break
         time.sleep(.1)
     probe = hear('prober', 15)
@@ -767,6 +813,14 @@ def run(lab, plan, p, row, broken, scratch):
         # Fewer than none: something was counted as lost and came, or came twice.
         ledger['unnamed'] = ledger['offered'] + quiet_lost - ledger['received'] - ledger['shed_down'] - ledger['failed_down']
         rule('busy_loss_all_named', 0 <= ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'] + ended, ledger)
+        # And each flow there is after the relief, whatever the backend had for
+        # it: a receive that nobody submitted again fails here, though nothing
+        # waits for it to show.
+        x = read['exchange']
+        row['busy_service']['exchange'] = e = dict(
+            flows=plan.busy * (RETIRING_FLOWS if cohorts else FLOWS), asked=len(x), twice=sum(n > 1 for _, _, n in x),
+            on_time=sum(bool(b) and b - a <= BUSY_DEADLINE for a, b, _ in x), oldest_ms=round(max([b - a for a, b, _ in x if b], default=0) * 1e3, 1))
+        rule('every_busy_flow_exchanges', e['flows'] == e['asked'] == e['on_time'] and not e['twice'], e)
         rule('busy_service_back', again['offered'] and again['on_time'] == again['offered'], again)
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')
@@ -796,6 +850,7 @@ def run(lab, plan, p, row, broken, scratch):
     rule('protected_sockets_dropped_nothing', not max(s['quiet_drops'] for s in samples), 'drops on a quiet socket')
     row['quiescent_ms'] = round((quiescent - relief) * 1e3, 1) if quiescent else None
     rule('nothing_held_after_10s', quiescent is not None and quiescent - relief <= QUIESCENT_S, samples[-1])
+    rule('no_receive_parked', samples[-1]['receives_missing'] == 0, samples[-1])
     final = {k: val(m1, 'zl4_' + k) for k in ('io_errors', 'sq_full', 'cq_overflow', 'stale_gen', 'stale_free', 'bundle_desync',
                                               'local_waits', 'local_wait_closed', 'timeouts', 'buf_exhausted', 'conns_rejected')}
     row['final'] = final
