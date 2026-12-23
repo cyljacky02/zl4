@@ -189,12 +189,21 @@ def lacking(r):
             need(f"memory {k} the overload", (r.get("memory_by_phase") or {}).get(k), "median", "peak")
     if not direct:
         need("memory", r.get("memory"), "median", "peak")
+        need("memory at its peak", (r.get("memory") or {}).get("at_peak"), "memory", "udp_send_queues")
         listeners = {"8102" if PLAN["kinds"][g]["mode"] == "udp" else "8001"} if w == "W1" else {PORTS[n] for n in load}
-        bad += [f"rejected work of listeners {sorted(r.get('rejected') or {})}, not {sorted(listeners)}"] if set(r.get("rejected") or {}) != listeners else []
+        lost = r.get("rejected") or {}
+        bad += [f"rejected work of listeners {sorted(lost)}, not {sorted(listeners)}"] if set(lost) != listeners else []
+        for port in sorted(set(lost) & listeners):
+            if port in UDP_PORTS:
+                for way in ("up", "down"):
+                    need(f"rejected work of {port} {way}", lost[port].get(way), "sent", "arrived", "kernel", "not_forwarded")
+            else:
+                need(f"rejected work of {port}", lost[port].get("told"), "refused", "reset", "eof")
     return bad
 
 
 PORTS = {"quiet-tcp": "8001", "quiet-udp": "8101", "over1": "8102", "over2": "8103", "slow-udp": "8102", "slow-tcp": "8002", "churn": "8003"}
+UDP_PORTS = ("8101", "8102", "8103")
 
 
 def problems(rows, session, commit=None, sha256=None):
@@ -334,6 +343,21 @@ def accounts(R):
                       + " | ".join(f"{x:.1f}" for x in p) + " | " + " | ".join(str(x) if i == 0 else "" for x in rest) + " |")
 
 
+def cost(R):
+    """What every cell cost its contender: medians over its valid repetitions."""
+    print("\n### What it cost\n\nCPU time of the proxy's CPU in the measured window, and per message on time in the cell (W2's window leaves out 0.6 s of"
+          " the load); total memory in MiB, and how much of its peak the UDP sockets had queued to send.\n")
+    print("| cell | CPU s | CPU us per message | memory, median | peak | queued |\n|" + "---|" * 6)
+    for case in plan_cells():
+        good = [r for r in R[case] if r and "memory" in r]
+        if good:
+            busy = [sum(x["busy_s"] for x in r["steps"]) if "steps" in r else r["cpu"]["busy_s"] for r in good]
+            on = [sum(x["ontime"] for x in r["steps"]) if "steps" in r else sum(s["ontime"] for s in services(r).values()) for r in good]
+            m = [r["memory"] for r in good]
+            print(f"| {case} | {med(busy):.2f} | {med([b * 1e6 / o if o else None for b, o in zip(busy, on)]) or 0:.1f} | "
+                  + " | ".join(f"{med(x) / 2**20:.1f}" for x in ([y["median"] for y in m], [y["peak"] for y in m], [y["at_peak"]["udp_send_queues"] for y in m])) + " |")
+
+
 def share(r, service, during=False):
     a = r["during_overload"][service] if during else r["services"][service]
     return a["ontime"] / a["offered"]
@@ -413,6 +437,7 @@ def main():
     w1(R, out)
     w23(R, out)
     accounts(R)
+    cost(R)
     print(f"\nPaired comparisons made: {len(out)}; different by the rule: {sum(x['verdict'] == 'DIFFERENT' for x in out)}.")
     return 1 if bad else 0
 

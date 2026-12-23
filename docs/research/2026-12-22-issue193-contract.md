@@ -21,9 +21,14 @@ showed what the tools would still have accepted. Nothing is looser:
   are failures, which no further attempt replaces;
 - the 5 % of the paired rule holds for the sentence on cells too.
 
-One thing is open. The comparison's harness does not give everything that its
-section asks to have reported. Its README says what is missing, under Limits;
-what is asked stays as it was.
+One demand is narrower. This file had asked for every figure of the comparison
+by service, size **and** direction. #193 asks for them, and nowhere for that
+split: it was an addition of this file. The harness has only part of it, and
+no claim here rests on the rest: the sentence on cells reads the on-time share
+of whole services. So the comparison asks for what #193 asks, per service, and
+for the split where the harness has it, and it names what is not had. In
+return the verdict now fails when a figure that is still asked for is absent
+from any repetition.
 
 ## The candidate
 
@@ -156,11 +161,23 @@ same service? Contenders, and no other:
   starting its worker again after it was killed for its memory is a result.
 - Slow UDP clients are on a listener of the busy cell. Slow clients on the
   quiet listener itself are not compared: that isolation is refused in words.
-- Reported per service, size and direction, never pooled: offered, on time
-  (50 ms), late, missing, duplicate; missing split into what the kernel
-  dropped before the proxy read it, what the proxy did not forward, and, for
-  TCP, connections refused or reset; total memory as above, median and peak;
-  CPU; p50, p99 and p99.9 with missing messages at infinity.
+- Reported per service, never pooled over services: messages offered, on time
+  (50 ms), late, missing and duplicate; p50, p99 and p99.9 of the round trip
+  with missing messages at infinity; and rejected work: for UDP what the
+  kernel dropped before the proxy read it and what the proxy did not forward,
+  for TCP what was refused, reset or closed before the answer. Per contender:
+  CPU time, and total memory as above, median and peak, with what the kernel
+  had queued to send in it.
+- By message size as well: offered, on time, late, missing and the three
+  percentiles. By direction as well: arrived, missing and duplicate, and the
+  two kinds of rejected UDP work.
+- **Not had, and not asked for:** duplicate and rejected work by size; late
+  messages and percentiles by direction (one-way times are kept, of the
+  messages that arrived); in W1, p99.9 and missing messages at infinity for
+  one load step rather than for the staircase. In W2 `all` the busy and the
+  slow UDP clients are two services on one listener: their rejected work is
+  that listener's, and neither has an account by direction.
+- A repetition without any figure asked for here is not valid.
 - A difference counts only by the paired rule of that laboratory: the same
   sign in every valid pair, at least four pairs, and larger than both the
   largest A/A difference and 5 %.

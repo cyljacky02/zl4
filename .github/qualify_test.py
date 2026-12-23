@@ -129,7 +129,7 @@ def service(offered, share, sizes):
 def cell(case, share):
     """What a whole row of this cell holds beside its identity."""
     w, g, name = case.split('-', 2)
-    plan, memory = analyse.PLAN[w], dict(median=1, peak=2)
+    plan, memory = analyse.PLAN[w], dict(median=1, peak=2, at_peak=dict(memory=1, udp_send_queues=1))
     udp = dict.fromkeys(('up', 'down'), dict(sent=1, arrived=1, kernel=0, not_forwarded=0))
     got = {n: service(x, share if n.startswith('quiet') else 0.5, [64, 1400] if n.startswith('quiet') else SIZES.get(f'{w}-{g}', [64]))
            for n, x in OFFERED[f'{w}-{g}'].items()}
@@ -146,7 +146,7 @@ def cell(case, share):
                     memory_by_phase=dict.fromkeys(('before', 'during', 'after'), memory))
     if name != 'direct':
         ports = {port} if w == 'W1' else {LISTENS[n] for n in got}
-        row |= dict(memory=memory, rejected={x: udp if x[1] == '1' else dict(told=dict(refused=0), untold={}) for x in ports})
+        row |= dict(memory=memory, rejected={x: udp if x[1] == '1' else dict(told=dict(refused=0, reset=0, eof=0), untold={}) for x in ports})
     return row
 
 
@@ -178,6 +178,18 @@ def save(root, rows):
 def edit_comparison(e, f):
     rows = analyse.read(e / 'comparison/rows.jsonl.gz')
     save(e / 'comparison', f(rows))
+
+
+def without(case, *path):
+    """The first repetition of a cell without the figure at `path`."""
+    def cut(rows):
+        r = json.loads(json.dumps(rows[0]))
+        at = r
+        for k in path[:-1]:
+            at = at[k]
+        del at[path[-1]]
+        return [r] + rows[1:]
+    return of_case(case, cut)
 
 
 def of_case(case, f):
@@ -312,6 +324,15 @@ CASES = {
                                        ('failed', 'over1: 1000 messages offered, not 1500000')),
     'a repetition with other parameters': (of_case('W2-o1-zl4', lambda r: [r[0] | dict(params=r[0]['params'] | dict(secs=2.0))] + r[1:]), ('failed', 'secs is 2.0, not 6.0')),
     'a repetition without its cost': (of_case('W2-o1-zl4', lambda r: [r[0] | dict(cpu=None)] + r[1:]), ('failed', 'no CPU: busy_s, util')),
+    # What the contract has reported of every cell, one figure of each kind gone.
+    'no count of what the kernel dropped': (without('W2-o1-zl4', 'rejected', '8102', 'up', 'kernel'), ('failed', 'no rejected work of 8102 up: kernel')),
+    'no count of what TCP clients were told': (without('W2-oc-nginx', 'rejected', '8003', 'told', 'reset'), ('failed', 'no rejected work of 8003: reset')),
+    'no count of duplicates': (without('W3-udp-zl4-2p', 'services', 'quiet-udp', 'dup'), ('failed', 'no quiet-udp: dup')),
+    'memory without the kernel\'s queues': (without('W2-o1-zl4', 'memory', 'at_peak', 'udp_send_queues'), ('failed', 'no memory at its peak: udp_send_queues')),
+    'a phase without its memory': (without('W3-churn-zl4', 'memory_by_phase', 'during'), ('failed', 'no memory during the overload: median, peak')),
+    'no tail': (without('W1-up64k-zl4', 'account', 'by_size', 0, 'rtt_us', 'p999_all'), ('failed', 'no latency with missing messages at infinity')),
+    'no late messages by size': (without('W2-base-zl4', 'services', 'quiet-tcp', 'by_size', 1, 'late'), ('failed', 'no quiet-tcp by size: late')),
+    'no account by direction': (without('W2-o2-zl4', 'services', 'over2', 'down'), ('failed', 'no over2 down: offered, arrived, missing, dup')),
     'a load step left out': (of_case('W1-rr64-zl4', lambda r: [r[0] | dict(steps=r[0]['steps'][:-1])] + r[1:]), ('failed', "not the plan's")),
     'another order than the seed\'s': (lambda e: edit_comparison(e, lambda r: r[:-2] + [r[-1], r[-2]]), ('failed', 'where the plan has')),
     'an attempt beyond the plan': (lambda e: edit_comparison(e, lambda r: r + [r[-1] | dict(id=r[-1]['case'] + '.5')]), ('failed', 'an attempt beyond the plan')),
