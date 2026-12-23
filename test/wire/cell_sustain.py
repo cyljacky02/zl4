@@ -230,7 +230,7 @@ def busy_schedule(rate):
     return out + [(LOAD_S + AGAIN_AT, AGAIN_S, rate / 2)]
 
 
-def busy_backend(ctl, socks, rate, plant):
+def busy_backend(ctl, socks, rate, last_tag, plant):
     """Answer each busy listener's flows on the schedule, round robin over
     those of the newest cohort that have asked. A tagged request is sent back
     at once, whenever it comes."""
@@ -289,13 +289,14 @@ def busy_backend(ctl, socks, rate, plant):
                 log[k][0].append(now)
                 log[k][1].append(flow)
                 seq[k] += 1
-    while time.monotonic() < t0 + LOAD_S + EXCHANGE_AT + EXCHANGE_S + BUSY_DEADLINE:
+    # Until the last tag's own deadline, by when it was sent, not was to be.
+    while time.monotonic() < (last_tag.value + BUSY_DEADLINE if last_tag.value else t0 + LOAD_S + QUIESCENT_S):
         listen()
         time.sleep(.005)
     ctl.send(dict(log=log, slip=slip, skipped=skipped, asked=asked))
 
 
-def busy_clients(ctl, vips, per, cohorts, ns, plant):
+def busy_clients(ctl, vips, per, cohorts, ns, last_tag, plant):
     """The busy listeners' clients, in the namespace behind the shaped link."""
     os.setns(ns)
 
@@ -359,6 +360,8 @@ def busy_clients(ctl, vips, per, cohorts, ns, plant):
         for s, k, flow, _ in fresh[len(exchange):max(0, int(upto))]:
             exchange[k, flow] = [now, 0, 0]
             s.sendto(b'tag:' + flow.to_bytes(4, 'big') + bytes([k]), vips[k])
+            if len(exchange) == len(fresh):
+                last_tag.value = now
         if ctl.poll():
             ctl.recv()
             ctl.send(dict(seen=seen, when=when, empties=empties, wrong=wrong[:20], wrong_n=len(wrong), asks=asks,
@@ -590,8 +593,9 @@ def run(lab, plan, p, row, broken, scratch):
         lab.cmd(f'tc qdisc add dev slow root tbf rate {RATE} burst 1540 limit 16777216')
         role('relief', run_later, 'tc qdisc change dev slow root tbf rate 10gbit burst 1048576 limit 16777216'.split(), None)
         role('qdisc', run_later, 'tc -s -j qdisc show dev slow'.split(), f'{scratch}/qdisc')
-        role('busy_backend', busy_backend, plan.backends, plan.rate, plan.plant)
-        role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child, plan.plant)
+        last_tag = mp.Value('d', 0, lock=False)     # when the clients sent it
+        role('busy_backend', busy_backend, plan.backends, plan.rate, last_tag, plan.plant)
+        role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child, last_tag, plan.plant)
     if plan.load == 'tcp':
         size = STUCK
         role('stuck_servers', stuck_peer, lambda: [plan.stuck.accept()[0] for _ in range(plan.g['relays'])], b's', b'c', size)

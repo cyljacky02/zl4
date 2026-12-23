@@ -191,8 +191,8 @@ pub const Listener = struct {
     /// The drain retired this arm while it was in flight, and the ring
     /// refused the cancel: the next lap asks again (`retryRefused`).
     cancel_owed: bool = false,
-    /// UDP only: the last enter left its receive in the ring, so nothing
-    /// reads the socket yet though `arm` is in flight (`noteUntaken`).
+    /// UDP only: its receive is still in the ring, so nothing reads the
+    /// socket yet though `arm` is in flight (`noteUntaken`).
     untaken: bool = false,
     sampled_drops: u32 = 0,
     /// TCP only: accept out of descriptors, files or kernel memory, from the
@@ -300,7 +300,7 @@ pub const Worker = struct {
     /// short of descriptors wait for the tick, so a refused tick is asked for
     /// again before every wait (`armTickIfLost`).
     tick_armed: bool = false,
-    /// The last enter left entries in the ring (`noteUntaken`).
+    /// Entries were in the ring at the last look (`noteUntaken`).
     enter_short: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
     wake_armed: bool = false,
@@ -1088,6 +1088,10 @@ pub const Worker = struct {
     /// the kernel has the send. It takes entries in order, each once, and a
     /// ring that takes nothing at all ends the worker (`run`), so this keeps
     /// nothing for ever. After a whole enter it is one look at the ring.
+    ///
+    /// The tick looks again, with its own clock, before it judges any: the
+    /// enter may have taken long, and what this lap has queued since is no
+    /// more with the kernel than what an enter left.
     fn noteUntaken(self: *Worker) void {
         const left = self.ring.sq_ready();
         if (left == 0 and !self.enter_short) return;
@@ -1580,6 +1584,7 @@ pub const Worker = struct {
     fn onTick(self: *Worker, cqe: linux.io_uring_cqe) void {
         _ = cqe;
         self.tick_armed = false;
+        self.noteUntaken();
         if (self.has_tcp) {
             var idx = self.conn_wheel.advance(self.conns.items, self.now);
             while (idx != NIL) {
@@ -4327,9 +4332,11 @@ fn untakenSendIsNotIdle(fx: *Fixture) !void {
     c.dirs[0].send.arrived(tcp.sendEnv(w, ci, 0), 0, 128);
     tcp.kick(w, ci, 0);
     try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
-    for (0..3) |_| {
-        w.now += 150;
+    // The time passes before the enter that stops short, or during it.
+    for ([_]u64{ 150, 0, 150, 0 }) |before| {
+        w.now += before;
         _ = w.waitForCompletions() catch {};
+        w.now += 150 - before;
         fx.tick();
         try std.testing.expectEqual(tcp.State.active, c.state);
     }
@@ -4409,9 +4416,10 @@ fn untakenDatagramIsNotIdle(fx: *Fixture, op: Op) !void {
         try std.testing.expect(l.arm.inFlight());
         try std.testing.expectEqual(@as(usize, 4), linux.write(fx.pair[0], "ping", 4));
     } else try submitStandIn(w, s, .{ .op = op, .idx = @intCast(si), .gen = 17 });
-    for (0..3) |_| {
-        w.now += 150;
+    for ([_]u64{ 150, 0, 150, 0 }) |before| {
+        w.now += before;
         _ = w.waitForCompletions() catch {};
+        w.now += 150 - before;
         fx.tick();
         try std.testing.expectEqual(udp.State.open, s.state);
     }
@@ -4429,6 +4437,33 @@ fn untakenDatagramIsNotIdle(fx: *Fixture, op: Op) !void {
     }
     try std.testing.expect(s.state != .open);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+}
+
+// The listener's receive ends after the look that follows the enter, in the
+// batch of the tick: armed again, it is in the ring and not with the kernel.
+test "idle_timeout does not end a UDP session while its listener's receive, armed again in the tick's own batch, is in the ring" {
+    try Fixture.inChild(.{ .proto = .udp }, rearmedListenerIsNotIdle);
+}
+
+fn rearmedListenerIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    const l = &fx.listeners[0];
+    fx.lc.idle_timeout_ms = 100;
+    l.fd = fx.pair[1];
+    l.initReceive();
+    const si = w.sessions.alloc().?;
+    const s = w.sessions.at(si);
+    s.* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0], .arm = .{ .state = .armed }, .last_ms = w.now };
+    w.sess_wheel.push(w.sessions.items, si, 100);
+    try std.testing.expectEqual(@as(usize, 4), linux.write(fx.pair[0], "ping", 4));
+    _ = try w.waitForCompletions();
+    w.now += 150;
+    w.dispatch(posted(.{ .op = .udp_recv_listen }, negErrno(.NOBUFS), 0));
+    try std.testing.expect(l.arm.inFlight());
+    try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_listen }) != null);
+    fx.tick();
+    try std.testing.expectEqual(udp.State.open, s.state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.local_waits.get());
 }
 
 // The failed send has no notification debt. Its handler re-kicks against a

@@ -823,8 +823,10 @@ What this does not cover:
   are two steps of one thread, which can be held up between them. A datagram
   that lands there is dropped and starts no rest.
 * **A kill between the kernel's choice of a port, inside `connect`, and the
-  store right after it that marks the port in use; and a datagram that lands
-  on a port nobody holds.** Neither can be seen, by zl4 or by the next run.
+  store right after it that marks the port in use; a `connect` that fails after
+  the kernel has chosen one, for want of a route say; and a datagram that lands
+  on a port nobody holds.** What reaches the port then is seen by no one, neither
+  zl4 nor the next run.
 * **A reply later than `udp_reuse_after`.** After that much silence the port
   may be another client's, and a datagram the backend then sends for the first
   one is delivered to the second. The rule makes that rarer the longer the
