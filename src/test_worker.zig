@@ -50,6 +50,14 @@ pub fn kernelHas(w: *wrk.Worker) void {
     @atomicStore(u32, w.ring.sq.head, w.ring.sq.sqe_tail, .release);
 }
 
+/// Whether closing socket `fd` resets its peer.
+pub fn resetsOnClose(fd: sys.fd_t) !bool {
+    var now: sys.Linger = .{ .seconds = -1 };
+    var len: linux.socklen_t = @sizeOf(sys.Linger);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), &len)));
+    return now.onoff != 0 and now.seconds == 0;
+}
+
 pub const TestWorker = struct {
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),

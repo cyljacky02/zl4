@@ -1687,6 +1687,43 @@ fn waitsPastIdle(r: *Relay, waiting: Waiting) !void {
     try std.testing.expectEqual(@as(u64, 1), r.stats.timeouts.get());
 }
 
+// #185. As for TCP: the tick's completion can be ahead of the datagram's.
+test "a UDP session does not idle out while a datagram of either peer is behind the tick in the completions" {
+    inline for (.{ .{ Waiting.request, 8 }, .{ Waiting.request, 1 }, .{ Waiting.reply, 8 }, .{ Waiting.reply, 1 } }) |c| {
+        try Relay.inChild(200, struct {
+            fn scenario(r: *Relay) !void {
+                try datagramBehindTick(r, c[0], c[1]);
+            }
+        }.scenario);
+    }
+}
+
+fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize) !void {
+    const w = &r.w;
+    const peer = try r.open();
+    sys.sleepMs(300);
+    const tick = w.sqe().?;
+    tick.prep_nop();
+    tick.user_data = (UD{ .op = .tick }).pack();
+    _ = try w.ring.submit();
+    if (waiting == .request) {
+        try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "waiting", 7));
+    } else try r.answer(&peer, "waiting");
+    var cqes: [batch]linux.io_uring_cqe = undefined;
+    w.dispatchReady(&cqes);
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 0), r.stats.timeouts.get());
+    _ = try r.run(50);
+    var into: [64]u8 = undefined;
+    if (waiting == .reply) {
+        try std.testing.expectEqual(@as(?usize, 7), try Relay.receiveOne(r.client, 1000, &into));
+    } else {
+        var from: Relay.Peer = .{ .sa = undefined, .len = @sizeOf(posix.sockaddr.storage) };
+        try std.testing.expectEqual(@as(usize, 7), linux.recvfrom(r.backend, &into, into.len, linux.MSG.DONTWAIT, @ptrCast(&from.sa), &from.len));
+        try std.testing.expect(sys.Addr.fromSockaddr(&from.sa).eql(sys.Addr.fromSockaddr(&peer.sa)));
+    }
+}
+
 // Without the lap that submits what the last one queued (`Relay.run`), the
 // first datagram's send stays in the submission queue and never reaches the
 // backend, with every receive armed: the fixture's fault, not the relay's.

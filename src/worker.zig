@@ -1278,14 +1278,7 @@ pub const Worker = struct {
                 },
             }
 
-            while (true) {
-                const batch = self.nextBatch(&cqes);
-                if (batch.len == 0) break;
-                self.stats.cqes.add(batch.len);
-                self.dispatchBatch(batch);
-                if (batch.len < CQE_BATCH) break;
-            }
-
+            self.dispatchReady(&cqes);
             self.finishLap();
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
@@ -1426,6 +1419,17 @@ pub const Worker = struct {
         const n = self.ring.copy_cqes(out, 0) catch 0;
         self.now = sys.nowMs();
         return out[0..n];
+    }
+
+    /// Dispatch the completions there are, as many at a time as `buf` holds.
+    pub fn dispatchReady(self: *Worker, buf: []linux.io_uring_cqe) void {
+        while (true) {
+            const batch = self.nextBatch(buf);
+            if (batch.len == 0) return;
+            self.stats.cqes.add(batch.len);
+            self.dispatchBatch(batch);
+            if (batch.len < buf.len) return;
+        }
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -5780,6 +5784,164 @@ fn heldRelay(fx: *Fixture) u32 {
     tcp.armRecv(w, ci, 0);
     tcp.armRecv(w, ci, 1);
     return ci;
+}
+
+/// A relay whose peers the test has: its connection, and the client's and the
+/// backend's ends of its two sockets. Its receives are with the kernel.
+const Relayed = struct {
+    ci: u32,
+    fd: [2]sys.fd_t,
+    peer: [2]sys.fd_t,
+
+    fn open(fx: *Fixture) !Relayed {
+        const w = &fx.w;
+        var r: Relayed = .{ .ci = w.conns.alloc().?, .fd = undefined, .peer = undefined };
+        for (&r.fd, &r.peer) |*fd, *peer| {
+            var pair: [2]sys.fd_t = undefined;
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair)));
+            fd.*, peer.* = pair;
+        }
+        w.conns.at(r.ci).* = .{ .gen = 3, .state = .active, .fd_c = r.fd[0], .fd_u = r.fd[1], .last_ms = w.now };
+        if (fx.lc.idle_timeout_ms > 0) w.conn_wheel.push(w.conns.items, r.ci, fx.lc.idle_timeout_ms);
+        for (0..2) |dir| tcp.armRecv(w, r.ci, @intCast(dir));
+        return r;
+    }
+
+    fn recv(r: Relayed, dir: u1) UD {
+        return .{ .op = .tcp_recv, .idx = @intCast(r.ci), .dir = dir, .gen = 3 };
+    }
+
+    /// Whether closing resets the client's socket, and the backend's.
+    fn expectResets(r: Relayed, client: bool, backend: bool) !void {
+        try std.testing.expectEqual([2]bool{ client, backend }, .{ try resetsOnClose(r.fd[0]), try resetsOnClose(r.fd[1]) });
+    }
+};
+const resetsOnClose = @import("test_worker.zig").resetsOnClose;
+
+/// The kernel posts the tick's completion now, and `after` more behind it.
+/// What the test's sockets get from here on comes behind those.
+fn postTick(w: *Worker, after: u32) !void {
+    for (0..after + 1) |i| {
+        const s = w.sqe() orelse return error.SubmissionQueueFull;
+        s.prep_nop();
+        s.user_data = (UD{ .op = if (i == 0) .tick else .ignore }).pack();
+    }
+    _ = try w.ring.submit();
+}
+
+// #185. The worker was held up. The tick was due first, so its completion is
+// ahead of what a peer sent before the deadline, in the same batch, in a later
+// one, or in one that the queue had no room for.
+test "idle_timeout is judged after the bytes that have arrived, whichever batch brings them" {
+    inline for (.{ .{ 0, 8 }, .{ 0, 1 }, .{ 5, 2 }, .{ 60, 64 } }) |c| {
+        try Fixture.inChild(.{}, struct {
+            fn scenario(fx: *Fixture) !void {
+                try bytesBehindTick(fx, c[0], c[1]);
+            }
+        }.scenario);
+    }
+}
+
+fn bytesBehindTick(fx: *Fixture, between: u32, comptime batch: usize) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 50;
+    const r = try Relayed.open(fx);
+    _ = try w.ring.submit();
+    sys.sleepMs(100);
+    try postTick(w, between);
+    try std.testing.expectEqual(@as(usize, 7), linux.write(r.peer[0], "in time", 7));
+    var cqes: [batch]linux.io_uring_cqe = undefined;
+    w.dispatchReady(&cqes);
+    try std.testing.expectEqual(tcp.State.active, w.conns.at(r.ci).state);
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.timeouts.get());
+    _ = try w.ring.submit();
+    var got: [16]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 7), linux.read(r.peer[1], &got, got.len));
+
+    // Silent from here on, it ends as ever.
+    w.dispatchReady(&cqes);
+    sys.sleepMs(100);
+    try postTick(w, 0);
+    w.dispatchReady(&cqes);
+    try std.testing.expectEqual(tcp.State.closing, w.conns.at(r.ci).state);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+    try r.expectResets(false, false);
+}
+
+/// What a relay has at the drain deadline.
+const AtDeadline = enum {
+    nothing,
+    /// Bytes for the client, sent and not yet taken by the kernel.
+    held,
+    /// The client's bytes, which no buffer was free to read.
+    unread,
+    /// The backend's whole stream passed on, and bytes for the backend.
+    answered,
+    /// Bytes for the backend that the kernel has, and zl4 still pins.
+    pinned,
+    /// The client's bytes, in a completion behind the tick's.
+    arrived,
+};
+
+// `drain_timeout` cuts a relay as `idle_timeout` does (#185): what a peer has
+// must not pass for the whole. With nothing left to pass on it ends normally.
+test "the drain deadline resets a relay that has bytes to pass on, but no peer that has had its whole stream" {
+    inline for (comptime std.enums.values(AtDeadline)) |has| {
+        try Fixture.inChild(.{}, struct {
+            fn scenario(fx: *Fixture) !void {
+                try endsAtDeadline(fx, has);
+            }
+        }.scenario);
+    }
+}
+
+fn endsAtDeadline(fx: *Fixture, has: AtDeadline) !void {
+    const w = &fx.w;
+    fx.cfg.drain_timeout_ms = 50;
+    if (has == .pinned) fx.lc.zerocopy_min = 1;
+    const r = try Relayed.open(fx);
+    const c = w.conns.at(r.ci);
+    if (has == .arrived) _ = try w.ring.submit();
+    w.now = sys.nowMs();
+    fx.stop.store(true, .release);
+    w.beginDrain();
+    switch (has) {
+        .nothing, .arrived => {},
+        .held => c.dirs[1].send.arrived(tcp.sendEnv(w, r.ci, 1), 0, 100),
+        .unread => {
+            for (0..64) |bid| w.br.take(@intCast(bid), 0, 1);
+            w.dispatch(posted(r.recv(0), negErrno(.NOBUFS), 0));
+            try std.testing.expectEqual(rearm.State.short_of_buffers, c.dirs[0].arm.state);
+            try std.testing.expectEqual(@as(usize, 1), linux.write(r.peer[0], "x", 1));
+        },
+        .answered => {
+            w.dispatch(posted(r.recv(1), 0, 0));
+            try std.testing.expect(c.dirs[1].flags.fin_sent);
+            c.dirs[0].send.arrived(tcp.sendEnv(w, r.ci, 0), 0, 100);
+        },
+        .pinned => {
+            c.dirs[0].send.arrived(tcp.sendEnv(w, r.ci, 0), 0, 100);
+            tcp.kick(w, r.ci, 0);
+            w.dispatch(posted(.{ .op = .tcp_send, .idx = @intCast(r.ci), .dir = 0, .gen = 3, .aux = 0 }, 100, F_MORE));
+            try std.testing.expectEqual(send_pipeline.Status.empty, c.dirs[0].send.status());
+            try std.testing.expect(c.dirs[0].send.queued > 0);
+        },
+    }
+    for (0..2) |dir| tcp.kick(w, r.ci, @intCast(dir));
+    if (has == .arrived) {
+        sys.sleepMs(100);
+        try postTick(w, 0);
+        try std.testing.expectEqual(@as(usize, 1), linux.write(r.peer[0], "x", 1));
+        var cqes: [1]linux.io_uring_cqe = undefined;
+        w.dispatchReady(&cqes);
+    } else w.now = w.drain_deadline;
+    try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    switch (has) {
+        .nothing, .pinned => try r.expectResets(false, false),
+        .held, .unread, .arrived => try r.expectResets(true, true),
+        .answered => try r.expectResets(false, true),
+    }
 }
 
 // The drain deadline and the 2 s grace are the worker's own, the tick only

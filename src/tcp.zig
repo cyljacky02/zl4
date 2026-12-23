@@ -1749,12 +1749,142 @@ test "relay: a relay with nothing waiting ends at idle_timeout though its receiv
 
 /// Whether closing the relay's two sockets resets their peers.
 fn expectResetOnClose(r: TestRelay, want: bool) !void {
-    for ([_]sys.fd_t{ r.client, r.backend }) |fd| {
-        var now: sys.Linger = .{ .seconds = -1 };
-        var len: linux.socklen_t = @sizeOf(sys.Linger);
-        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), &len)));
-        try std.testing.expectEqual(want, now.onoff != 0 and now.seconds == 0);
+    try expectResets(r, want, want);
+}
+
+/// The same for the client's socket and the backend's, each by itself.
+fn expectResets(r: TestRelay, client: bool, backend: bool) !void {
+    const resets = @import("test_worker.zig").resetsOnClose;
+    try std.testing.expectEqual([2]bool{ client, backend }, .{ try resets(r.client), try resets(r.backend) });
+}
+
+/// The relay is closing, and only the sockets towards the directions in
+/// `ended` close normally: their peers have had an end of stream.
+fn expectCut(t: *TestWorker, r: TestRelay, ended: ?u1) !void {
+    try std.testing.expectEqual(State.closing, r.state(t));
+    try expectResets(r, ended != 1, ended != 0);
+}
+
+// A peer that aborts has not ended its stream, and what zl4 or its socket
+// holds of it is lost. A FIN would tell the other peer that it has the whole.
+test "relay: a relay whose peer aborts, or whose receive fails, resets both sockets, bytes held or not" {
+    for ([_]u1{ 0, 1 }) |dir| for ([_]?u1{ null, 0, 1 }) |held| for ([_]linux.E{ .CONNRESET, .IO }) |e| {
+        var t: TestWorker = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        const r = try openRelay(&t);
+        if (held) |d| {
+            const bid = t.arrive(r.recv(d), "held", true);
+            _ = try expectSend(&t, .SEND, r, d, 0xFFFF, t.w.br.data(bid)[0..4]);
+        }
+        t.fail(r.recv(dir), e, 0);
+        try expectCut(&t, r, null);
+        const stats = &t.shared.stats[0];
+        try std.testing.expectEqual([2]u64{ @intFromBool(e == .CONNRESET), @intFromBool(e == .IO) }, .{ stats.peer_resets.get(), stats.io_errors.get() });
+    };
+}
+
+test "relay: a relay whose send fails, or whose bytes came without a buffer, resets both sockets" {
+    for ([_]u1{ 0, 1 }) |dir| for ([_]?linux.E{ .PIPE, .CONNRESET, .NOMEM, null }) |failed| {
+        var t: TestWorker = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        const r = try openRelay(&t);
+        if (failed) |e| {
+            const bid = t.arrive(r.recv(dir), "lost", true);
+            const s = try expectSend(&t, .SEND, r, dir, 0xFFFF, t.w.br.data(bid)[0..4]);
+            t.fail(s.user_data, e, 0);
+        } else t.complete(r.recv(dir), 4, linux.IORING_CQE_F_MORE);
+        try expectCut(&t, r, null);
+    };
+}
+
+test "relay: a relay whose PROXY header cannot be written resets both sockets" {
+    var t: TestWorker = undefined;
+    try t.init(.{ .proxy_protocol = .v1 });
+    defer t.deinit();
+    const client = try acceptClient(&t);
+    const connect = try t.expectSqe(.CONNECT);
+    _ = try t.expectSqe(.LINK_TIMEOUT);
+    // It never did connect: the write fails.
+    t.complete(connect.user_data, 0, 0);
+    const ud = UD.unpack(connect.user_data);
+    try expectCut(&t, .{ .ci = ud.idx, .gen = ud.gen, .client = client, .backend = connect.fd }, null);
+    try std.testing.expectEqual(@as(u64, 1), t.shared.stats[0].io_errors.get());
+}
+
+// Its stream was whole. A reset would take back what it has not read of it,
+// and the end of stream behind that.
+test "relay: a peer that has had its end of stream is closed normally when the other direction is cut" {
+    for ([_]u1{ 0, 1 }) |ended| for ([_]bool{ true, false }) |by_send| {
+        var t: TestWorker = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        const r = try openRelay(&t);
+        t.complete(r.recv(ended), 0, 0);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        const other = 1 - ended;
+        if (by_send) {
+            const bid = t.arrive(r.recv(other), "more", true);
+            const s = try expectSend(&t, .SEND, r, other, 0xFFFF, t.w.br.data(bid)[0..4]);
+            t.fail(s.user_data, .CONNRESET, 0);
+        } else t.fail(r.recv(other), .CONNRESET, 0);
+        try expectCut(&t, r, ended);
+    };
+    // Read by zl4, but not yet passed on: what follows it was never sent.
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    const bid = t.arrive(r.recv(1), "held", true);
+    _ = try expectSend(&t, .SEND, r, 1, 0xFFFF, t.w.br.data(bid)[0..4]);
+    t.complete(r.recv(1), 0, 0);
+    t.fail(r.recv(0), .CONNRESET, 0);
+    try expectCut(&t, r, null);
+}
+
+// The kernel has the bytes, and only the notification that it has let go of
+// them is still to come.
+test "relay: an orderly end with a zero-copy notification still owed resets nobody" {
+    for ([_]bool{ true, false }) |half_close| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .zerocopy_min = 1, .half_close = half_close });
+        defer t.deinit();
+        const r = try openRelay(&t);
+        const bid = t.arrive(r.recv(0), "taken", true);
+        _ = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(bid)[0..5]);
+        t.complete(r.send(0, 0), 5, linux.IORING_CQE_F_MORE);
+        for ([_]u1{ 0, 1 }) |dir| if (r.state(&t) == .active) t.complete(r.recv(dir), 0, 0);
+        try std.testing.expect(t.w.conns.at(r.ci).dirs[0].send.queued > 0);
+        try std.testing.expectEqual(State.closing, r.state(&t));
+        try expectResetOnClose(r, false);
     }
+}
+
+test "relay: without half_close, the first end of stream resets a relay that has bytes for the other side" {
+    for ([_]u1{ 0, 1 }) |ended| for ([_]bool{ true, false }) |held| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .half_close = false });
+        defer t.deinit();
+        const r = try openRelay(&t);
+        if (held) {
+            const bid = t.arrive(r.recv(1 - ended), "answer", true);
+            _ = try expectSend(&t, .SEND, r, 1 - ended, 0xFFFF, t.w.br.data(bid)[0..6]);
+        }
+        t.complete(r.recv(ended), 0, 0);
+        try std.testing.expectEqual(State.closing, r.state(&t));
+        try expectResetOnClose(r, held);
+    };
+}
+
+test "relay: both ends of stream passed on close the relay normally" {
+    var t: TestWorker = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const r = try openRelay(&t);
+    for ([_]u1{ 0, 1 }) |dir| t.complete(r.recv(dir), 0, 0);
+    try std.testing.expectEqual(State.closing, r.state(&t));
+    try expectResetOnClose(r, false);
 }
 
 // The peer that reads on after `idle_timeout` would find an end of stream
