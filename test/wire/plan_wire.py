@@ -647,7 +647,7 @@ def run_deadline(exe, root, default):
     # The exit status is recorded, not judged: with connects to S timed out,
     # baseline main has been seen not to finish a SIGTERM within 8 s (#191).
     checks = dict(precondition_silent=silent, check_ok=t_rc == 0, all_reached_A=replies_ok,
-                  deadline_window=bound[0] <= worst <= bound[1])
+                  no_earlier_than_its_deadline=worst >= bound[0], deadline_window=bound[0] <= worst <= bound[1])
     return dict(kind='timing', default=default, seconds=times, window=bound,
                 backend=len(made[('tcp', A)].tags()), launch_rc=rc, checks=checks), checks
 

@@ -610,6 +610,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
         # anything moves (#171's subject): at least half of the checks go on,
         # and `judge_evidence` holds zl4 to saying which backend went without.
         self.check('probes.ports_left_as_before', now_free == free, before=free, after=now_free)
+        self.check('probes.none_stops', min(after.values()) >= 1 if self.free > 1 else sum(after.values()) >= 1, after=after)
         self.check('probes.go_on', min(after.values()) >= 2 if self.free > 1 else sum(after.values()) >= max(2, sum(before.values()) / 2),
                    before=before, after=after)
         self.unrelated([f])

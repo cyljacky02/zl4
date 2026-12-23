@@ -1046,6 +1046,7 @@ def case_health_delay(r):
     down_after = time.monotonic() - pub
     # The check that failed began health_timeout (1.5 s) before it settled:
     # seen DOWN less than 1.5 s after the update was sent, it left before it.
+    r.check('health_delay.s1_marked_down', i_down >= 0)
     r.check('health_delay.old_check_settled_after_publication', 0 <= i_pub < i_down and down_after < 1.45,
             i_pub=i_pub, i_down=i_down, down_after_s=round(down_after, 2))
     r.new_keys('health_delay.s1_down', 's2', 'b2', n=4)
@@ -1215,6 +1216,7 @@ def case_client_bounded(r):
         got = (res.returncode, res.stderr.decode(errors='replace')[-300:])
     except sp.TimeoutExpired:
         got = ('timeout', '')
+    r.check('client_bounded.queue_full_exit_2', got[0] == 2, got=got)
     r.check('client_bounded.queue_full_exit_2_promptly', got[0] == 2 and time.monotonic() - t0 < 5, got=got,
             took_s=round(time.monotonic() - t0, 2))
 
@@ -2552,6 +2554,7 @@ def case_rollback_late(r):
     i_pub = text.find('policy update: applied generation=3')
     i_down = text.find(f'backend {H}:{S2} is DOWN')
     down_after = time.monotonic() - pub
+    r.check('late_check.s2_marked_down', i_down >= 0)
     r.check('late_check.settled_after_rollback', 0 <= i_pub < i_down and down_after < 1.45, i_pub=i_pub, i_down=i_down, down_after_s=round(down_after, 2))
     r.new_keys('late_check.s2_down', 's1', 'b1', n=4)
     r.check('late_check.s1_never_down', f'backend {H}:{S1} is DOWN' not in px.text())
@@ -3088,6 +3091,8 @@ class Together:
         self.px = Proxy(r.binary, r.d, conf(r.sock, a=True, **self.kw), 'successor')  # at once: what is judged below can wait
         self.serve()
         self.check('shutdown.clean_exit', rc == 0, rc=rc)
+        # Each says it once; that both did within a second is asked above.
+        self.check('shutdown.both_listeners_withdrawn', old.text()[mark:].count('listeners withdrawn') >= 2)
         self.bound('shutdown.exit_in_time', took, took <= 1.0 + 0.5)  # drain_timeout, and the forced close after it
         self.owed[1][0].settimeout(0.2)
         try:

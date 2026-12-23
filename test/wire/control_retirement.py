@@ -472,6 +472,13 @@ def tcp_replacement_accepts(port, host='127.0.0.1'):
         lst.close()
 
 
+def wrong_echo(row, echoes):
+    """An answer came, and it is not the one owed: a violation, not a setup
+    that was missed."""
+    row.update(end='violation', ok=False, checks=echoes)
+    return row
+
+
 def run_case(binary, case, round_no):
     udp, sq, mode, traffic, expect = CASES[case]
     tick_ms, drain_ms, phase_s, client_closes = HELD.get(case, (20, 300, None, False))
@@ -479,6 +486,7 @@ def run_case(binary, case, round_no):
         tick_ms, drain_ms, phase_s = LONG_TICK[case]
     bound_s = HELD_BOUND_S if case in HELD else BOUND_S
     ports = {UDP_BASE + i for i in range(udp)}
+    echoes = {}
     row = {'case': case, 'round': round_no, 'udp_listeners': udp, 'sq_entries': sq, 'mode': mode}
     if case in HELD:
         row.update(tick_ms=tick_ms, drain_timeout_ms=drain_ms, term_phase_s=phase_s, client_closes_first=client_closes)
@@ -522,9 +530,9 @@ def run_case(binary, case, round_no):
                 backend.sendto(b'189-pong:' + data, src)
                 reply, via = client.recvfrom(2048)
                 row['echo_ok'] = reply == b'189-pong:189-ping' and via == ('127.0.0.1', UDP_BASE)
+                echoes['before.udp_echo_exact_and_from_the_listener'] = row['echo_ok']
                 if not row['echo_ok']:
-                    row['precondition'] = 'echo through proxy failed'
-                    return row
+                    return wrong_echo(row, echoes)
             if case in HELD:
                 # A real relay: client -> zl4 -> backend, proven by an exact
                 # echo, then left idle (or closed by the client) at the stop.
@@ -538,9 +546,9 @@ def run_case(binary, case, round_no):
                 got = backend_tcp.recv(64)
                 backend_tcp.sendall(b'189-held-ack:' + got)
                 row['relay_echo_ok'] = client_tcp.recv(64) == b'189-held-ack:189-held'
+                echoes['before.tcp_echo_exact'] = row['relay_echo_ok']
                 if not row['relay_echo_ok']:
-                    row['precondition'] = 'TCP relay echo failed'
-                    return row
+                    return wrong_echo(row, echoes)
                 if client_closes:
                     # Both ways, as #184's driver did: the client half-closes,
                     # the backend sees it and closes, the client sees that.
@@ -649,8 +657,6 @@ def run_case(binary, case, round_no):
                 'starve': t['none_taken'] == t['submitting'] > 0}[t['mode']]
         if t['error'] or not seen:
             row['precondition'] = f"the kernel's answers during the stop are not {t['mode']!r}: {t}"
-    if 'precondition' in row:
-        return row
     # What `clean` and the fail-stop each require, one named part at a time.
     clean_parts = dict(exit_0=row['exit'] == 0, no_socket_left=row['sockets_left_at_exit'] == 0,
                        replacement_binds=row['replacement_bind_refused'] == 0,
@@ -673,12 +679,16 @@ def run_case(binary, case, round_no):
                           failed_after_serving=bool(row['log_failed_after_serving']),
                           not_refused_before_serving=not row['log_refused_before_serving'])
     clean, failstop = all(clean_parts.values()), all(failstop_parts.values())
+    if 'precondition' in row:
+        # Not the end this case asks for, and an end all the same.
+        row['checks'] = echoes | {'end in clean_or_failstop': dict(ok=clean or failstop, clean=clean_parts, failstop=failstop_parts)}
+        return row
     row['end'] = 'clean' if clean else 'failstop' if failstop else 'violation'
     row['ok'] = row['end'] in expect.split('_or_')
     # The checks this row verified: each part of the one expected end, or,
     # where either end is allowed, the end reached with both sets of parts.
     if expect in ('clean', 'failstop'):
-        row['checks'] = {f'{expect}.{k}': v for k, v in (clean_parts if expect == 'clean' else failstop_parts).items()}
+        row['checks'] = echoes | {f'{expect}.{k}': v for k, v in (clean_parts if expect == 'clean' else failstop_parts).items()}
     else:
         row['checks'] = {f'end in {expect}': dict(ok=row['ok'], end=row['end'], clean=clean_parts, failstop=failstop_parts)}
     return row

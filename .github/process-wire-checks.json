@@ -588,6 +588,7 @@
      "all_reached_A",
      "check_ok",
      "deadline_window",
+     "no_earlier_than_its_deadline",
      "precondition_silent"
     ]
    },
@@ -893,6 +894,7 @@
      "ports_free_after",
      "probes_each_6_to_14",
      "serves",
+     "stop_status_0",
      "stop_within_4_5s"
     ]
    },
@@ -1200,6 +1202,7 @@
     "cases": "silent_stop",
     "checks": [
      "control_serves",
+     "control_stop_status_0",
      "control_stop_within_1s",
      "scrape_answered_meanwhile",
      "serves",
@@ -1435,6 +1438,7 @@
     "cases": "forced_close",
     "checks": [
      "-t states the drain and the stop deadline",
+     "both peers see the end of the relay, and not before drain_timeout",
      "both peers see the relay end at drain_timeout, not before",
      "no cut was reported",
      "settled before main would have cut it",
@@ -1493,6 +1497,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1510,6 +1515,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1527,6 +1533,7 @@
      "a kill leaves the policy socket path",
      "a path left by a kill still refuses the start as before",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1543,6 +1550,7 @@
      "ended at its deadline",
      "it is PID 1",
      "it serves on after a SIGALRM",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1556,6 +1564,7 @@
      "-t states the drain and the stop deadline",
      "ended at its deadline",
      "no cut was reported",
+     "not cut before its deadline",
      "settled before main would have cut it",
      "status",
      "the cut has a receipt exactly when main made it",
@@ -1573,6 +1582,7 @@
      "-t states the drain and the stop deadline",
      "ended at its deadline",
      "no drain began",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1603,6 +1613,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1619,6 +1630,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "nothing was served, and the receipt says so",
      "status",
      "the cut has a receipt exactly when main made it",
@@ -1636,6 +1648,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the cut has a receipt exactly when main made it",
      "the first successor launched serves TCP and UDP",
@@ -1713,6 +1726,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the borrowed listener still accepts for its holder",
      "the cut has a receipt exactly when main made it",
@@ -1728,6 +1742,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "ended at its deadline",
+     "not cut before its deadline",
      "status",
      "the policy socket path is removed"
     ]
@@ -1781,6 +1796,7 @@
     "checks": [
      "-t states the drain and the stop deadline",
      "after start_wait and not much later",
+     "not before start_wait",
      "one line says why",
      "refused as still bound"
     ]
@@ -1809,7 +1825,8 @@
      "settled before main would have cut it",
      "status",
      "the policy socket path is removed",
-     "the process ended by itself"
+     "the process ended by itself",
+     "the stop ends it"
     ]
    },
    {
@@ -2265,6 +2282,7 @@
      "health_delay.old_check_settled_after_publication",
      "health_delay.s1_down.new_tcp_keys",
      "health_delay.s1_down.new_udp_keys",
+     "health_delay.s1_marked_down",
      "health_delay.s1_up.new_tcp_keys",
      "health_delay.s1_up.new_udp_keys",
      "health_delay.s1_up_again",
@@ -2330,6 +2348,7 @@
     "cases": "client_bounded",
     "checks": [
      "client_bounded.no_answer_or_foreign_answer_exit_2",
+     "client_bounded.queue_full_exit_2",
      "client_bounded.queue_full_exit_2_promptly"
     ]
    },
@@ -2493,6 +2512,7 @@
      "late_check.s1_never_down",
      "late_check.s2_down.new_tcp_keys",
      "late_check.s2_down.new_udp_keys",
+     "late_check.s2_marked_down",
      "late_check.s2_up_again",
      "late_check.settled_after_rollback",
      "metrics.final",
@@ -2681,6 +2701,7 @@
      "isolation.within_its_budget",
      "movement.after_the_limit",
      "movement.under_the_limit",
+     "shutdown.both_listeners_withdrawn",
      "shutdown.clean_exit",
      "shutdown.exit_in_time",
      "shutdown.listeners_withdrawn",
@@ -2740,6 +2761,7 @@
      "isolation.within_its_budget",
      "movement.after_the_limit",
      "movement.under_the_limit",
+     "shutdown.both_listeners_withdrawn",
      "shutdown.clean_exit",
      "shutdown.listeners_withdrawn",
      "shutdown.pending_work_settled_and_counted",
@@ -3293,7 +3315,9 @@
      "settled B: result fail, transport tcp, its target, fresh, issued",
      "settled C: result pass, transport tcp, its target, fresh, issued",
      "stale: A (still issued) is never stale in the same scrapes",
+     "stale: A is called stale exactly when its age is past the bound",
      "stale: C (not issued) is stale past 600 ms and not before, by the age and by C's last receipt",
+     "stale: C is called stale exactly when its age is past the bound, and its age is the backend's",
      "unissuable: A fresh pass, B fail and still DOWN (no false UP)",
      "unissuable: A kept being probed (peer witness)",
      "unissuable: C age not reset, stale past the bound",
@@ -3326,7 +3350,9 @@
      "series: exactly the documented set for 2 configured servers, before the outcomes change",
      "settled A: result pass, transport tcp, its target, fresh, issued",
      "settled B: result fail, transport tcp, its target, fresh, issued",
+     "stale: the log says A went stale once, and past the bound",
      "stale: the log says A went stale once, just past the bound",
+     "stale: the log says B went stale once, and past the bound",
      "stale: the log says B went stale once, just past the bound"
     ]
    },
@@ -3348,8 +3374,12 @@
      "settled A: result pass, transport tcp, its target, fresh, issued",
      "settled B: result fail, transport tcp, its target, fresh, issued",
      "stale: A (not issued) is stale past 600 ms and not before",
+     "stale: A is called stale exactly when its age is past the bound, and its age is the backend's",
      "stale: B (not issued) is stale past 600 ms and not before",
+     "stale: B is called stale exactly when its age is past the bound, and its age is the backend's",
+     "stale: the log says A went stale once, and past the bound",
      "stale: the log says A went stale once, just past the bound",
+     "stale: the log says B went stale once, and past the bound",
      "stale: the log says B went stale once, just past the bound"
     ]
    },
@@ -3378,6 +3408,7 @@
     "checks": [
      "kernel witness: at least one SYN per silent backend dropped (320)",
      "log: no responsive backend logged DOWN",
+     "metrics: both listeners report their longest turn wait",
      "metrics: no silent backend has a pass",
      "metrics: responsive backends only pass, and at least the probes their peers saw",
      "metrics: the busy listener reports its longest turn wait, within the bound",
@@ -3387,6 +3418,7 @@
      "quiet listener: probed on its 200 ms cadence while the busy one waits on 700 ms timeouts",
      "release: a settled probe is closed at once (peer-observed hold <= 100 ms)",
      "sweeps: no responsive busy backend waits more than interval + bound (2600 ms) for a probe",
+     "turns: every responsive backend is probed, the quiet listener's too (peer witness)",
      "turns: every responsive backend past position 256 probed at least twice",
      "turns: every responsive busy backend probed within the declared bound (1450 ms)",
      "turns: every silent busy backend probed within the declared bound (1450 ms) and on every sweep (its own dropped SYNs)",
@@ -3405,6 +3437,7 @@
      "precondition: all 3 silent backends drop the SYN",
      "precondition: one descriptor free for probes (sampled table never above persistent + 1)",
      "proxy exited 0 on SIGTERM",
+     "rotation: every backend is probed during scarcity (its own witness)",
      "rotation: every responsive backend probed during scarcity (peer witness), whatever its position",
      "rotation: no responsive backend waits more than 1.2 s for a probe",
      "rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)"
@@ -3495,14 +3528,17 @@
      "established: a data flow before the pressure gets its exact echo",
      "healthy: A up with a fresh pass",
      "healthy: B up with a fresh pass",
+     "outage: A is checked during it (peer witness)",
      "outage: A kept its checks during it (peer witness)",
      "outage: A up, fresh",
      "outage: B DOWN within fall x interval + timeout + slack, a fresh fail",
+     "outage: B is DOWN by a fresh fail",
      "precondition: B is silent (an unanswered SYN)",
      "precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held",
      "proxy exited 0 on SIGTERM",
      "reconcile: granted - returned == in use <= acquired; granted covers every peer-witnessed check",
      "recovery: B UP after 2 answered checks under the pressure (peer witness)",
+     "recovery: B is UP by 2 answered checks, no fewer (peer witness)",
      "recovery: pressure still held",
      "released: A up with a fresh pass",
      "released: B up with a fresh pass",
@@ -3511,6 +3547,7 @@
      "released: zl4 counted the refused data flows as descriptor refusals",
      "saturated: both fresh passes, nothing unissued in the window",
      "saturated: each peer accepted at least 6 checks in 2 s (peer witness)",
+     "saturated: each peer is checked (peer witness)",
      "saturated: established flow still exact",
      "saturated: no check refused for a descriptor or port in the log",
      "saturated: no peer waited more than two intervals for a check (peer witness)",
@@ -3545,6 +3582,7 @@
     "checks": [
      "partial (OS): zl4 holds the returned port itself",
      "partial: both peers received checks through the one slot (peer witness)",
+     "partial: each peer is checked through the one slot (peer witness)",
      "partial: one slot acquired, the other still unavailable",
      "precondition: every automatic TCP port held before the start",
      "proxy exited 0 on SIGTERM",
@@ -3567,6 +3605,7 @@
      "62101 at least 7, no gap over 240ms",
      "62102 at least 7, no gap over 240ms",
      "62103 at least 7, no gap over 240ms",
+     "each funded peer is checked under the pressure",
      "shared one held port",
      "slot ledger",
      "stop",
@@ -3579,6 +3618,7 @@
      "62101 at least 7, no gap over 240ms",
      "62102 at least 7, no gap over 240ms",
      "62103 at least 7, no gap over 240ms",
+     "each funded peer is checked under the pressure",
      "shared one held port",
      "slot ledger",
      "stop",
@@ -3624,6 +3664,7 @@
     "checks": [
      "later scrape answered",
      "no accept spin: process CPU under 0.1 s in 1 s of EMFILE",
+     "queued scrape answered",
      "queued scrape answered within 1 s of release",
      "stats answers before pressure",
      "stop"
@@ -3632,8 +3673,21 @@
   ],
   "control_retirement": [
    {
-    "cases": "idle traffic window delay window_long short short_control",
+    "cases": "idle window delay window_long short short_control",
     "checks": [
+     "clean.exit_0",
+     "clean.no_fail_stop_named",
+     "clean.no_socket_left",
+     "clean.not_failed_after_serving",
+     "clean.one_serving_receipt",
+     "clean.replacement_binds",
+     "clean.tcp_replacement_binds"
+    ]
+   },
+   {
+    "cases": "traffic",
+    "checks": [
+     "before.udp_echo_exact_and_from_the_listener",
      "clean.exit_0",
      "clean.no_fail_stop_named",
      "clean.no_socket_left",
@@ -3663,6 +3717,7 @@
    {
     "cases": "held held_early held_closed",
     "checks": [
+     "before.tcp_echo_exact",
      "clean.exit_0",
      "clean.no_fail_stop_named",
      "clean.no_socket_left",
@@ -3703,9 +3758,11 @@
    {
     "cases": "held_small held_actual split_actual",
     "checks": [
+     "a new flow opens once ports return",
      "each offered datagram is one opened flow or one refusal, for want of a port that has rested",
      "each refusal is counted once everywhere it is counted",
      "every echo is exact and none is lost",
+     "every flow opened on a returned port reached the backend",
      "its drain ends within the bound, offers or not",
      "no refusal is the backend's",
      "no stale completion, no full ring",
@@ -3737,9 +3794,12 @@
    {
     "cases": "workers2_actual",
     "checks": [
+     "a new flow opens once ports return",
      "each offered datagram is one opened flow or one refusal, for want of a port that has rested",
      "each refusal is counted once everywhere it is counted",
      "every echo is exact and none is lost",
+     "every established flow goes on",
+     "every flow opened on a returned port reached the backend",
      "its drain ends within the bound, offers or not",
      "no established flow is left behind",
      "no refusal is the backend's",
@@ -3763,6 +3823,7 @@
      "its drain ends within the bound, offers or not",
      "no refusal is the backend's",
      "no stale completion, no full ring",
+     "some flow opens at every rate while ports return",
      "the backend received exactly the opened flows",
      "the established TCP relay keeps its share",
      "the established UDP flow keeps its share",
@@ -3782,6 +3843,7 @@
      "new flows alone, fewer than the ports left, are all opened",
      "no refusal is the backend's",
      "no stale completion, no full ring",
+     "some flow opens at every rate while ports return",
      "the backend received exactly the opened flows",
      "the established TCP relay keeps its share",
      "the established UDP flow keeps its share",
@@ -3805,6 +3867,7 @@
    {
     "cases": "tcp_held_actual",
     "checks": [
+     "a connection reaches the backend once ports return",
      "connections reach the backend again once ports return",
      "every echo is exact and none is lost",
      "its drain ends within the bound, offers or not",
@@ -3818,6 +3881,7 @@
    {
     "cases": "tcp_conns_actual",
     "checks": [
+     "a connection reaches the backend once ports return",
      "connections reach the backend again once ports return",
      "every echo is exact and none is lost",
      "its drain ends within the bound, offers or not",
@@ -3946,6 +4010,7 @@
     "checks": [
      "and on those only after the distance",
      "on no port the run before used too recently",
+     "the successor serves every new client, each its own reply once",
      "the successor serves new clients at once",
      "zl4 stops cleanly"
     ]
@@ -3956,6 +4021,7 @@
      "and on those only after the distance",
      "both runs have the table",
      "on no port the run before used too recently",
+     "the other run serves every new client, each its own reply once",
      "the other run serves new clients at once",
      "zl4 stops cleanly"
     ]
@@ -4013,6 +4079,7 @@
     "cases": "udp_local_refusals",
     "checks": [
      "active checks kept reaching both backends",
+     "active checks reach both backends",
      "control: an empty datagram is relayed both ways",
      "control: exact exchanges on both backends",
      "control: oversized dropped whole, counted once, not a flow refusal",
@@ -5377,9 +5444,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5398,9 +5467,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5416,6 +5487,7 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "udp_dropped_is_shed",
@@ -5436,6 +5508,7 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "udp_dropped_is_shed",
@@ -5456,9 +5529,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5519,7 +5594,9 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed"
     ]
    },
@@ -5555,9 +5632,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5586,9 +5665,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5609,9 +5690,11 @@
      "proxy_exit_0",
      "quiescent_after_relief",
      "quiet_whole_before_relief",
+     "quiet_whole_in_the_end",
      "rejections_reconcile_shed",
      "shed_counted",
      "tcp_done_before_relief",
+     "tcp_exact_in_the_end",
      "udp_dropped_is_shed",
      "window_held_within_budget"
     ]
@@ -5657,6 +5740,7 @@
      "busy_loss_all_named",
      "busy_service_back",
      "busy_whole_and_once",
+     "cell_within_its_cap",
      "config_accepted",
      "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
@@ -5697,6 +5781,7 @@
      "busy_loss_all_named",
      "busy_service_back",
      "busy_whole_and_once",
+     "cell_within_its_cap",
      "config_accepted",
      "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
@@ -5729,6 +5814,7 @@
      "busy_loss_all_named",
      "busy_service_back",
      "busy_whole_and_once",
+     "cell_within_its_cap",
      "config_accepted",
      "every_busy_flow_exchanges",
      "io_errors_are_failed_sends",
@@ -5991,6 +6077,7 @@
      "strand.B1_served_within_bound",
      "strand.B2_served_within_bound",
      "strand.all_arrive_after_relief",
+     "strand.connections_all_served",
      "strand.connections_served_within_bound",
      "strand.no_request_sent_again",
      "strand.refusal_does_not_spin",
@@ -6003,11 +6090,14 @@
      "no_unexpected_counters",
      "outlast.counted_apart",
      "outlast.download_exact_to_its_end",
+     "outlast.idle_tcp_ends_no_earlier",
      "outlast.idle_tcp_ends_on_time",
+     "outlast.idle_udp_ends_no_earlier",
      "outlast.idle_udp_ends_on_time",
      "outlast.reply_delivered",
      "outlast.request_on_its_own_flow",
      "outlast.upload_exact_to_its_end",
+     "outlast.waiters_idle_out_no_earlier",
      "outlast.waiters_idle_out_on_time_afterwards"
     ]
    },
@@ -6017,7 +6107,9 @@
      "no_unexpected_counters",
      "outlast.counted_apart",
      "outlast.download_exact_to_its_end",
+     "outlast.idle_tcp_ends_no_earlier",
      "outlast.idle_tcp_ends_on_time",
+     "outlast.idle_udp_ends_no_earlier",
      "outlast.idle_udp_ends_on_time",
      "outlast.reply_delivered",
      "outlast.request_on_its_own_flow",
@@ -6031,6 +6123,7 @@
      "stuck.buffers_back",
      "stuck.client_sees_a_reset",
      "stuck.counted_apart",
+     "stuck.ends_no_earlier",
      "stuck.ends_on_time",
      "stuck.request_served_after",
      "stuck.server_sees_a_reset"
@@ -6535,6 +6628,7 @@
      "outage.silence_moves_nothing",
      "probes.go_on",
      "probes.no_gap_unaccounted",
+     "probes.none_stops",
      "probes.old_result_said_stale",
      "probes.ports_left_as_before",
      "retired.old_socket_gone_one_held_anew",

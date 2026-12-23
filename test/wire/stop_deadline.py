@@ -585,6 +585,7 @@ class Round:
             self.check('no cut was reported', words not in text)
         else:
             lo = early if how == 'cut' else self.stop_ms
+            self.check('not cut before its deadline', took is not None and took >= lo - 5, dict(ms=took, deadline=lo))
             self.check('ended at its deadline', took is not None and lo - 5 <= took <= lo + SLACK_MS, dict(ms=took, deadline=lo))
             self.check('the cut has a receipt exactly when main made it', text.count(words) == (1 if how == 'cut' else 0), text.count(words))
         if how == 'cut':
@@ -809,6 +810,8 @@ def forced_close(r):
     for e in ends:
         e.join(5)
     at = [(e.how, ms(r.t0, e.at)) for e in ends]
+    r.check('both peers see the end of the relay, and not before drain_timeout',
+            all(h in ('eof', 'reset') and t >= r.drain_ms - 5 for h, t in at), at)
     r.check('both peers see the relay end at drain_timeout, not before',
             all(h in ('eof', 'reset') and r.drain_ms - 5 <= t <= r.drain_ms + SLACK_MS for h, t in at), at)
     n = [int(m) for m in re.findall(r'drain deadline reached, closing (\d+) connections', z.text())]
@@ -1288,6 +1291,7 @@ def cut_with_stalled_log(r):
     took = ms(r.t0, z.t_exit) if st is not None else None
     r.seen.update(status=st, stop_to_exit_ms=took)
     r.check('status', st == CUT_STATUS, st)
+    r.check('not cut before its deadline', took is not None and took >= r.stop_ms - LEAD_MS - 5, took)
     r.check('ended at its deadline', took is not None and r.stop_ms - LEAD_MS - 5 <= took <= r.stop_ms - LEAD_MS + SLACK_MS, took)
     r.check('the policy socket path is removed', path_state(r.policy) == 'absent', path_state(r.policy))
     os.close(rd)
@@ -1393,6 +1397,7 @@ def foreign(r, wait, leaves_after=None):
     want = 1000 if wait is None else wait
     r.seen.update(status=st, refused_after_ms=took)
     r.check('refused as still bound', st == 1 and 'fatal: EndpointStillBound' in z.text(), (st, z.text()[-200:]))
+    r.check('not before start_wait', took is not None and took >= want - 10, took)
     r.check('after start_wait and not much later', took is not None and want - 10 <= took <= want + 400, took)
     r.check('one line says why', z.text().count('a socket is still bound to it') == 1)
 
@@ -1427,6 +1432,7 @@ def stop_while_waiting(r):
     r.check('it is waiting', z.t_exit is None)
     r.term(z)
     st = z.wait(2)
+    r.check('the stop ends it', st == f'signal {int(signal.SIGTERM)}', st)
     r.check('it ends at once', st == f'signal {int(signal.SIGTERM)}' and ms(r.t0, z.t_exit) < 100, st)
     s.close()
     y = r.start(tag='next')

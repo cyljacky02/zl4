@@ -321,8 +321,17 @@ def stale_logged_at_bound(k):
     than the checker's next looks (two ticks and the clock's coarseness)."""
     stale = lines(rf'backend {addr(k)} health evidence is stale')
     ages = [int(x) for x in re.findall(r'(\d+) ms ago', ''.join(stale))]
+    check(f'stale: the log says {k} went stale once, and past the bound',
+          len(stale) == 1 and len(ages) == 1 and ages[0] > BOUND, stale)
     return check(f'stale: the log says {k} went stale once, just past the bound',
                  len(stale) == 1 and len(ages) == 1 and BOUND < ages[0] <= BOUND + 2 * TICK + 20, stale)
+
+
+def named_stale(k, problems):
+    """Of `hj.stale_problems`, all but whether a scrape came near enough to the
+    bound: that is this driver's pace, and says nothing of zl4."""
+    wrong = [p for p in problems if not p.startswith('no sample within')]
+    return check(f'stale: {k} is called stale exactly when its age is past the bound, and its age is the backend\'s', not wrong, wrong)
 
 
 def evidence_of(series, k):
@@ -633,9 +642,12 @@ def scenario_evidence():
     check('unissuable: DOWN, silent B stays DOWN in every scrape, its turns all unknown: no pass, no new fail',
           not b_problems and eb.get('stale') == 1, b_problems or {'samples': len(b_ups), 'before': b_before, 'after': eb})
     c_problems = hj.stale_problems(sample.ages('C'), BOUND, [t for t, _ in C.probes])
+    named_stale('C', c_problems)
     check(f'stale: C (not issued) is stale past {BOUND} ms and not before, by the age and by C\'s last receipt',
           not c_problems, c_problems or sample.near('C'))
     a_problems = hj.never_stale_problems(sample.ages('A'), BOUND)
+    wrong = [(a, s) for _, _, a, s in sample.ages('A') if s != int(a > BOUND)]
+    check('stale: A is called stale exactly when its age is past the bound', not wrong, wrong[:4])
     check('stale: A (still issued) is never stale in the same scrapes', not a_problems,
           a_problems or {'samples': sample.n, 'max_age_ms': max(a for _, _, a, _ in sample.ages('A'))})
     series_check('while B and C cannot be checked', m1)
@@ -806,6 +818,7 @@ def scenario_sendres(inj):
           and eb.get('stale') == 1, eb)
     for k, receipts in (('A', [t for t, _ in A.probes]), ('B', None)):
         problems = hj.stale_problems(sample.ages(k), BOUND, receipts)
+        named_stale(k, problems)
         check(f'stale: {k} (not issued) is stale past {BOUND} ms and not before', not problems, problems or sample.near(k))
         stale_logged_at_bound(k)
     check('sendres: B DOWN in every scrape', sample.rows['B'] and all(u == 0 for *_, u in sample.rows['B']), sample.n)

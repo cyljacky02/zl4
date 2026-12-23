@@ -416,6 +416,8 @@ def scenario_many():
     check('turns: the 257th backend probed (peer witness), first probe ms after start',
           bool(p256.probes) and first[256] - t0 <= bound / 1000 + slack,
           round((first[256] - t0) * 1000) if p256.probes else None)
+    never = [i for i, p in resp if not p.probes] + ['quiet'] * (not q.probes)
+    check('turns: every responsive backend is probed, the quiet listener\'s too (peer witness)', not never, never)
     beyond = [i for i, _ in resp if i >= SLOTS]
     check('turns: every responsive backend past position 256 probed at least twice',
           all(len(peers[i].probes) >= 2 for i in beyond), {i: len(peers[i].probes) for i in beyond})
@@ -459,9 +461,10 @@ def scenario_many():
     silent_res = [series(m, 'zl4_health_checks', BUSY, i, outcome='pass') for i, k in enumerate(kinds) if k == 'S']
     check('metrics: no silent backend has a pass', all(v == 0 for v in silent_res), sorted(set(map(str, silent_res))))
     wait_max = series(m, 'zl4_health_turn_wait_max_ms', BUSY)
+    qwait = series(m, 'zl4_health_turn_wait_max_ms', QUIET)
+    check('metrics: both listeners report their longest turn wait', wait_max is not None and qwait is not None, [wait_max, qwait])
     check(f'metrics: the busy listener reports its longest turn wait, within the bound',
           wait_max is not None and wait_max <= bound, wait_max)
-    qwait = series(m, 'zl4_health_turn_wait_max_ms', QUIET)
     check('metrics: the quiet listener waited at most one tick for a turn', qwait is not None and qwait <= TICK + 20, qwait)
     check('log: no responsive backend logged DOWN',
           not any(lines(rf'backend {ADDR}:{p.port} is DOWN') for _, p in resp) and
@@ -535,6 +538,8 @@ def scenario_scarce():
           nfd_max[0] == len(fds) + 1, {'limit': lim, 'persistent': len(fds), 'max_seen': nfd_max[0]})
     resp = {i: p for i, p in enumerate(peers) if isinstance(p, Responsive)}
     got = {i: len(p.probes) - base[i] for i, p in resp.items()}
+    never = [i for i, v in got.items() if v < 1] + [i for i, p in silent.items() if not any(ts <= t <= te for t in p.turns)]
+    check('rotation: every backend is probed during scarcity (its own witness)', not never, never)
     check('rotation: every responsive backend probed during scarcity (peer witness), whatever its position',
           all(v >= 3 for v in got.values()), got)
     worst = {i: round(gaps([a for a, _ in p.probes], ts, te) * 1000) for i, p in resp.items()}

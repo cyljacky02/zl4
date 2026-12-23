@@ -829,6 +829,7 @@ def run(lab, plan, p, row, broken, scratch):
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')
             row['cell'] = dict(cap=CAP, buffers_peak=own, pending_peak=val(m1, 'zl4_cell_pending_peak', cell='bulk'))
+            rule('cell_within_its_cap', own is not None and own <= CAP, f'{own} buffers held at most, cap {CAP}')
             valid('cell_at_its_cap', own == CAP and shed, f'{row["cell"]}, shed {shed}')
             rule('positive_credit_throughout', peak < plan.count, f'{peak} of {plan.count} buffers held')
             # A flow that ends has nowhere to send a reply that comes just then.

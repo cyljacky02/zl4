@@ -381,6 +381,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
                 check('reconcile: source_unavailable agrees with its reason series (#168)',
                       d['udp_source_unavailable'] == d['refused.source'] == 0, delta=d)
                 result['health_accepts'] = [h.accepted for h in health]
+                check('active checks reach both backends', all(result['health_accepts']), accepts=result['health_accepts'])
                 check('active checks kept reaching both backends', all(a >= 2 for a in result['health_accepts']),
                       accepts=result['health_accepts'])
                 result['before_stop'] = scrape()

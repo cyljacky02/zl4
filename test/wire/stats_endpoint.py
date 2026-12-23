@@ -357,7 +357,7 @@ def case_silent_stop(root):
     control = silent_run(root, 'silent_stop-control', silent=False)
     silent = silent_run(root, 'silent_stop', silent=True)
     checks = dict(control_serves=control['serving'] and control['before'] == 200,
-                  control_stop_within_1s=control['rc'] == 0 and control['stop_seconds'] <= 1.0,
+                  control_stop_status_0=control['rc'] == 0, control_stop_within_1s=control['rc'] == 0 and control['stop_seconds'] <= 1.0,
                   serves=silent['serving'] and silent['before'] == 200,
                   silent_client_accepted=silent.get('silent_accepted') is True,
                   scrape_answered_meanwhile=silent.get('scrape_meanwhile') == 200,
