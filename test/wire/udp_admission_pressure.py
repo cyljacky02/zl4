@@ -90,7 +90,8 @@ DRAIN_MS, STOP_SLACK_MS = 1000, 1000  # drain_timeout, and half the workers' gra
 RATES = (400, 1600, 6400)
 # Flows offered alone, and the CPU time each may take of the worker. It was
 # 0.50 to 1.48 ms where the kernel searched for each, and is 0.08 to 0.19 (#171;
-# arm64, Linux 6.12.115 and 6.18.68, ten times each).
+# arm64, Linux 6.12.115 and 6.18.68, ten times each), on x86_64 in CI up to
+# 0.32. Asked three times, and the least is judged.
 ALONE, ALONE_MS = 250, 0.35
 STEP_S = 2.0
 BACKLOG_S = 30  # for a worker that is behind to come to the last flow offered
@@ -532,14 +533,17 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                 require(full(ST if tcp else DG, B_NEW_TCP if tcp else B_NEW_UDP), 'no automatic port is left')
 
             if case == 'churn_block_actual':
-                s0, d0, c0 = settled(60), udp_drops(NEW_UDP[1]), thread_ns(z.pid)
-                o = ask(peers['offer'], 'udp', 'alone0', RATES[0], ALONE / RATES[0], NEW_UDP)
-                opened = settled(BACKLOG_S, o['offered'], (s0, d0))['udp_sessions_opened'] - s0['udp_sessions_opened']
-                each = max(v - c0.get(t, 0) for t, v in thread_ns(z.pid).items()) / 1e6 / max(1, opened)
-                check('new flows alone, fewer than the ports left, are all opened', opened == ALONE, opened=opened, offered=o['offered'])
-                check('a new flow costs the worker no long search where the ports left are neighbours', each <= ALONE_MS,
-                      ms_each=round(each, 3), bound_ms=ALONE_MS)
-                time.sleep(1.3)  # its ports rest
+                opened, each = [], []
+                for n in range(3):
+                    s0, d0, c0 = settled(60), udp_drops(NEW_UDP[1]), thread_ns(z.pid)
+                    o = ask(peers['offer'], 'udp', f'alone{n}', RATES[0], ALONE / RATES[0], NEW_UDP)
+                    opened.append(settled(BACKLOG_S, o['offered'], (s0, d0))['udp_sessions_opened'] - s0['udp_sessions_opened'])
+                    each.append(round(max(v - c0.get(t, 0) for t, v in thread_ns(z.pid).items()) / 1e6 / max(1, opened[-1]), 3))
+                    time.sleep(1.3)  # its ports rest
+                check('new flows alone, fewer than the ports left, are all opened', opened == [ALONE] * 3, opened=opened)
+                # A stalled host adds to a time and takes nothing off it.
+                check('a new flow costs the worker no long search where the ports left are neighbours', min(each) <= ALONE_MS,
+                      ms_each=each, bound_ms=ALONE_MS)
             before = settled(60)
             steps, kind = [], 'tcp' if tcp else 'udp'
             rates = RATES if not tcp else (400, 1000, 3000) if half else (100, 400, 1600)
