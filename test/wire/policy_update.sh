@@ -35,7 +35,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--fields 'binary_version boot_id cleanup dir driver_nofile fault kernel logs machine netns
     observer_errors:empty role timed uid'
-  --details 'ack active adapter admitted after after_refusal after_retry alive answered args at
+  --details 'ack active adapter admitted after after_refusal after_retry alive answered args asked at
     bad:empty before connections count counts datagrams deltas down_after_s during err exchanges
     extra:empty first first_stop_rc got h1 h2 held_state i_down i_pub inside io_errors kinds log
     lost_sends max_gap_ms metrics missing:empty mode new_keys now on_tuple other_state out owed

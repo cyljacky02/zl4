@@ -132,6 +132,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire_verdict as wv  # noqa: E402  strict /metrics
@@ -161,6 +162,11 @@ def _observer_excepthook(args):
 
 
 threading.excepthook = _observer_excepthook
+
+
+# The most new connections or flows asked where one of several backends or
+# workers must take one. Each takes at least one in four on average.
+DRAWS = 60
 
 
 class Precondition(Exception):
@@ -2363,15 +2369,17 @@ def case_held_borrow(r):
                 and pm.get('zl4_policy_borrowers{generation="retiring"}') == 1, metrics=pm)
         # Serving while held: every request either answered at once, exactly
         # as A, or owed by the held worker.
-        now = []
+        now, newu = [], []
         for p in old.udp:
             pl = f'old_a-while_held-{p}'.encode()
             old.sent.append((p, pl))
             e = LEDGER.udp_send(old.udp[p], U, pl, want='b1', tuple_=old.first[p]['upstream'])
             now.append(('old_a', e, 'b1', LEDGER.udp_recv(old.udp[p], 0.4)))
-        for k in range(8):
-            e = LEDGER.udp_send(udp_client(0), U, f'while_held-newu-{k}'.encode(), want='b1')
-            now.append(('new_udp', e, 'b1', LEDGER.udp_recv(LEDGER.socks[e['port']], 0.4)))
+        # Eight new keys, and more until the worker that is not held has one.
+        while len(newu) < 8 or len(newu) < DRAWS and all(x[3] is None for x in newu):
+            e = LEDGER.udp_send(udp_client(0), U, f'while_held-newu-{len(newu)}'.encode(), want='b1')
+            newu.append(('new_udp', e, 'b1', LEDGER.udp_recv(LEDGER.socks[e['port']], 0.4)))
+        now += newu
         e = LEDGER.udp_send(r.wx, X, b'x-while_held', want='c1', tuple_=r.x_first['upstream'])
         now.append(('unrelated', e, 'c1', LEDGER.udp_recv(r.wx, 0.4)))
         answered = []
@@ -2405,7 +2413,7 @@ def case_held_borrow(r):
         r.check('held.other_worker_serves', all(a[-1] for a in answered) and all(t[1] for t in tcp_now)
                 and any(a[0] == 'old_a' for a in answered) and any(a[0] == 'new_udp' for a in answered),
                 worker_held=w, worker_serving=other, held_state=held_state, other_state=hold.state(other),
-                answered=answered, tcp=tcp_now, owed=len(pending))
+                answered=answered, asked=len(newu), tcp=tcp_now, owed=len(pending))
         r.check('held.worker_stayed_stopped', held_state == 't' and hold.stopped, state=held_state)
     finally:
         hold.release()
@@ -2766,8 +2774,15 @@ class Together:
         self.check(f'updates.{name}', u['rc'] == rc and says in u['out'], want=says, **u)
 
     def tcp_keys(self, name, port, want, n=6):
-        seen = [tcp_key(port, f'{name}-{i}'.encode()) for i in range(n)]
-        self.check(name, {t['backend'] for t in seen} == set(want) and all(t['echo_ok'] for t in seen), want=sorted(want), seen=seen)
+        """New connections, every one answered exactly and by one of `want`,
+        and each of `want` answers: `n` of them if it is one backend. Which of
+        several takes a connection is a draw, so then as many as it takes, up
+        to DRAWS."""
+        seen, took = [], set()
+        while len(seen) < n if len(want) == 1 else len(seen) < DRAWS and not want <= took:
+            seen.append(tcp_key(port, f'{name}-{len(seen)}'.encode()))
+            took.add(seen[-1]['backend'])
+        self.check(name, took == want and all(t['echo_ok'] for t in seen), want=sorted(want), asked=len(seen), seen=seen)
 
     # -- phases
 
@@ -2796,7 +2811,7 @@ class Together:
                 self.flows[a['backend']].append((s, a['upstream']))
         require(all(len(v) == 2 for v in self.flows.values()), f'two flows on each checked UDP backend: {self.flows}')
         self.web = LEDGER.tcp_open(WEB)
-        for k in range(8):
+        for k in range(DRAWS):
             if tcp_ask(self.web, b'web-admit-%d' % k)['backend'] == 'g1':
                 break
             self.web.close()
@@ -2960,7 +2975,7 @@ class Together:
         took = until(lambda: metrics().get(self.up[0]) == 1 and metrics().get(self.up[2]) == 1, 5)
         self.check('health.recovery_seen', took is not None, seen=series(metrics(), 'zl4_backend_'))
         self.bound('health.recovery_seen_in_time', took, took <= RECOVER_S)
-        self.tcp_keys('health.both_take_new_work', WEB, {'g1', 'g2'}, n=12)
+        self.tcp_keys('health.both_take_new_work', WEB, {'g1', 'g2'})
 
     def relieve(self):
         """The offers stop: nothing held or pending, the cell serves again,
@@ -3311,7 +3326,29 @@ def selftest():
            lambda: directions({k: v for k, v in full.items() if k not in ('zl4_connect_failed', 'zl4_udp_dropped')},
                               {k: v for k, v in after.items() if k not in ('zl4_connect_failed', 'zl4_udp_dropped')}))
     ledger_selftest(expect)
+    draws_selftest(expect)
     return 0 if all(results) else 1
+
+
+def draws_selftest(expect):
+    """`Together.tcp_keys` on planted answers: a backend that is only late in
+    the draw passes; one that takes nothing, a stranger and a wrong echo fail,
+    and the row says how many were asked."""
+    def ask(answers, want=('g1', 'g2'), n=12):
+        t, row, left = Together.__new__(Together), {}, iter(answers)
+        t.check = lambda name, ok, **seen: row.update(seen, ok=ok)
+        with mock.patch.object(sys.modules[__name__], 'tcp_key', lambda port, payload: dict(zip(('backend', 'echo_ok'), next(left)))):
+            t.tcp_keys('x', 0, set(want), n=n)
+        if not row['ok']:
+            raise MetricsEvidence(f"{len(row['seen'])} asked")
+        return row.get('asked')
+    g1, g2 = ('g1', True), ('g2', True)
+    expect('draws.second_backend_after_twenty', False, lambda: ask([g2] * 20 + [g1] + [g2] * 60))
+    expect('draws.one_backend_takes_nothing', True, lambda: ask([g2] * 61))
+    expect('draws.a_stranger_takes_one', True, lambda: ask([g2, ('x', True), g1] + [g2] * 60))
+    expect('draws.one_echo_is_wrong', True, lambda: ask([g2, ('g2', False), g1] + [g2] * 60))
+    expect('draws.one_wanted_is_asked_n_times', False, lambda: ask([g2] * 6, want=['g2'], n=6))
+    expect('draws.one_wanted_and_another_answers', True, lambda: ask([g2] * 5 + [g1], want=['g2'], n=6))
 
 
 def ledger_selftest(expect):
