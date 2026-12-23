@@ -20,7 +20,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 . "$here/wire_verdict.sh"
 # A passing row of this driver: every field beside `verdict`, `checks` and
 # `failed` that the row and a check may carry.
-wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version held_at buffers_held strays_sent
+wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version held_at buffers_held strays_sent backends
     request_after_strays_ms client_got client_got_again ledger asked requests_at_backend replies strays_at_client
     sessions flows unanswered refused listener_drops log tries'
   --details 'got again rejected ledger dropped strays other replies opened wrong unanswered exit')
@@ -29,7 +29,7 @@ lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 7 || exit 2
+  wire_cases "$driver" 8 || exit 2
 fi
 fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do

@@ -33,6 +33,11 @@ Run it through udp_early_datagram.sh: a fresh network namespace with only
   many         as submitted, a hundred of them: more than one receive takes
   dry          as submitted, with every relay buffer held, so that the flow's
                receive finds none and sees no datagram before the request
+  bound        where a search for a port took long, the next flow binds the
+               port behind the one it found before it connects (#171). strace,
+               under which every search takes long, holds the worker between
+               the two, while a third program sends to that port. For an IPv4
+               backend, an IPv6 one and an IPv4-mapped one
   at_once      no stray: new flows from a backend that answers at once, as
                many as the ports can carry with `udp_reuse_after` 1s, less a
                quarter. Not one reply may be taken for a stray.
@@ -56,12 +61,13 @@ import sys
 import tempfile
 import time
 
-CASES = ('stranger', 'connected', 'submitted', 'empty_first', 'many', 'dry', 'at_once')
+CASES = ('stranger', 'connected', 'submitted', 'empty_first', 'many', 'dry', 'bound', 'at_once')
 H = '127.0.0.1'
 VIP, STATS, BACK, HOLD_CLIENT = (H, 2801), (H, 2802), (H, 2803), (H, 2901)
 STRAYS = dict(connected=[b'stray0', b'', b'stray2'], submitted=[b'stray0', b'', b'stray2'],
               empty_first=[b'', b'stray1', b'stray2'], many=[b'stray%d' % i for i in range(100)],
               dry=[b'stray0', b'stray1', b'stray2'])
+BOUND = [((H, 2801), (H, 2803), [H]), ((H, 2811), ('::1', 2813), ['::1', H]), ((H, 2821), ('::ffff:127.0.0.1', 2823), [H])]
 HELD_MS = 250  # how long strace holds each traced call
 STRANGER_PORTS = 20
 now = time.monotonic
@@ -262,6 +268,57 @@ def held_case(a, row, check, pid_text):
         check('the buffers were all held: a receive found none', m['buf_exhausted'] > before['buf_exhausted'])
 
 
+def unconnected(port):
+    """How many sockets hold `port` and have no peer yet."""
+    rows = [ln.split() for f in ('udp', 'udp6') for ln in Path(f'/proc/net/{f}').read_text().splitlines()[1:]]
+    return sum(int(f[1].split(':')[1], 16) == port and int(f[2].split(':')[1], 16) == 0 for f in rows)
+
+
+def bound_case(a, row, check):
+    row['backends'] = []
+    for i, (vip, at, hosts) in enumerate(BOUND):
+        back = socket.socket(socket.AF_INET6 if ':' in at[0] else socket.AF_INET, socket.SOCK_DGRAM)
+        back.bind(at)
+        back.settimeout(5)
+        for n in range(5):
+            first = udp(2900 + 10 * i + n)
+            first.sendto(b'first', vip)
+            port = back.recvfrom(99)[1][1] + 1
+            c = udp(3000 + 10 * i + n, '127.0.0.2')
+            c.sendto(b'request', vip)
+            end = now() + HELD_MS / 2e3
+            while not (held := unconnected(port)) and now() < end:
+                pass
+            if held:
+                break
+            back.recvfrom(99)  # the port was another flow's, or the range's end
+        require(held == 1, f'the flow behind one on port {port - 1} to {at[0]} holds the next port, not yet connected')
+        for host in hosts:
+            with socket.socket(socket.AF_INET6 if ':' in host else socket.AF_INET, socket.SOCK_DGRAM) as s:
+                for d in (b'stray0', b'', b'stray2'):
+                    s.sendto(d, (host, port))
+        require(unconnected(port) == 1, 'it is not connected yet once the strays are sent')
+        d, up = back.recvfrom(99)
+        require(d == b'request' and up[1] == port, f'the request comes from the port the strays were sent to: {d!r} {up}')
+        back.sendto(b'reply', up)
+        got, again = drain(c, 1.5), []
+        if got != ['reply']:  # the flow was given up: a UDP client asks once more
+            c.sendto(b'again', vip)
+            back.sendto(b'reply2', back.recvfrom(99)[1])
+            again = drain(c, 3)
+        row['backends'].append(dict(backend=at[0], got=got, again=again))
+    m = settled(20)
+    acc = account(m)
+    row.update(ledger=acc)
+    seen = [(b['got'], b['again']) for b in row['backends']]
+    check('no datagram from before the request reaches the client', all(set(g + n) <= {'reply', 'reply2'} for g, n in seen), got=seen)
+    check('the client is served: its reply, or the next request\'s', all(g == ['reply'] or n == ['reply2'] for g, n in seen), got=seen)
+    check('what was dropped for it is counted as early', acc['rejected'].get('early', 0) >= len(BOUND) and
+          set(acc['rejected']) <= {'early', 'closing'}, rejected=acc['rejected'])
+    check('the ledger of received datagrams closes', acc['closes'], ledger=acc)
+    check('every rejection is in udp_dropped', m['udp_dropped'] == sum(acc['rejected'].values()), dropped=m['udp_dropped'])
+
+
 FLOODS = 5  # none got in on 1 run in 39 of the first 45 s
 
 
@@ -347,7 +404,8 @@ def at_once_case(a, row, check):
 
 
 def run(a, row, check):
-    strace = {'connected': ('connect', 'delay_exit')}.get(a.case, ('io_uring_enter', 'delay_enter')) if a.case in STRAYS else None
+    strace = {'connected': ('connect', 'delay_exit'), 'bound': ('bind', 'delay_exit')}.get(
+        a.case, ('io_uring_enter', 'delay_enter')) if a.case in STRAYS or a.case == 'bound' else None
     with tempfile.TemporaryDirectory(prefix='zl4-early-') as td:
         cfg, log = Path(td) / 'c', Path(td) / 'log'
         # Long enough that a reply held up on a busy guest finds its flow. A
@@ -365,7 +423,7 @@ drain_timeout 500ms
 {reuse}listen udp {'0.0.0.0' if a.case == 'dry' else H}:{VIP[1]} {{ idle_timeout {idle}
  {'sndbuf 1' if a.case == 'dry' else ''}
  server {BACK[0]}:{BACK[1]} }}
-''')
+''' + ''.join(f'listen udp {v[0]}:{v[1]} {{ idle_timeout 0\n server [{b[0]}]:{b[1]} }}\n' for v, b, _ in BOUND[1:] if a.case == 'bound'))
         wrap = ()
         if strace:
             wrap = ('strace', '-f', '-qq', '-o', '/dev/null', '-e', f'trace={strace[0]}',
@@ -381,7 +439,7 @@ drain_timeout 500ms
             pid = z.pid
             if wrap:
                 pid = int(Path(f'/proc/{z.pid}/task/{z.pid}/children').read_text().split()[0])
-            {'stranger': stranger_case, 'at_once': at_once_case}.get(a.case, lambda *x: held_case(*x, pid))(a, row, check)
+            {'stranger': stranger_case, 'at_once': at_once_case, 'bound': bound_case}.get(a.case, lambda *x: held_case(*x, pid))(a, row, check)
             m = scrape()
             check('no backend is blamed, no completion stale', all(m[k] == 0 for k in ('connect_failed', 'stale_gen', 'stale_free', 'sq_full'))
                   and 'is DOWN' not in log.read_text(errors='replace'))
