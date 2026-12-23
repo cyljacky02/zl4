@@ -3,9 +3,10 @@
 
     analyse.py ROWS.jsonl[.gz] SESSION.json [--commit C] [--sha256 S]
 
-First whether it is valid (`problems`: controls, identities, five valid repetitions of every cell), then the tables, then in
-which words cells earn their place. Exit 0 only if it is valid. The rules are the contract's."""
-import collections, gzip, hashlib, json, math, statistics as st, sys
+First whether it is valid (`problems`: controls, identities, five valid repetitions of every cell, each run once, in the seed's
+order and whole), then the tables, then in which words cells earn their place. Exit 0 only if it is valid. The rules are the
+contract's."""
+import collections, gzip, hashlib, json, math, random, re, statistics as st, sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -15,7 +16,7 @@ import controls  # noqa: E402
 
 PLAN_FILE = HERE.parent / "plan.json"
 PLAN = json.loads(PLAN_FILE.read_text())
-MIN_PAIRS, MIN_LN = 4, math.log(1.05)
+MIN_PAIRS, MIN_RATIO = 4, 1.05
 KERNEL = "6.18.68"
 
 
@@ -24,18 +25,58 @@ def read(path):
     return [json.loads(l) for l in (gzip.decompress(data) if str(path).endswith(".gz") else data).splitlines()]
 
 
+# What alone excludes a cell (../README.md, Validity). Each says that the load side, not the proxy, was at fault.
+EXCUSES = [re.compile(x) for x in (r"\S+: generator late, p99 \S+ us", r"\S+: generator dropped \d+ replies", r"\S+: receiver dropped \d+",
+                                   r"\S+: \d+ stale messages", r"steal \S+", r"the slow path itself dropped \d+")]
+
+
+def services(r):
+    return {"g": r["account"]} if "account" in r else r.get("services") or {}
+
+
+def failures(r):
+    """What failed in an attempt and is no lab noise: it ended without a result, a contender died, a message of this run reached
+    the wrong recipient or was damaged. Such an attempt keeps its place and is never replaced."""
+    bad = [] if r["status"] == "ok" else [f"{r['status']}: {r.get('error')}"]
+    bad += r.get("failures") or []
+    bad += [f"{n}: {a[k]} {k} messages" for n, a in services(r).items() for k in ("foreign", "corrupt") if a.get(k)]
+    bad += [x for x in r.get("invalid") or [] if not any(e.fullmatch(x) for e in EXCUSES)]
+    return list(dict.fromkeys(bad))
+
+
+def excluded(r):
+    return bool(r.get("invalid")) and not failures(r)
+
+
 def usable(r):
-    return r["status"] == "ok" and not r.get("invalid")
+    return not r.get("invalid") and not failures(r)
+
+
+def contenders(w, g):
+    return PLAN[w]["contenders"] if w != "W1" else PLAN[w]["contenders"]["udp" if PLAN["kinds"][g]["mode"] == "udp" else "tcp"]
+
+
+def groups(w):
+    return list(PLAN[w]["grid"] if w == "W1" else PLAN[w]["conditions"])
 
 
 def plan_cells():
-    for g, k in PLAN["kinds"].items():
-        for c in PLAN["W1"]["contenders"]["udp" if k["mode"] == "udp" else "tcp"]:
-            yield f"W1-{g}-{c}"
-    for w in ("W2", "W3"):
-        for g in PLAN[w]["conditions"]:
-            for c in PLAN[w]["contenders"]:
-                yield f"{w}-{g}-{c}"
+    return [f"{w}-{g}-{c}" for w in ("W1", "W2", "W3") for g in groups(w) for c in contenders(w, g)]
+
+
+def order():
+    """Every (workload, group, contender) of the plan as often as it is repeated, in the order fixed by the seed: in each
+    repetition the groups are shuffled, and in a group the contenders run back to back in a fresh order."""
+    rng, out = random.Random(PLAN["seed"]), []
+    for w in ("W1", "W2", "W3"):
+        for _ in range(PLAN["reps"]):
+            gs = groups(w)
+            rng.shuffle(gs)
+            for g in gs:
+                cs = list(contenders(w, g))
+                rng.shuffle(cs)
+                out += [(w, g, c) for c in cs]
+    return out
 
 
 def repetitions(rows):
@@ -46,9 +87,114 @@ def repetitions(rows):
     out = {}
     for case in plan_cells():
         spare = [r for r in by[case][n:] if usable(r)]
-        got = [r if usable(r) else spare.pop(0) if spare else None for r in by[case][:n]]
+        got = [r if usable(r) else spare.pop(0) if excluded(r) and spare else None for r in by[case][:n]]
         out[case] = got + [None] * (n - len(got))
     return out
+
+
+def misplaced(rows):
+    """Where the attempts are not the plan's: each cell once per repetition in the seed's order, then the excluded ones again, in
+    that order, and those still excluded once more."""
+    ids = collections.Counter(r["id"] for r in rows)
+    bad = [f"{i}: {n} rows of one attempt" for i, n in ids.items() if n > 1]
+    seen = collections.Counter()
+    for r in rows:
+        if r["id"] != f"{r['case']}.{seen[r['case']]}":
+            bad.append(f"{r['id']} is attempt {seen[r['case']]} of {r['case']}")
+        seen[r["case"]] += 1
+    got, todo = iter([r for r in rows if not r["case"].startswith("C-")]), ["-".join(x) for x in order()]
+    for _ in range(PLAN["attempts"]):
+        again = []
+        for case in todo:
+            r = next(got, None)
+            if r is None or r["case"] != case:
+                return bad + [f"{r['id'] if r else 'nothing'} where the plan has {case}"]
+            if excluded(r):
+                again.append(case)
+        todo = again
+    return bad + [f"{r['id']}: an attempt beyond the plan" for r in got]
+
+
+def offered(w, g):
+    """{service: messages offered in the whole cell}, from the plan."""
+    p = PLAN[w]
+    if w == "W1":
+        return {"g": round(p["gap_rate"] * p["warm_s"]) + sum(round(x * p["step_s"]) + round(p["gap_rate"] * p["gap_s"]) for x in p["grid"][g])}
+    if w == "W3":
+        lo, hi = p["udp_rates" if g == "udp" else "churn_rates"]
+        quiet, busy = p["quiet_rate"] * (p["pre_s"] + p["over_s"] + p["post_s"]), lo * (p["pre_s"] + p["post_s"]) + hi * p["over_s"]
+        return {"quiet-tcp": quiet, "quiet-udp": quiet, "over1" if g == "udp" else "churn": busy}
+    out = {n: p["quiet_rate"] * (p["secs"] + 1) for n in ("quiet-tcp", "quiet-udp")} | {f"over{i + 1}": x * p["secs"] for i, x in enumerate(p["overload"].get(g, ()))}
+    for n, rate, where in (("churn", p["churn_overload"], ("oc",)), ("slow-tcp", p["slow_tcp"]["rate"], ("st", "all")), ("slow-udp", p["slow_udp"]["rate"], ("sx", "all"))):
+        if g in where:
+            out[n] = rate * p["secs"]
+    return out
+
+
+def sizes(w, g, service):
+    p, q = PLAN[w], PLAN["W2"]
+    text = PLAN["kinds"][g]["opts"]["sizes"] if w == "W1" else q["quiet_sizes"] if service.startswith("quiet") else \
+        {"slow-udp": q["slow_udp"]["sizes"], "over1": q["overload_size"], "over2": q["overload_size"]}.get(service, "64")
+    return [int(x) for x in text.split(",")]
+
+
+def lacking(r):
+    """What a repetition does not have of what its cell in the plan is, and of what the contract has reported of it."""
+    (w, g, c), a = r["case"].split("-", 2), r["params"]
+    p, direct = PLAN[w], c == "direct"
+    want = {"contender": c, "plant": []} | ({"kind": g, "grid": p["grid"][g], "step_s": p["step_s"], "dead": False, "frozen": False} if w == "W1" else {"condition": g})
+    want |= {"secs": p["secs"]} if w == "W2" else {}
+    bad = [f"{k} is {a.get(k)}, not {x}" for k, x in want.items() if a.get(k) != x]
+    bad += [f"parameter {k} is none of the plan's" for k in a if k not in want and k != "layout"]
+    if (a.get("layout") or {}).get("workers") != 1 or a["layout"].get("proxy") != [0]:
+        bad.append("not one worker on a CPU of its own")
+    number = lambda x: isinstance(x, (int, float)) and not isinstance(x, bool)
+
+    def need(what, value, *keys):
+        """`value` has each of these figures."""
+        lost = [k for k in keys if not (isinstance(value, dict) and number(value.get(k)))]
+        bad.extend([f"no {what}: {', '.join(lost)}"] if lost else [])
+    got, load = services(r), offered(w, g)
+    bad += [f"services {sorted(got)}, not {sorted(load)}"] if set(got) != set(load) else []
+    for n in set(got) & set(load):
+        s = got[n]
+        need(n, s, "offered", "ontime", "late", "missing", "dup", "corrupt", "foreign", "stale")
+        if s.get("offered") != load[n]:
+            bad.append(f"{n}: {s.get('offered')} messages offered, not {load[n]:.0f}")
+        if [b.get("size") for b in s.get("by_size", ())] != sizes(w, g, n):
+            bad.append(f"{n}: not reported by size")
+        for b in s.get("by_size", ()):
+            need(f"{n} by size", b, "offered", "ontime", "late", "missing")
+            if number(b.get("offered")) and b["offered"] != b.get("ontime", 0) + b.get("late", 0) + b.get("missing", 0):
+                bad.append(f"{n}: on time, late and missing are not what was offered")
+            if not {"p50_all", "p99_all", "p999_all"} <= set(b.get("rtt_us") or {}):
+                bad.append(f"{n}: no latency with missing messages at infinity")
+        if not (w == "W2" and g == "all" and n in ("over1", "slow-udp")):  # one listener, two kinds of clients: see the contract
+            for way in ("up", "down"):
+                need(f"{n} {way}", s.get(way), "offered", "arrived", "missing", "dup")
+    if w == "W1":
+        steps = r.get("steps") or []
+        bad += [f"load steps {[x.get('rate') for x in steps]}, not the plan's"] if [x.get("rate") for x in steps] != p["grid"][g] else []
+        for x in steps:
+            need(f"figures at {x.get('rate')}/s", x, "ontime_ratio", "ontime", "late", "missing", "p50_us", "p99_iv_median_us", "busy_s", "util")
+            if not direct:
+                need(f"memory at {x.get('rate')}/s", x.get("memory"), "median", "peak")
+    else:
+        need("CPU", r.get("cpu"), "busy_s", "util")
+    if w == "W3":
+        for n in load:
+            need(f"{n} during the overload", (r.get("during_overload") or {}).get(n), "offered", "ontime", "late", "missing")
+            bad += [f"no recovery of {n}"] if "recovery_s" not in ((r.get("recovery") or {}).get(n) or {}) else []
+        for k in ("before", "during", "after"):
+            need(f"memory {k} the overload", (r.get("memory_by_phase") or {}).get(k), "median", "peak")
+    if not direct:
+        need("memory", r.get("memory"), "median", "peak")
+        listeners = {"8102" if PLAN["kinds"][g]["mode"] == "udp" else "8001"} if w == "W1" else {PORTS[n] for n in load}
+        bad += [f"rejected work of listeners {sorted(r.get('rejected') or {})}, not {sorted(listeners)}"] if set(r.get("rejected") or {}) != listeners else []
+    return bad
+
+
+PORTS = {"quiet-tcp": "8001", "quiet-udp": "8101", "over1": "8102", "over2": "8103", "slow-udp": "8102", "slow-tcp": "8002", "churn": "8003"}
 
 
 def problems(rows, session, commit=None, sha256=None):
@@ -81,6 +227,14 @@ def problems(rows, session, commit=None, sha256=None):
         if r["case"][:2] in ("W1", "W2", "W3") and r["case"] not in CELLS:
             seen["rows of no cell of the plan"] += 1
     bad += [f"{n} {what}" for what, n in seen.items()]
+    bad += misplaced(rows)
+    for r in rows:
+        if r["case"] in CELLS:
+            bad += [f"{r['id']}: {x}; a failure is not replaced" for x in failures(r)]
+            try:
+                bad += [f"{r['id']}: {x}" for x in (() if failures(r) else lacking(r))]
+            except (KeyError, TypeError, ValueError, AttributeError) as e:
+                bad.append(f"{r['id']}: not a whole row: {type(e).__name__}: {e}")
     for case, got in repetitions(rows).items():
         if None in got:
             bad.append(f"{case}: {sum(r is not None for r in got)} valid repetitions, want {PLAN['reps']}")
@@ -111,7 +265,7 @@ def paired(a, b, floor):
         return "too few pairs", None
     m = st.median(d)
     same = all(x > 0 for x in d) or all(x < 0 for x in d)
-    return ("DIFFERENT" if same and abs(m) > max(floor, MIN_LN) else "no difference shown"), math.exp(m)
+    return ("DIFFERENT" if same and abs(m) > max(floor, math.log(MIN_RATIO)) else "no difference shown"), math.exp(m)
 
 
 def compare(out, label, value, others):
@@ -157,25 +311,27 @@ def w1(R, out):
         compare(out, f"W1 {kind} total memory, peak, MiB", lambda c: [r["memory"]["peak"] / 2**20 if r else None for r in rows[c]], others)
 
 
-def whole(r):
-    return {"g": r["account"]} if "account" in r else r["services"]
-
-
 def accounts(R):
-    """Offered, on time, late, missing, duplicate and rejected work of every cell: sums over its valid repetitions, by service."""
-    print("\n### Every message\n\nSums over five repetitions. `kernel`: dropped at the proxy's sockets, never read. `not fwd`: read and not passed on, both directions."
-          " `told`: TCP connections refused or cut. The last two are per listener.\n")
-    print("| cell | service | offered | on time | late | missing | dup | kernel | not fwd | told |\n|---|---|---|---|---|---|---|---|---|---|")
-    ports = {"g": None, "quiet-tcp": "8001", "quiet-udp": "8101", "over1": "8102", "over2": "8103", "slow-udp": "8102", "slow-tcp": "8002", "churn": "8003"}
+    """Offered, on time, late, missing, duplicate and rejected work and latency of every cell, by service and size: sums over its
+    valid repetitions, and the median of their percentiles."""
+    print("\n### Every message\n\nSums over five repetitions; p50, p99 and p99.9 in ms, missing messages at infinity, are medians of five. The rest is per service"
+          " and not by size, up/down: `lost`, missing in that direction, and `dup`; and per listener `kernel`, dropped at the proxy's sockets and never read, `not fwd`,"
+          " read and not passed on, and `told`, TCP connections refused or cut.\n")
+    print("| cell | service | size | offered | on time | late | missing | p50 | p99 | p99.9 | lost | dup | kernel | not fwd | told |\n|" + "---|" * 15)
     for case in plan_cells():
         good = [r for r in R[case] if r]
-        for n in whole(good[0]) if good else ():
-            a = [whole(r)[n] for r in good]
-            j = [r["rejected"].get(ports[n] or next(iter(r["rejected"]))) for r in good if "rejected" in r]
+        for n in services(good[0]) if good else ():
+            a = [services(r)[n] for r in good]
+            j = [r["rejected"].get(PORTS.get(n) or next(iter(r["rejected"]))) for r in good if "rejected" in r]
             udp = bool(j) and "up" in j[0]
-            lost = [sum(x[d][k] for x in j for d in ("up", "down")) if udp else "" for k in ("kernel", "not_forwarded")]
-            told = sum(sum(x["told"].values()) for x in j) if j and not udp else ""
-            print(f"| {case} | {n} | " + " | ".join(str(sum(x[k] for x in a)) for k in ("offered", "ontime", "late", "missing", "dup")) + f" | {lost[0]} | {lost[1]} | {told} |")
+            ways = lambda v, k: "/".join(str(sum(x[d][k] for x in v)) for d in ("up", "down"))
+            rest = [ways(a, "missing") if "up" in a[0] else "", sum(x["dup"] for x in a), *(ways(j, k) if udp else "" for k in ("kernel", "not_forwarded")),
+                    sum(sum(x["told"].values()) for x in j) if j and not udp else ""]
+            for i, b in enumerate(a[0]["by_size"]):
+                v = [x["by_size"][i] for x in a]
+                p = [st.median(math.inf if x["rtt_us"][k] is None else x["rtt_us"][k] / 1000 for x in v) for k in ("p50_all", "p99_all", "p999_all")]
+                print(f"| {case} | {n} | {b['size']} | " + " | ".join(str(sum(x[k] for x in v)) for k in ("offered", "ontime", "late", "missing")) + " | "
+                      + " | ".join(f"{x:.1f}" for x in p) + " | " + " | ".join(str(x) if i == 0 else "" for x in rest) + " |")
 
 
 def share(r, service, during=False):
@@ -219,16 +375,18 @@ def w23(R, out):
 
 
 def earned(R, other):
-    """Do cells earn their place against `other`? (sentence, conditions better, conditions worse), by the contract's rule."""
+    """Do cells earn their place against `other`? (sentence, conditions better, conditions worse), by the contract's rule: in every
+    valid pair, by more than any A/A pair differed and by more than 5 %."""
     better, worse = [], []
     for cond in PLAN["W2"]["conditions"][1:]:
         for s in ("quiet-tcp", "quiet-udp"):
             def diffs(a, b):
                 return [share(x, s) - share(y, s) for x, y in zip(R[f"W2-{cond}-{a}"], R[f"W2-{cond}-{b}"]) if x and y]
             d, noise = diffs("zl4", other), max(map(abs, diffs("zl4-aa", "zl4")), default=math.inf)
-            if len(d) >= MIN_PAIRS and min(d) > noise:
+            pairs = [(share(x, s), share(y, s)) for x, y in zip(R[f"W2-{cond}-zl4"], R[f"W2-{cond}-{other}"]) if x and y]
+            if len(d) >= MIN_PAIRS and min(d) > noise and all(x > MIN_RATIO * y for x, y in pairs):
                 better.append(f"{cond}/{s}")
-            if len(d) >= MIN_PAIRS and max(d) < -noise:
+            if len(d) >= MIN_PAIRS and max(d) < -noise and all(y > MIN_RATIO * x for x, y in pairs):
                 worse.append(f"{cond}/{s}")
     return ("earn their place" if better and not worse else "are not shown to earn their place"), better, worse
 

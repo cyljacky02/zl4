@@ -99,6 +99,17 @@ that took over a fifth longer to send than planned, drops on the load side, a fu
 CPU, a message of another run. It then runs again after the plan, twice at
 most. No cell is excluded for its result, and every attempt stays in the rows.
 
+A contender that does not start or dies, a message of this run at the wrong
+recipient or damaged, and a cell that ends without a result are `failures`.
+Such a cell keeps its place and is not run again, and the session is not
+valid. NGINX's master starts a worker again that was killed for its memory:
+that is a result, in the row's `mem_events`.
+
+`harness/analyse.py` reads all of it again from the rows. The attempts must be
+the plan's, each once and in the seed's order, then the excluded ones; and
+each repetition must have the plan's parameters, every service with all its
+messages offered, its CPU and memory, and its accounts by size and direction.
+
 ### Not equivalent
 
 | | zl4 | NGINX stream |
@@ -113,6 +124,21 @@ None of these is measured or scored. `zl4-2p` has no common policy, stop,
 limit or metrics; what it costs an operator is not measured either.
 
 ### Limits
+
+The contract asks for every figure by service, size and direction, and for
+p50, p99 and p99.9 with missing messages at infinity. This harness does not
+give all of that:
+
+- By size there are offered, on time, late, missing and the round trip. By
+  direction there are arrived, missing and duplicate, of a service's sizes
+  together; late messages are told apart on the way up only, and one-way times
+  are of the messages that arrived.
+- `kernel`, `not_forwarded` and `told` are per listener. In W2 `all`, busy and
+  slow UDP clients share one: its split is of both, and neither has an account
+  by direction.
+- In W1 the p50 and p99 of a load step are medians over its 100 ms intervals,
+  of the messages that arrived. p99.9, and missing messages at infinity, are
+  of the whole staircase.
 
 One arm64 guest on a desktop host, one kernel, veth pairs and no NIC, no
 hardware counters. Softirq time is sampled by the tick. A veth pair does a

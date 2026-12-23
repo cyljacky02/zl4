@@ -19,6 +19,16 @@
 #
 #   bash .github/account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]
 # checks one Required step's `zig test` log (see required() below).
+#
+#   bash .github/account-lane.sh kept <dir>
+# accounts once more for a lane that has ended, from the two logs it kept in
+# <dir>, all-suites.log and direct-lane.log, by the same rules and this
+# checkout's own policy files. It runs no suite, reads no other artifact and
+# changes nothing in <dir>. No exit status was kept, so what the logs say of
+# one counts: every build step succeeded, no suite's last words are a failure.
+#
+# `required` and `kept` also run where bash is 3.2: no mapfile, no associative
+# array, and no bare expansion of an array that may be empty.
 set -Eeuo pipefail
 export LC_ALL=C
 # A failed artifact writer or reader is not a test failure and must not
@@ -31,6 +41,16 @@ complete_log() {
     echo "::error::unreadable or truncated log: $1"
     exit 1
   fi
+}
+
+# Whether a log says that a suite, or zig, ended with a failure although
+# every test reported OK: Zig's test runner says so last, and then exits 1.
+ended_badly() { # log
+  local said
+  if ! said=$(grep -E '^([0-9]+ (errors were logged|tests leaked memory)\.$|error: the following (test )?command (failed|terminated))' "$1"); then
+    return 1
+  fi
+  echo "::error::every test reported OK, but not the end of ${1##*/}: ${said%%$'\n'*}"
 }
 
 # "<binary>\t<test>\t<result>" for every test a log started, the binary by
@@ -82,9 +102,9 @@ required() {
   local usage='usage: account-lane.sh required <log> [--exactly <test>...] [--count <prefix> <n>]'
   local log=${1:?$usage}
   shift
-  local status=0 i test counted named=0 prefix='' wanted_count='' prefixed
-  local -a rows ran_tests named_tests=()
-  local -A ran_set=() named_set=()
+  local status=0 i test row counted named=0 prefix='' wanted_count='' prefixed
+  local -a rows=() ran_tests=() named_tests=()
+  local ran_set=$'\n' named_set=$'\n'  # one test a line
   while [ $# -gt 0 ]; do
     case $1 in
       # The names run to the next option: Zig's test names are
@@ -108,16 +128,19 @@ required() {
     echo "::error::invalid result stream in $log"
     exit 1
   fi
-  rows=()
-  if [ -n "$parsed" ]; then mapfile -t rows <<< "$parsed"; fi
-  ran_tests=("${rows[@]%$'\t'*}")
-  for i in "${!rows[@]}"; do
+  if [ -n "$parsed" ]; then
+    while IFS= read -r row; do
+      rows+=("$row")
+      ran_tests+=("${row%$'\t'*}")
+    done <<< "$parsed"
+  fi
+  for ((i = 0; i < ${#rows[@]}; i++)); do
     test=${ran_tests[i]}
-    if [ -n "${ran_set[$test]-}" ]; then
+    if [[ $ran_set == *$'\n'"$test"$'\n'* ]]; then
       echo "::error::duplicate test in $log: $test"
       status=1
     fi
-    ran_set[$test]=1
+    ran_set+=$test$'\n'
     case ${rows[i]##*$'\t'} in
       OK) ;;
       SKIP) echo "::error::skipped in $log: ${ran_tests[i]}"; status=1 ;;
@@ -141,15 +164,15 @@ required() {
     fi
   fi
   if [ "$named" = 1 ]; then
-    for test in "${named_tests[@]}"; do
-      named_set[$test]=1
-      if [ -z "${ran_set[$test]-}" ]; then
+    for test in ${named_tests[@]+"${named_tests[@]}"}; do
+      named_set+=$test$'\n'
+      if [[ $ran_set != *$'\n'"$test"$'\n'* ]]; then
         echo "::error::did not run in $log: $test"
         status=1
       fi
     done
-    for test in "${ran_tests[@]}"; do
-      if [ -z "${named_set[$test]-}" ]; then
+    for test in ${ran_tests[@]+"${ran_tests[@]}"}; do
+      if [[ $named_set != *$'\n'"$test"$'\n'* ]]; then
         echo "::error::ran in $log, but is not named: $test"
         status=1
       fi
@@ -157,7 +180,7 @@ required() {
   fi
   if [ -n "$prefix" ]; then
     prefixed=0
-    for test in "${ran_tests[@]}"; do
+    for test in ${ran_tests[@]+"${ran_tests[@]}"}; do
       if [[ $test == "$prefix"* ]]; then prefixed=$((prefixed + 1)); fi
     done
     if [ "$prefixed" != "$wanted_count" ]; then
@@ -165,6 +188,7 @@ required() {
       status=1
     fi
   fi
+  if [ "$status" = 0 ] && ended_badly "$log"; then status=1; fi
   if [ "$status" = 0 ]; then
     echo "${#rows[@]} tests passed in $log."
   fi
@@ -177,7 +201,12 @@ if [ "${1-}" = required ]; then
   exit
 fi
 
-dir=$(cd "${1:?usage: account-lane.sh <artifact-directory>}" && pwd)
+kept=0
+if [ "${1-}" = kept ]; then
+  shift
+  kept=1
+fi
+dir=$(cd "${1:?usage: account-lane.sh [kept] <artifact-directory>}" && pwd)
 kernel=${LANE_KERNEL:?LANE_KERNEL must name the lane}
 expected=${EXPECTED_SKIPS:-.github/expected-skips.tsv}
 
@@ -205,7 +234,16 @@ write_step_summary() {
     exit 1
   }
 }
-trap write_step_summary EXIT
+if [ "$kept" = 0 ]; then
+  trap write_step_summary EXIT
+else
+  from=$dir
+  dir=$(mktemp -d)
+  trap 'rm -rf "$dir"' EXIT
+  for log in all-suites.log direct-lane.log; do
+    if [ -f "$from/$log" ]; then cp "$from/$log" "$dir/"; fi
+  done
+fi
 if ! : > "$dir/all-suites-counts.txt"; then
   echo "::error::the summary counts could not be recorded in $dir/all-suites-counts.txt"
   exit 1
@@ -253,6 +291,19 @@ if ! awk '$2 + $3 != $4 { bad = 1 } END { exit bad }' "$dir/all-suites-counts.tx
 fi
 totals=$(awk '{ t += $4; s += $3 } END { print t + 0, s + 0 }' "$dir/all-suites-counts.txt")
 read -r tests skipped <<< "$totals"
+if [ "$kept" = 1 ]; then
+  said=$(grep '^Build Summary: ' "$dir/all-suites.log")
+  re='^Build Summary: ([0-9]+)/([0-9]+) steps succeeded(;|$)'
+  if ! [[ $said =~ $re ]] || [ "${BASH_REMATCH[1]}" != "${BASH_REMATCH[2]}" ] || [[ $said == *$'\n'* ]]; then
+    echo "::error::not one build whose every step succeeded: ${said%%$'\n'*}"
+    exit 1
+  fi
+  re='; ([0-9]+)/([0-9]+) tests passed \(([0-9]+) skipped\)$'
+  if [[ $said =~ $re ]] && [ "${BASH_REMATCH[*]:1}" != "$((tests - skipped)) $tests $skipped" ]; then
+    echo "::error::the build summary is not the sum of its suites, $tests tests and $skipped skipped: $said"
+    exit 1
+  fi
+fi
 
 # Check the reader's status even when it emitted a matching prefix. An
 # actually empty or comment-only policy is valid; missing input is not.
@@ -273,53 +324,67 @@ binaries=() proxies=()
 cache=${ZIG_LOCAL_CACHE_DIR:-.zig-cache}
 cut -f 1 "$dir/suites-policy.tsv" | sort > "$dir/suites-expected.txt"
 cut -d' ' -f 1 "$dir/all-suites-counts.txt" | sort > "$dir/suites-summary.txt"
-known_names=$(cut -f 1 "$dir/suites-policy.tsv")
-for binary in "$cache"/o/*/test*; do
-  case ${binary##*/} in
-    test|test-zc-slots-*) ;;
-    *) [[ $'\n'$known_names$'\n' == *$'\n'"${binary##*/}"$'\n'* ]] || continue ;;
-  esac
-  if [[ $binary != *.o ]] && [ -f "$binary" ] && [ -x "$binary" ]; then
-    if [[ ${binary##*/} == test-zc-slots-* ]]; then proxies+=("$binary"); else binaries+=("$binary"); fi
-  fi
-done
-binaries+=("${proxies[@]}")
-if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
-  echo "::error::${#binaries[@]} test binaries for $(wc -l < "$dir/all-suites-counts.txt") suites: ${binaries[*]}"
-  exit 1
-fi
-printf '%s\n' "${binaries[@]##*/}" | sort > "$dir/suites-cache.txt"
-for inventory in summary cache; do
-  if ! diff -u "$dir/suites-expected.txt" "$dir/suites-$inventory.txt"; then
-    echo "::error::suite identities differ between .github/zig-suites.tsv and $inventory on $kernel"
+same_suites() { # inventory
+  if ! diff -u "$dir/suites-expected.txt" "$dir/suites-$1.txt"; then
+    echo "::error::suite identities differ between .github/zig-suites.tsv and $1 on $kernel"
     exit 1
   fi
-done
-run_all='status=0; for b; do echo "== $b" || exit 1; "$b" || status=1; done; exit "$status"'
-# Read each command's status: the pipeline's alone cannot tell a failed
-# suite from a log that could not be written. tee drains its input even when
-# writing the log fails, so the lane command's status stays its own. Printing
-# the log is best effort, and awk terminates even a disk-full partial line
-# before the ::error:: command, which the runner only reads at line start.
-replay_status=0 record_status=0
-.github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null \
-  || replay_status=${PIPESTATUS[0]} record_status=${PIPESTATUS[1]}
-if [ "$record_status" != 0 ]; then
-  echo "::error::the direct run could not be recorded in $dir/direct-lane.log"
-fi
-if [ "$replay_status" != 0 ]; then
-  awk 1 "$dir/direct-lane.log" || true
-  echo '::error::a suite failed when run directly on this lane'
-fi
-if [ "$replay_status" != 0 ] || [ "$record_status" != 0 ]; then
+}
+run_directly() {
+  known_names=$(cut -f 1 "$dir/suites-policy.tsv")
+  for binary in "$cache"/o/*/test*; do
+    case ${binary##*/} in
+      test|test-zc-slots-*) ;;
+      *) [[ $'\n'$known_names$'\n' == *$'\n'"${binary##*/}"$'\n'* ]] || continue ;;
+    esac
+    if [[ $binary != *.o ]] && [ -f "$binary" ] && [ -x "$binary" ]; then
+      if [[ ${binary##*/} == test-zc-slots-* ]]; then proxies+=("$binary"); else binaries+=("$binary"); fi
+    fi
+  done
+  binaries+=("${proxies[@]}")
+  if [ "${#binaries[@]}" != "$(wc -l < "$dir/all-suites-counts.txt")" ]; then
+    echo "::error::${#binaries[@]} test binaries for $(wc -l < "$dir/all-suites-counts.txt") suites: ${binaries[*]}"
+    exit 1
+  fi
+  printf '%s\n' "${binaries[@]##*/}" | sort > "$dir/suites-cache.txt"
+  same_suites summary
+  same_suites cache
+  run_all='status=0; for b; do echo "== $b" || exit 1; "$b" || status=1; done; exit "$status"'
+  # Read each command's status: the pipeline's alone cannot tell a failed
+  # suite from a log that could not be written. tee drains its input even when
+  # writing the log fails, so the lane command's status stays its own. Printing
+  # the log is best effort, and awk terminates even a disk-full partial line
+  # before the ::error:: command, which the runner only reads at line start.
+  replay_status=0 record_status=0
+  .github/lane.sh bash -c "$run_all" _ "${binaries[@]}" 2>&1 | tee "$dir/direct-lane.log" > /dev/null \
+    || replay_status=${PIPESTATUS[0]} record_status=${PIPESTATUS[1]}
+  if [ "$record_status" != 0 ]; then
+    echo "::error::the direct run could not be recorded in $dir/direct-lane.log"
+  fi
+  if [ "$replay_status" != 0 ]; then
+    awk 1 "$dir/direct-lane.log" || true
+    echo '::error::a suite failed when run directly on this lane'
+  fi
+  if [ "$replay_status" != 0 ] || [ "$record_status" != 0 ]; then
+    exit 1
+  fi
+}
+if [ "$kept" = 0 ]; then
+  run_directly
+elif [ ! -f "$dir/direct-lane.log" ]; then
+  echo '::error::missing log of the direct run'
   exit 1
+else
+  awk '/^== / { n = split(substr($0, 4), p, "/"); print p[n] }' "$dir/direct-lane.log" | sort > "$dir/suites-replay.txt"
+  same_suites summary
+  same_suites replay
 fi
 
 # The replay's skips, by name, against the expected set; totals against All
 # suites' own.
 check_skips() {
-  local status=0 binary test kernel_line ran lane_skipped
-  local -a pairs disabled=() allowed=()
+  local status=0 binary test kernel_line ran lane_skipped matched pair
+  local -a disabled=() allowed=()
   complete_log "$dir/direct-lane.log"
   if ! results "$dir/direct-lane.log" > "$dir/results.tsv"; then
     echo "::error::invalid result stream in $dir/direct-lane.log or failed writer for $dir/results.tsv"
@@ -360,21 +425,19 @@ check_skips() {
     elif [ -z "$kernel_line" ]; then
       disabled+=("$binary"$'\t'"$test")
     elif [ "$kernel_line" = "${kernel%.*}" ]; then
-      local matched
       matched=$(awk -F'\t' -v t="$test" '$2 == t { print $1 "\t" $2 }' "$dir/results.tsv")
-      pairs=()
-      if [ -n "$matched" ]; then mapfile -t pairs <<< "$matched"; fi
-      if [ "${#pairs[@]}" = 0 ]; then
+      if [ -z "$matched" ]; then
         echo "::error::allowed to skip on ${kernel%.*}, but no suite ran it: $test"
         status=1
+        continue
       fi
-      allowed+=("${pairs[@]}")
+      while IFS= read -r pair; do allowed+=("$pair"); done <<< "$matched"
     fi
   done < "$dir/skips-policy.tsv"
-  printf '%s\n' "${disabled[@]}" "${allowed[@]}" | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"
+  printf '%s\n' ${disabled[@]+"${disabled[@]}"} ${allowed[@]+"${allowed[@]}"} | sed '/^$/d' | sort -u > "$dir/skips-expected.tsv"
 
-  ran=$(wc -l < "$dir/results.tsv")
-  lane_skipped=$(wc -l < "$dir/skips-lane.tsv")
+  ran=$(($(wc -l < "$dir/results.tsv")))
+  lane_skipped=$(($(wc -l < "$dir/skips-lane.tsv")))
   if [ "$ran" != "$tests" ] || [ "$lane_skipped" != "$skipped" ]; then
     echo "::error::run directly, the suites ran $ran tests and skipped $lane_skipped; in All suites, $tests and $skipped"
     status=1
@@ -400,6 +463,7 @@ check_skips() {
     echo "::error::expected to skip on $kernel, but did not: $test ($binary)"
     status=1
   done < "$dir/skips-missing.tsv"
+  if [ "$status" = 0 ] && ended_badly "$dir/direct-lane.log"; then status=1; fi
 
   verdict="Run directly: $ran tests, $lane_skipped skips; ${#disabled[@]} build-disabled, $(( $(wc -l < "$dir/skips-expected.tsv") - ${#disabled[@]} )) allowed for this kernel line."
   echo "$verdict"

@@ -9,6 +9,22 @@ row is a new version of this file; rows keep the version they ran under.
 every required piece of evidence as present, missing or failed, and prints
 `GO` or `NO-GO`.
 
+**Changed on 2026-12-23, before any counted row**, after #167's final review
+showed what the tools would still have accepted. Nothing is looser:
+
+- a row counts only with exactly the checks its case is listed with;
+- the unit suites are accounted for again from the logs they kept;
+- #184's verdict must be of the kernel it is given for, and its fallback `Dd`
+  is no pass of `D`;
+- the comparison's attempts must be the plan's, each once, in its order and
+  whole; a contender that dies and a message at the wrong recipient or damaged
+  are failures, which no further attempt replaces;
+- the 5 % of the paired rule holds for the sentence on cells too.
+
+One thing is open. The comparison's harness does not give everything that its
+section asks to have reported. Its README says what is missing, under Limits;
+what is asked stays as it was.
+
 ## The candidate
 
 One full 40-character commit, frozen by the lead. Every row must come from a
@@ -56,7 +72,11 @@ All of them are required. None stands in for another.
 
 A group is shown when every row of its suites passes in every environment
 that runs them. Suite names are those of `.github/process_wire.py`, whose
-list of rows is part of this contract. "Lab" suites run on arm64 only.
+list of rows is part of this contract, and so is
+`.github/process-wire-checks.json`: the checks that each row must carry, no
+fewer and no others, by kernel, architecture or build where they differ.
+`process_wire.py checks` makes it from the drivers' own passing rows. "Lab"
+suites run on arm64 only.
 
 | Group | Suites | In `together` |
 | --- | --- | --- |
@@ -65,13 +85,23 @@ list of rows is part of this contract. "Lab" suites run on arm64 only.
 | 3 movement and overload | the product keeps flows pinned and refuses `min_moves`: `udp_move_pinned` `recovery_refused`. **A real move is shown by the labelled adapter build only**: lab `adapter_moves` `adapter_refusals` `adapter_recovery` `negative_adapter_recovery` (#173) `adapter_retiring` (#187) | `movement.*`, on both builds |
 | 4 failed startup is harmless | `plan_wire` `endpoint_claim` `staged_start` `aux_startup` `stats_endpoint` `listener_withdrawal` `udp_pktinfo_required` | `startup.*` |
 | 5 cohort-aware updates | `policy_update` `policy_send_refusal` `config_range` `selector_state` | `updates.*` |
-| 6 isolation | `cell_budget` `negative_cell_budget_off` `credit`; lab `cell_sustain` (#185); #184's matched-cost lane, once per arm64 kernel | `isolation.*` |
+| 6 isolation | `cell_budget` `negative_cell_budget_off` `credit`; lab `cell_sustain` (#185); #184's matched-cost lane, once per arm64 kernel, in which profile `D` qualifies | `isolation.*` |
 | 7 wire semantics | `udp_reply_identity` `udp_reply_identity_controls` `udp_port_stranger` `udp_early_datagram` `udp_port_reuse` (#187) | `wire.*` |
 | 8 shutdown | `stop_deadline` `control_retirement` `udp_blocked` `udp_accounting` `lifecycle_receipts` | `shutdown.*` |
 | 9 release evidence | `negative_*` `driver_selftests`, and `.github/qualify_test.py` on the verdict itself | `evidence.*` |
 
 `cell_wire`, `runner_check` and `udp_retiring` run in the same lanes and must
 pass too.
+
+The unit suites count by what `.github/account-lane.sh`, the lanes' own
+accounting, says of the logs each lane kept: every test by name and result,
+the skips against `.github/expected-skips.tsv` of this commit, and the
+Required fixtures against the names and the count that `test.yml` asks for.
+No list that a lane made of its own results is read.
+
+If `D` does not qualify in #184's lanes and `Dd` does on both kernels, then by
+#184's contract v4 `Dd` is the profile. The verdict says so and is `NO-GO`:
+this contract asks for `D`.
 
 ### Together
 
@@ -116,7 +146,14 @@ same service? Contenders, and no other:
 
 - Workloads W1 (capacity and latency of one service), W2 (quiet services
   beside busy or slow ones) and W3 (recovery). **Five valid repetitions** of
-  each cell, in the order fixed by the seed.
+  each cell, in the order fixed by the seed: every attempt once, with the
+  plan's parameters, the whole of its load, its cost and its accounts.
+- An attempt is excluded, and its cell run again after the plan, only for what
+  the laboratory's README lists: the load side was at fault. A contender that
+  does not start or dies, a message of the same run at the wrong recipient or
+  damaged, and an attempt that ends without a result are failures. They stay
+  in their place, are not run again, and the comparison is not valid. NGINX
+  starting its worker again after it was killed for its memory is a result.
 - Slow UDP clients are on a listener of the busy cell. Slow clients on the
   quiet listener itself are not compared: that isolation is refused in words.
 - Reported per service, size and direction, never pooled: offered, on time
@@ -137,7 +174,8 @@ The comparison is required and must be valid. It does not pass or fail the
 candidate: its result is stated beside the verdict, in these words. Cells
 **earn their place** if, in some overloaded condition of W2, the on-time share
 of a quiet service is higher with them than without in every valid pair, by
-more than any A/A pair differed, and in none it is lower by that rule.
+more than any A/A pair differed and by more than 5 % of the lower share, and
+in none it is lower by that rule.
 Otherwise they are **not shown to**. The same sentence is given against
 `zl4-2p` and `nginx`.
 
@@ -147,11 +185,11 @@ Otherwise they are **not shown to**. The same sentence is given against
 
 1. every environment above is present, with the frozen commit, one digest per
    build and the kernels named;
-2. every suite and row required there is present once, and passes when judged
-   again from the raw row;
+2. every suite and row required there is present once, carries the checks
+   listed for it, and passes when judged again from the raw row;
 3. every planted fault was caught, for its own reason;
-4. the comparison is valid: its controls passed, and every cell has five
-   valid repetitions;
+4. the comparison is valid: its controls passed, every cell has five valid
+   repetitions, and no attempt failed;
 5. this file, and the lists it refers to, are those of the frozen commit.
 
 Otherwise `NO-GO`, naming each reason. A missing environment, a skipped or

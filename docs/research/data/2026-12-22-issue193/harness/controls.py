@@ -9,11 +9,13 @@ def account(r):
 
 def clean(r):
     a = account(r)
-    return r["status"] == "ok" and not r["invalid"] and a["offered"] > 0 and not any(a[k] for k in ("missing", "late", "dup", "corrupt", "foreign", "stale"))
+    return r["status"] == "ok" and not r["invalid"] and not r["failures"] and a["offered"] > 0 and not any(a[k] for k in ("missing", "late", "dup", "corrupt", "foreign", "stale"))
 
 
 def only(want, *others):
-    return lambda r: r["status"] == "ok" and bool(want(account(r))) and not any(account(r)[o] for o in others)
+    """`want` and none of `others`; and a damaged message, and nothing else, is a failure of the contender."""
+    return lambda r: (r["status"] == "ok" and bool(want(account(r))) and not any(account(r)[o] for o in others)
+                      and all("corrupt" in x for x in r["failures"]) and bool(r["failures"]) == (account(r)["corrupt"] > 0))
 
 
 PLANTS = {
@@ -34,13 +36,14 @@ CASES = {f"C-clean-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE), clean) fo
 CASES |= {f"C-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE, plant=[p]), ok) for n in ("direct", "zl4", "nginx") for p, ok in PLANTS.items()}
 CASES |= {f"C-tcp-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="rr64", grid=RATE, plant=[p]), only(lambda a, k=k: a[k] > 0))
           for n in ("zl4", "nginx") for p, k in (("corrupt:0.001", "corrupt"), ("loss-down:0.001", "missing"))}
-CASES |= {f"C-dead-{n}": ("w1", dict(name=n, kind=k, grid=RATE, dead=True), lambda r: r["status"] == "ok" and account(r)["ontime"] == 0 and account(r)["offered"] > 0)
+CASES |= {f"C-dead-{n}": ("w1", dict(name=n, kind=k, grid=RATE, dead=True), lambda r: r["status"] == "ok" and account(r)["ontime"] == 0 and account(r)["offered"] > 0
+                        and any("died" in x for x in r["failures"]))
           for n, k in (("zl4", "udp64"), ("nginx", "churn"))}
 CASES |= {
     # A load side that cannot keep up must void the row, whatever the proxy did.
     "C-weak-generator": ("w1", dict(name="direct", kind="udp64", grid=[900000]), lambda r: bool(r.get("invalid") or r.get("invalid_steps"))),
     "C-foreign": ("w1", dict(name="zl4", kind="udp64", grid=RATE, plant=["foreign:0.01"]),
-                  lambda r: r["status"] == "ok" and account(r)["foreign"] > 0 and any("foreign" in x for x in r["invalid"])),
+                  lambda r: r["status"] == "ok" and account(r)["foreign"] > 0 and any("foreign" in x for x in r["failures"]) and not any("foreign" in x for x in r["invalid"])),
     # Loss planted at the backend is work the proxy did not get through: `not_forwarded`, none of it the kernel's.
     **{f"C-not-forwarded-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE, plant=["loss-up:0.02"]),
                                 lambda r: r["status"] == "ok" and port(r)["up"]["kernel"] == 0 < port(r)["up"]["not_forwarded"] == account(r)["up"]["missing"]

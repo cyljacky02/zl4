@@ -6,9 +6,10 @@
   run.py counted --window TEXT --commit SHA                 the plan in its order: controls, five valid repetitions of every cell
   run.py list                                               its cells
 """
-import argparse, random, re, sys, time
+import argparse, re, sys, time
 sys.dont_write_bytecode = True
 import controls
+from analyse import excluded, failures, order
 from lab import *
 from steady import PLAN, proto_of, w1, w2, w3
 
@@ -18,24 +19,13 @@ def brief(r):
     x += " ".join(f"{n}:{v['ontime']}/{v['offered']}" for n, v in r.get("services", {}).items())
     x += " ".join(f" {n}={v['recovery_s']}" for n, v in r.get("recovery", {}).items())
     m = r.get("memory")
-    print(f"{r['status']:7} {r['seconds']:5.1f}s {r['id']:24} {x[:240]}" + (f" mem {m['peak'] >> 20} MiB" if m else "") + (" INVALID " + "; ".join(r["invalid"]) if r.get("invalid") else ""), flush=True)
+    print(f"{r['status']:7} {r['seconds']:5.1f}s {r['id']:24} {x[:240]}" + (f" mem {m['peak'] >> 20} MiB" if m else "") + (" INVALID " + "; ".join(r["invalid"]) if r.get("invalid") else "") + (" FAILED " + "; ".join(r["failures"]) if r.get("failures") else ""), flush=True)
     return r
 
 
 def cells():
-    """The plan as (case, repetition, call): in each repetition the groups are shuffled, and in a group the contenders run back
-    to back in a fresh order."""
-    rng, out = random.Random(PLAN["seed"]), []
-    for w, f in (("W1", w1), ("W2", w2), ("W3", w3)):
-        p = PLAN[w]
-        for rep in range(PLAN["reps"]):
-            groups = list(p["grid"] if w == "W1" else p["conditions"])
-            rng.shuffle(groups)
-            for g in groups:
-                cs = list(p["contenders"][proto_of(g)] if w == "W1" else p["contenders"])
-                rng.shuffle(cs)
-                out += [(f"{w}-{g}-{c}", rep, lambda s, f=f, c=c, g=g: f(s, c, g)) for c in cs]
-    return out
+    """The plan in its order, as (case, call)."""
+    return [(f"{w}-{g}-{c}", lambda s, f={"W1": w1, "W2": w2, "W3": w3}[w], c=c, g=g: f(s, c, g)) for w, g, c in order()]
 
 
 def main():
@@ -50,7 +40,7 @@ def main():
     ap.add_argument("--commit", default="")
     a = ap.parse_args()
     if a.what == "list":
-        for case in sorted({c for c, _, _ in cells()}):
+        for case in sorted({c for c, _ in cells()}):
             print(case, PLAN["reps"])
         return 0
     if a.what == "counted" and not (a.window and re.fullmatch(r"[0-9a-f]{40}", a.commit)):
@@ -82,16 +72,18 @@ def main():
             sys.exit("controls failed: nothing was measured")
         if a.what == "controls":
             return 0
-        todo = cells()
+        todo, failed = cells(), 0
         for attempt in range(PLAN["attempts"]):  # an excluded cell runs again after the plan; every attempt stays in the record
             again = []
-            for case, rep, f in todo:
+            for case, f in todo:
                 r = brief(f(session))
-                if r["status"] != "ok" or r.get("invalid"):
-                    again.append((case, rep, f))
+                if excluded(r):
+                    again.append((case, f))
+                elif failures(r):  # not run again: nothing is retried until it passes
+                    failed += 1
             todo = again
-        print(f"{len(todo)} cells still without a valid repetition", flush=True)
-        return 1 if todo else 0
+        print(f"{len(todo)} cells still without a valid repetition, {failed} failed", flush=True)
+        return 1 if todo or failed else 0
     finally:
         net_down()
         print(f"session {session} {time.time() - t0:.0f}s", flush=True)

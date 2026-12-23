@@ -50,6 +50,25 @@ exact_errors() { # the module's output, the lines, newline-separated
     echo " ::error:: lines are not exactly: ${2//$'\n'/ then }"
   fi
 }
+# A problem unless `kept`, given only the two logs of a lane in <root>, exits
+# as the lane did and prints what it printed.
+kept_agrees() { # root, kernel, expected set
+  local root=$1 got=0 want=0 out
+  out=$([ -f "$1/artifacts/out.txt" ] && echo "$1/artifacts/out.txt" || echo "$1/out.txt")
+  if grep -q '^::error::' "$out"; then want=1; fi
+  mkdir "$root/kept"
+  cp "$root/artifacts/all-suites.log" "$root/artifacts/direct-lane.log" "$root/kept/"
+  (
+    cd "$root"
+    unset GITHUB_STEP_SUMMARY ZIG_LOCAL_CACHE_DIR
+    LANE_KERNEL=$2 EXPECTED_SKIPS=$3 bash .github/account-lane.sh kept kept
+  ) > "$root/kept.txt" 2>&1 || got=1
+  if [ "$got" != "$want" ] || ! cmp -s "$out" "$root/kept.txt"; then
+    echo " kept logs: exit $got, wanted $want, or other lines: $(head -n 2 "$root/kept.txt" | tr '\n' ' ')"
+  elif [ "$(ls "$root/kept")" != $'all-suites.log\ndirect-lane.log' ]; then
+    echo ' kept logs: something was written beside them'
+  fi
+}
 # A test binary that prints <binary>.output, on stderr as Zig's test
 # binaries report.
 stand_in() { # binary
@@ -357,6 +376,7 @@ EOF
     zero-exit-fail)
       errors='::error::failed on 6.12.115: sys.test.dynamic napi (test)'
       ;;
+    errors-were-logged) diagnostic='not the end of' ;;
     zero-exit-leak)
       errors='::error::leaked on 6.12.115: sys.test.dynamic napi (test-zc-slots-8)'
       ;;
@@ -398,6 +418,10 @@ EOF
   fi
   if [ -n "$step_summary" ] && [ "$(cat "$root/step-summary.md")" != "$step_summary" ]; then
     problem="$problem step summary differs"
+  fi
+  # What a lane kept gives, once more and without a suite, what the lane said.
+  if [ "$before_replay" = 0 ] && [ "$at_replay" = 0 ]; then
+    problem+=$(kept_agrees "$root" "$kernel" "$root/expected.tsv")
   fi
   if [ "$name" = replay-failure ] || [ "$name" = adapter-failure ]; then
     grep -Fq '== ' "$dir/direct-lane.log" || problem="$problem lost replay framing"
@@ -523,6 +547,7 @@ captured_lane_case() { # name, expected exit, kernel, verdict line, then the ::e
   if grep -qv -e '^::error::' -e '^Run directly: ' "$root/out.txt"; then
     problem="$problem printed more than the checker's diagnostics"
   fi
+  problem+=$(kept_agrees "$root" "$kernel" "$captured/expected-skips.tsv")
   # The replay reproduces the run's own output, suite by suite, but for the
   # lane adapter's first line and where the cache was.
   if ! cmp -s <(sed 's#^== .*/o/#== #' "$root/artifacts/direct-lane.log") \
@@ -591,7 +616,13 @@ base_log | case_ relative-artifacts 0 6.12.115
 base_log | case_ default-cache 0 6.12.115
 base_log | case_ 'paths with spaces' 0 6.12.115
 
+# A suite whose tests all report OK and which exits 1 all the same: the kept
+# logs have no exit status, only the runner's last words.
+base_log | sed '$a 2 errors were logged.' | case_ errors-were-logged 1 6.12.115
+
 required_log | required_case required-clean 0 --
+required_log | sed '$a 1 tests leaked memory.' | required_case required-leaked-at-the-end 1 \
+  '::error::every test reported OK, but not the end of step.log: 1 tests leaked memory.' --
 required_log | sed 's/^2\/3 /2\/4 /' | required_case required-bad-total 1 \
   '::error::invalid result stream in {log}' --
 required_log | sed '/^OK$/a FAIL' | required_case required-double-verdict 1 \

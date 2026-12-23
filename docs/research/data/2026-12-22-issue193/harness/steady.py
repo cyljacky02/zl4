@@ -31,11 +31,12 @@ class EdgeCounters(threading.Thread):
 
 
 def witness(gens, sinks, d=None, secs=None):
-    """Reasons why this cell cannot speak about the proxy; empty means the load side kept up."""
-    w, bad = PLAN["witness"], []
+    """(invalid, failures). Invalid: reasons why this cell cannot speak about the proxy; empty means the load side kept up.
+    Failures: a message of this very run at the wrong recipient, or damaged. They are the contender's, and no reason to repeat."""
+    w, bad, failures = PLAN["witness"], [], []
     for n, g in gens.items():
         if g is None:
-            bad.append(f"{n}: no report")
+            failures.append(f"{n}: no report")
             continue
         # A TCP message waits for its connection, so its send lag is the proxy's doing and says nothing about the generator.
         # An overload has only to be kept up. On a veth pair its sender also pays for what each datagram costs at the proxy's
@@ -45,9 +46,9 @@ def witness(gens, sinks, d=None, secs=None):
             bad.append(f"{n}: generator late, p99 {g['gen']['lag_us']['p99']} us")
         if g["gen"]["rx_sock_drops"] > w["gen_rx_drops"]:
             bad.append(f"{n}: generator dropped {g['gen']['rx_sock_drops']} replies")
-        for k in ("foreign", "stale"):
+        for k, to in (("stale", bad), ("foreign", failures), ("corrupt", failures)):
             if g[k]:
-                bad.append(f"{n}: {g[k]} {k} messages")
+                to.append(f"{n}: {g[k]} {k} messages")
     for n, s in sinks.items():
         if isinstance(s, dict) and "/udp" in n and s["sock_drops"] > w["sink_drops"]:
             bad.append(f"{n}: receiver dropped {s['sock_drops']}")
@@ -55,7 +56,7 @@ def witness(gens, sinks, d=None, secs=None):
         st = sum(d["cpu"][c]["steal"] for c in d["cpu"]) / HZ / (secs * len(d["cpu"]))
         if st > w["steal_frac"]:
             bad.append(f"steal {st:.3f}")
-    return bad
+    return bad, failures
 
 
 def directions(g, s):
@@ -135,6 +136,7 @@ class Cell:
     def open(self):
         self.a = counters()
         if self.c:
+            self.born = set(self.c.pids())
             self.pid = self.c.pids()[0]
             self.d0 = udp_drops(self.pid)
             self.sm = Sampler([self.pid])
@@ -143,16 +145,21 @@ class Cell:
     def close(self, listeners):
         """(generators, sinks, counter changes, what goes into every row)"""
         d = delta(self.a, counters())
-        series, drops = None, {}
+        series, drops, died = None, {}, []
         if self.c:
+            # Killed for its memory, NGINX's worker is started again by its master: that is a result, and stays in mem_events.
+            gone = len(self.born - set(self.c.pids()))
+            if gone and not (d["mem_events"].get("oom_kill") and all(p.poll() is None for p in self.c.procs)):
+                died = [f"the contender died: {gone} of its {len(self.born)} processes are gone"]
             series = self.sm.stop()
             drops = {k: v - self.d0.get(k, 0) for k, v in udp_drops(self.pid).items()}
             own = [l for i in range(2) for l in sh(["ip", "netns", "exec", "lp", "curl", "-s", "-m", "2", f"http://127.0.0.1:{9600 + i}/metrics"], check=False).splitlines()
                    if re.match(r"zl4_(udp_(failed|rejected|dropped|flows_refused)|cell_shed|conns_rejected)", l) and not l.endswith(" 0")]
         g, s = self.L.finish()
+        invalid, failures = witness(g, s, d, d["t"] / 1e9)
         row = {"identity": self.c.identity() if self.c else {"contender": "direct"}, "gen": {n: v["gen"] for n, v in g.items() if v},
                "conn": {n: {k: x for k, x in v["conn"].items() if k != "log"} for n, v in g.items() if v and "conn" in v},
-               "mem_events": d["mem_events"], "invalid": witness(g, s, d, d["t"] / 1e9), "kernel_counters": {"snmp": d["snmp"], "softnet": d["softnet"], "slow_q": d["slow_q"]}}
+               "mem_events": d["mem_events"], "invalid": invalid, "failures": died + failures, "kernel_counters": {"snmp": d["snmp"], "softnet": d["softnet"], "slow_q": d["slow_q"]}}
         if self.c:
             row |= {"rejected": rejected(g, s, drops, listeners), "own_counters": own, "memory_series": series, "memory": memory_use(series)}
         return g, s, d, row

@@ -27,6 +27,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import os
 import re
 import subprocess as sp
 import sys
@@ -68,7 +69,14 @@ GROUPS = {
 PRODUCT = ' '.join(GROUPS.values()).split()
 LAB = dict(timed='cell_sustain'.split(), adapter='''adapter_moves adapter_refusals adapter_recovery negative_adapter_recovery
     adapter_retiring together'''.split())
-UNIT_LOGS = 'worker-4 worker-8 slot-mask-4 slot-mask-8 benchmark attempt-store'.split()
+# test.yml's Required steps: the log each keeps, and what it asks of it with
+# `account-lane.sh required`. qualify_test.py holds the two together.
+MASK = ('--exactly', 'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line',
+        'metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum',
+        'worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification',
+        'worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications')
+UNIT_LOGS = {'worker-4': (), 'worker-8': (), 'slot-mask-4': MASK, 'slot-mask-8': MASK, 'benchmark': (),
+             'attempt-store': ('--count', 'validation_store.test.', '21')}
 
 
 def sha256(data):
@@ -146,8 +154,18 @@ def one_dir(root, pattern):
     return found[0] if len(found) == 1 else None
 
 
-def unit(v, where, d, commit, kernel):
-    """test.yml's unit suites, from the logs the job kept."""
+def accounted(kernel, *argv):
+    """What .github/account-lane.sh, the lanes' own accounting, says against
+    these kept logs, with this checkout's list of suites and skips."""
+    env = {k: x for k, x in os.environ.items() if k not in ('EXPECTED_SKIPS', 'GITHUB_STEP_SUMMARY', 'BASH_ENV')}
+    p = sp.run(['bash', str(HERE / 'account-lane.sh'), *map(str, argv)], cwd=ROOT, env=env | dict(LANE_KERNEL=kernel), capture_output=True, text=True)
+    said = [ln.removeprefix('::error::') for ln in (p.stdout + p.stderr).splitlines() if ln.startswith('::error::')]
+    return said or ([f'account-lane.sh exited {p.returncode}: {p.stderr.strip()[-200:]}'] if p.returncode else [])
+
+
+def unit(v, where, d, commit, kernel, mode):
+    """test.yml's unit suites, from the logs the job kept and nothing that it
+    made of them."""
     if d is None:
         return v.add(where, 'unit suites', ['no artifact, or several'], missing=True)
     bad = []
@@ -155,26 +173,19 @@ def unit(v, where, d, commit, kernel):
         read = lambda n: (d / n).read_text(errors='replace')
         if read('environment.log').splitlines()[0] != commit:
             bad.append(f"ran on {read('environment.log').splitlines()[0]}")
-        log = read('all-suites.log')
-        if not log.startswith('# lane kernel: ' + ('' if kernel == 'runner' else kernel + '-')):
-            bad.append(f'wrong kernel: {log.splitlines()[0][:100]}')
-        rows = [ln.split('\t') for ln in read('results.tsv').splitlines()]
-        count = {s: sum(r[2] == s for r in rows) for s in ('OK', 'SKIP')}
-        bad += [f'{r[0]}: {r[1]}: {r[2]}' for r in rows if r[2] not in count]
-        m = re.search(r'^Build Summary: (\d+)/(\d+) steps succeeded; (\d+)/(\d+) tests passed \((\d+) skipped\)$', log, re.M)
-        if not m or m[1] != m[2] or [int(m[3]), int(m[5])] != [count['OK'], count['SKIP']] or not count['OK']:
-            bad.append('the build summary and the tests by name do not agree')
-        want = {tuple(ln.split('\t')) for ln in read('skips-expected.tsv').splitlines()}
-        skipped = {(r[0], r[1]) for r in rows if r[2] == 'SKIP'}
-        bad += [f'skipped without leave: {t}' for _, t in sorted(skipped - want)] + [f'expected to skip, and did not: {t}' for _, t in sorted(want - skipped)]
-        suites = {ln.split('\t')[0] for ln in (HERE / 'zig-suites.tsv').read_text().splitlines() if ln and ln[0] != '#'}
-        bad += [f'suite {s} did not run' for s in sorted(suites - {r[0] for r in rows})]
-        for n in UNIT_LOGS:
-            text = read(n + '.log')
-            ran, ok = len(re.findall(r'^\d+/\d+ ', text, re.M)), re.search(r'^All (\d+) tests passed\.$', text, re.M)
-            if not ok or int(ok[1]) != ran or not ran:
-                bad.append(f'{n}: {ran} tests started, and not all passed')
-    except (OSError, IndexError, ValueError) as e:
+        for n in ('all-suites', 'direct-lane', *UNIT_LOGS):
+            line = read(n + '.log').partition('\n')[0]
+            if not re.match('# lane kernel: ' + (r'\S+ \(runner\)$' if kernel == 'runner' else re.escape(kernel) + '-'), line):
+                bad.append(f'{n}: wrong kernel: {line[:100]}')
+        built = set(re.findall(r'\+- compile test \S+ (\w+) native ', read('all-suites.log')))
+        if built != {mode}:
+            bad.append(f'the suites were built {sorted(built)}, not {mode}')
+        if not re.search(r'^Build Summary: .* tests passed \(\d+ skipped\)$', read('all-suites.log'), re.M):
+            bad.append('all-suites: no summary of its tests')
+        bad += accounted(kernel, 'kept', d)
+        for n, asked in UNIT_LOGS.items():
+            bad += [f"{n}: {x.replace(str(d) + '/', '')}" for x in accounted(kernel, 'required', d / f'{n}.log', *asked)]
+    except (OSError, IndexError) as e:
         bad.append(f'unreadable: {type(e).__name__}: {e}')
     v.add(where, 'unit suites', bad)
 
@@ -189,7 +200,7 @@ def ci(v, root, commit, work):
         v.add('x86_64', 'test.yml run on the candidate', ['no ci/run.json'], missing=True)
     for kernel in ('runner', *X86_KERNELS):
         for mode in ('debug', 'fast'):
-            unit(v, f'x86_64 {kernel} {mode}', one_dir(root, f'correctness-{kernel}-{mode}-*'), commit, kernel)
+            unit(v, f'x86_64 {kernel} {mode}', one_dir(root, f'correctness-{kernel}-{mode}-*'), commit, kernel, mode)
     binary = one_dir(root, 'process-wire-binary-*/zl4')
     digest = built(v, 'x86_64', binary, commit, 'process-wire-binary')
     for kernel in X86_KERNELS:
@@ -239,8 +250,10 @@ def arm64(v, root, commit, work):
 
 
 def matched_cost(v, root, commit):
-    """#184's lanes, by its own verifier, on the archives it exported."""
-    tool = ROOT / 'test/wire/udp_matched_cost_verify_v4.py'
+    """#184's lanes, by its own verifier, on the archives it exported. The
+    profile asked for is D. That contract has a fallback, Dd, which stands only
+    if it qualifies on both kernels: it is reported, and is no pass of D."""
+    tool, qualify = ROOT / 'test/wire/udp_matched_cost_verify_v4.py', {}
     for kernel in ARM_KERNELS:
         where, archive, manifest = f'arm64 {kernel}', root / f'matched-cost/{kernel}.tar.gz', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
         gone = [what for what, there in ((f'{tool.name} is not in this tree', tool.exists()), ('no committed manifest', manifest), ('no exported lane', archive.exists())) if not there]
@@ -254,11 +267,20 @@ def matched_cost(v, root, commit):
             v.add(where, "#184's matched-cost lane", [f'its verifier said nothing: {p.stderr.strip()[-200:]}'])
             continue
         bad = [] if said.get('source') == commit else [f"of {said.get('source')}"]
+        if not re.match(re.escape(kernel) + '[-+]', str(said.get('kernel'))):
+            bad.append(f"a lane of kernel {said.get('kernel')}, not {kernel}")
         if said.get('status') != 'decided':
             bad.append(f"{said.get('status')}: {str(said.get('problems'))[:300]}")
-        elif 'D' not in (said.get('config_qualifying') or ()):
-            bad.append(f"D does not qualify; {said.get('config_qualifying')} do")
+        elif not bad:
+            qualify[kernel] = said.get('config_qualifying') or ()
+            if 'D' not in qualify[kernel]:
+                bad.append(f"D does not qualify, but {', '.join(qualify[kernel]) or 'no arm'}")
         v.add(where, "#184's matched-cost lane", bad)
+    if len(qualify) == len(ARM_KERNELS) and not all('D' in q for q in qualify.values()):
+        fallback = all('Dd' in q for q in qualify.values())
+        v.add('arm64', "#184's profile D", [
+            "its fallback Dd qualifies on both kernels and is the profile by #184's contract v4; the profile asked for here is D"
+            if fallback else 'and its fallback Dd does not qualify on both kernels: #184 is not complete'])
 
 
 def comparison(v, root, commit, digest):
