@@ -4,8 +4,9 @@
     python3 -IB test/wire/udp_matched_cost_verify_v4.py EVIDENCE --manifest M [--export OUT.tar.gz]
 
 EVIDENCE is the lane's RUN directory, or an archive that --export wrote. The
-rules, thresholds and verdict are the v3 verifier's own code, not a copy. v4
-changes only where the identities come from: the manifest M, one per kernel.
+rules, thresholds and verdict are the v3 verifier's own code, not a copy, but
+for one reading (`recompute`). Otherwise v4 changes only where the identities
+come from: the manifest M, one per kernel.
 M must be in the history of the checkout it lies in, added by exactly one
 commit, unchanged since, and committed before the lane's first row started;
 a shallow or rebased checkout therefore fails. M must also name the driver
@@ -40,10 +41,11 @@ import udp_matched_cost_verify as V  # noqa: E402
 import udp_matched_cost_verify_v3 as V3  # noqa: E402
 
 KERNELS = ('6.12.115', '6.18.68')
-SHOWN = ('status', 'qualifying', 'config_qualifying', 'recommended', 'copy_only', 'controls_raw', 'problems')
+SHOWN = ('status', 'qualifying', 'config_qualifying', 'recommended', 'copy_only', 'controls_raw', 'mutant_below_zero', 'problems')
 RUN = '/RUN'
 LOCAL = re.compile('/(home|Users|root|tmp)/')
 require = V.require
+frozen_recompute = V.recompute
 
 
 def sha256(data):
@@ -90,6 +92,33 @@ def identity(data):
     return one['kernel'], one['boot'], commit
 
 
+def below_zero(r):
+    """The row's cell byte readings at or above 2^63: an unsigned counter that
+    gave back more than it was charged."""
+    ret = r.get('retention') or {}
+    read = dict(peak_cell_bytes=ret.get('peak_cell_bytes'), cell_bytes_peak=ret.get('cell_bytes_peak'),
+                end_cell_bytes=(ret.get('end') or {}).get('cell_bytes'))
+    return {k: v for k, v in read.items() if type(v) is int and v >= 1 << 63}
+
+
+def recompute(r):
+    """The frozen rules, and what a cell byte counter below zero means.
+
+    The mutant Xm frees a copy's units while its send is in flight. The next
+    reply writes its own length there, so the completion gives back a length
+    that was not charged. Its counter is then the planted damage, reported and
+    not compared: which of two such peaks is larger is chance. Every other
+    check of the row stays. In any other arm the reading is a contradiction.
+    It is here because contract v2 pins udp_matched_cost_verify.py by hash."""
+    low = below_zero(r)
+    if r['arm'] != 'Xm':
+        require(not low, 'cell byte counter below zero')
+    elif low.keys() & {'peak_cell_bytes', 'cell_bytes_peak'}:
+        # Only check_retention's comparison of the two peaks reads this one.
+        r = dict(r, retention=dict(r['retention'], peak_cell_bytes=0))
+    return frozen_recompute(r)
+
+
 def verify(run, manifest):
     """The v3 verdict on the lane in directory `run`, with v4's identities."""
     try:
@@ -101,9 +130,11 @@ def verify(run, manifest):
         require(starts and when < min(starts), 'the manifest was not committed before the first row')
     except (OSError, ValueError, KeyError, IndexError, AttributeError) as e:
         return dict(status='invalid-identity', problems=dict(identity=[f'{type(e).__name__}: {e}']))
-    with mock.patch.multiple(V3, MANIFEST=Path(manifest), MANIFEST_SHA=sha256(data)):
+    with mock.patch.multiple(V3, MANIFEST=Path(manifest), MANIFEST_SHA=sha256(data)), \
+            mock.patch.object(V, 'recompute', recompute):
         v = V3.verify(rows, kernel, boot, 4, run / 'series')
-    return dict(v, kernel=kernel, source=commit)
+    return dict(v, kernel=kernel, source=commit,
+                mutant_below_zero={r['label']: low for r in rows if r.get('arm') == 'Xm' and (low := below_zero(r))})
 
 
 def export(run, out):

@@ -25,7 +25,8 @@ a row is seen. The 2026-12-21 record and its verdict stay as they are.
   detach and mutant patches are the frozen files. They are applied with one
   line of context, because the source around them has moved, and the build
   stops unless the lines that changed are exactly the patch's.
-- `udp_matched_cost_verify_v4.py` runs the v3 verifier's rule code. It
+- `udp_matched_cost_verify_v4.py` runs the v3 verifier's rule code, with the
+  one exception of 2026-12-23 below. It
   requires that the manifest was committed exactly once, is unchanged, and was
   committed before the first counted row started. The manifest's commit must
   reach other branches by merge: a rebase or squash gives it a later date.
@@ -99,6 +100,43 @@ has 4,194,304, as `wmem_max` was on 2026-12-21. The kernel therefore caps the
 arm's `sndbuf` reaches that limit. A datagram lost to a full client buffer is
 counted as a receive error, as before; the smoke row had none. No setting is
 changed, and the lanes are not compared with each other.
+
+## Changed on 2026-12-23, after rehearsal rows had been seen
+
+**What was seen.** A full 40-row lane on 6.12.115 with `26f4cb33`, run as a
+rehearsal and not counted. The verdict was `invalid-contradiction`, for one
+reason: `Xm-b3: cell peak`. No row of `D` or `Dd` failed a gate of its own;
+`D` had one invalid row, for probe slip. With the change below the same rows
+are `decided`: `D` qualifies on three valid rows, and `Dd` does not, because
+its row in block 2 cost 2.14 times the cheapest row (`cpu-2x`).
+
+**Why.** In all four rows of the mutant `Xm`, and in no other arm, the cell's
+byte counter had run below zero, and reads near 2^64. The mutant frees a
+copy's units while its send is in flight; the next reply writes its own length
+there, and the completion then gives back a length that was not charged. The
+frozen verifier requires that the sampled peak is not above the recorded one.
+Between two such readings that is chance: it held in three rows and failed in
+one. The four `Xm` rows of 2026-12-21 had the same readings and passed by the
+same chance.
+
+**What changed**, in `udp_matched_cost_verify_v4.py` only:
+
+- In `Xm`, a cell byte reading at or above 2^63 is reported as the mutant's
+  own damage (`mutant_below_zero`), and the two peaks are then not compared.
+  Every other check of the row stays, and so does its duty to fail
+  `integrity` in every row.
+- In any other arm the same reading is now a contradiction by itself. Before,
+  it was one only if the two peaks happened to be in the wrong order.
+
+**What did not change.** Nothing about `D`, `Dd` or any other candidate, no
+threshold, no gate, no control, nothing the driver does, and not how `D` is
+read. For every arm but `Xm` the change can only refuse more. The v1 to v3
+files stay as they are, and the 2026-12-21 rows keep their verdict.
+
+**Timing.** A counted lane on 6.12.115 (`e7aa1123`) had started before this
+change was written. The rule was written from the rehearsal and the
+2026-12-21 rows; of the counted lane only the log of exit codes was seen, and
+that afterwards. The change applies to every v4 lane alike.
 
 ## Not claimed
 

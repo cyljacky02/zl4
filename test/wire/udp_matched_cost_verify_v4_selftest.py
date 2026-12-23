@@ -55,11 +55,12 @@ class V4Checks(unittest.TestCase):
         self.git('commit', '-qm', name, **kw)
         return path
 
-    def lane(self, name, kernel, boot):
+    def lane(self, name, kernel, boot, edit=lambda r: None):
         run = self.root / 'home' / name
         (run / 'series').mkdir(parents=True)
         rows = []
         for i, r in enumerate(S.lane()):
+            edit(r)
             r = T.v2row(r, run / 'series')
             build = T.V.ARMS[r['arm']][4]
             r.update(kernel=kernel, boot_id=boot, sha256=BUILDS[build][0], version=BUILDS[build][1],
@@ -121,6 +122,45 @@ class V4Checks(unittest.TestCase):
         mixed[5] = other[5]
         self.write(self.run, mixed)
         self.assertEqual(V4.verify(self.run, path)['status'], 'invalid-identity')
+
+    def below_zero(self, label, sampled, recorded):
+        """The verdict on a lane where one row's cell byte peaks read as these."""
+        def edit(r):
+            if r['label'] == label:
+                r['retention'].update(peak_cell_bytes=sampled, cell_bytes_peak=recorded)
+        path = self.root / 'm.txt'
+        path = path if path.exists() else self.commit(self.text)
+        return V4.verify(self.lane(f'{label}-{sampled}', self.kernel, self.boot, edit), path)
+
+    def test_the_mutants_byte_counter_below_zero_is_its_own_damage(self):
+        frozen = S.run(S.lane())
+        # The rehearsal's Xm-b3, then its b1: only the order of the two differs.
+        for sampled, recorded in ((2**64 - 532, 2**64 - 1081), (2**64 - 1030, 2**64 - 210)):
+            v = self.below_zero('Xm-b3', sampled, recorded)
+            self.assertEqual(v['status'], 'decided', v['problems'])
+            self.assertEqual(v['qualifying'], frozen['qualifying'])
+            self.assertEqual(v['mutant_below_zero'], {'Xm-b3': dict(peak_cell_bytes=sampled, cell_bytes_peak=recorded)})
+
+    def test_a_byte_counter_below_zero_is_a_contradiction_in_any_other_arm(self):
+        # Ordered as the comparison of the two would let them pass.
+        for label in ('D-b1', 'X-b2', 'P2-b4'):
+            v = self.below_zero(label, 2**64 - 1030, 2**64 - 210)
+            self.assertEqual(v['status'], 'invalid-contradiction', label)
+            self.assertEqual(v['problems']['contradiction'], [f'{label}: cell byte counter below zero'])
+
+    def test_the_mutants_other_checks_stay(self):
+        # Readings above zero are compared as before.
+        self.assertIn('Xm-b3: cell peak', self.below_zero('Xm-b3', 300001, 300000)['problems']['contradiction'])
+
+        def harmless(r):
+            if r['label'] == 'Xm-b3':
+                r['retention'].update(peak_cell_bytes=2**64 - 532, cell_bytes_peak=2**64 - 1081)
+                r['integrity'].update(corrupt_n=0, corrupt=[])
+                r['gate_failures'].remove('integrity')
+                r['integrity_failed'] = False
+                r['violations'].pop(0)
+        v = V4.verify(self.lane('harmless', self.kernel, self.boot, harmless), self.root / 'm.txt')
+        self.assertEqual(v['status'], 'invalid-controls', v['problems'])
 
     def test_an_export_repeats_the_verdict_without_local_names(self):
         path, out = self.commit(self.text), self.root / 'out.tar.gz'
