@@ -344,6 +344,7 @@ def fetch(run, root):
 
 
 def main():
+    pw.needs_python('qualify.py')
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list')

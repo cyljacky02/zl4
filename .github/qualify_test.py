@@ -11,6 +11,7 @@ import json
 import re
 import shlex
 import shutil
+import subprocess as sp
 import sys
 import tempfile
 from pathlib import Path
@@ -93,7 +94,7 @@ def control(case, name):
         'clean': lambda: dict(account=account()), 'loss-up': lambda: dict(account=account(missing=2, **up)),
         'loss-down': lambda: dict(account=account(missing=2, **down)), 'dup': lambda: dict(account=account(dup=2)),
         'corrupt': lambda: dict(account=account(corrupt=2, missing=2), failures=['g: 2 corrupt messages']), 'late': lambda: dict(account=account(late=2)),
-        'tcp-corrupt': lambda: dict(account=account(corrupt=2), failures=['g: 2 corrupt messages']), 'tcp-loss-down': lambda: dict(account=account(missing=2)),
+        'tcp-corrupt': lambda: dict(account=account(corrupt=2), failures=['g: 2 corrupt messages']), 'tcp-loss-down': lambda: dict(account=account(missing=2, foreign=1), failures=['g: 1 foreign messages']),
         'dead': lambda: dict(account=account(ontime=0), failures=['the contender died: 1 of its 1 processes are gone']), 'weak-generator': lambda: dict(invalid=['late']),
         'foreign': lambda: dict(account=account(foreign=2), failures=['g: 2 foreign messages']),
         'not-forwarded': lambda: dict(account=account(missing=2, **up), **lost(2, 0)),
@@ -423,6 +424,11 @@ def main():
         r'account-lane\.sh required "\$log"((?:[^;\\]|\\\n)*); then', (HERE / 'workflows/test.yml').read_text())]
     say("the verdict asks of the Required logs what test.yml's steps ask", asked == [q.UNIT_LOGS[n] for n in ('worker-4', 'slot-mask-4', 'benchmark', 'attempt-store')]
         and 'expected=21\n' in (HERE / 'workflows/test.yml').read_text(), asked)
+    for tool, argv in (('qualify', ['verdict', '--commit', COMMIT, '--evidence', '/nowhere']), ('process_wire', ['checks', '/nowhere'])):
+        p = sp.run([sys.executable, '-Bc', f'import sys; sys.path.insert(0, {str(HERE)!r}); import {tool} as t; sys.version_info = (3, 9, 6); '
+                    f'sys.argv = {[tool + ".py", *argv]!r}; sys.exit(t.main())'], capture_output=True, text=True)
+        say(f'{tool}.py refuses an old Python at once', p.returncode == 1 and not p.stdout and p.stderr == f'{tool}.py needs Python 3.12 or later, and this is 3.9.6\n',
+            p.stderr[-300:])
     if failed:
         print(f'::error::qualify_test.py: {len(failed)} failed: {", ".join(failed)}')
     return 1 if failed else 0

@@ -15,7 +15,7 @@ directory has the tools it needs and will have the record of the counted run.
 | 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 7 + at most 45 (`cell_sustain`, #185) |
 | 4 | #184's lane, by its [contract v4](../../2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
 | 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison` | the comparison guest, host otherwise idle | 95 |
-| 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C` | 1 |
+| 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 
 `.github/qualify.py`'s head says where in `$E` each result goes. Step 5's
 tables: `harness/analyse.py $E/comparison/rows.jsonl.gz $E/comparison/SESSION.json`.
@@ -100,7 +100,8 @@ CPU, a message of another run. It then runs again after the plan, twice at
 most. No cell is excluded for its result, and every attempt stays in the rows.
 
 A contender that does not start or dies, a message of this run at the wrong
-recipient or damaged, and a cell that ends without a result are `failures`.
+recipient or damaged, a TCP reply in the place of an earlier one, and a cell
+that ends without a result are `failures`.
 Such a cell keeps its place and is not run again, and the session is not
 valid. NGINX's master starts a worker again that was killed for its memory:
 that is a result, in the row's `mem_events`.

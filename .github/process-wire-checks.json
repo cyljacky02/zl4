@@ -3,12 +3,12 @@
  "made_from": [
   "443f0561b3f4dfb1f0b8710b1314b8f902140bfa 6.12 aarch64 product",
   "443f0561b3f4dfb1f0b8710b1314b8f902140bfa 6.18 aarch64 product",
+  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 aarch64 adapter",
+  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 aarch64 product",
   "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.12 x86_64 product",
-  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 x86_64 product",
-  "afe4c3f35e9a897d2ab13943a29cb44522dc9244 6.12 aarch64 adapter",
-  "afe4c3f35e9a897d2ab13943a29cb44522dc9244 6.12 aarch64 product",
-  "afe4c3f35e9a897d2ab13943a29cb44522dc9244 6.18 aarch64 adapter",
-  "afe4c3f35e9a897d2ab13943a29cb44522dc9244 6.18 aarch64 product"
+  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 aarch64 adapter",
+  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 aarch64 product",
+  "9f4167eafe5f3f6d09063b770ade41f1f1fa9f65 6.18 x86_64 product"
  ],
  "suites": {
   "negative_driver_outputs": [

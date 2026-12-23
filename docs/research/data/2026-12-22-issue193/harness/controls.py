@@ -12,17 +12,17 @@ def clean(r):
     return r["status"] == "ok" and not r["invalid"] and not r["failures"] and a["offered"] > 0 and not any(a[k] for k in ("missing", "late", "dup", "corrupt", "foreign", "stale"))
 
 
-def only(want, *others):
-    """`want` and none of `others`; and a damaged message, and nothing else, is a failure of the contender."""
+def only(want, *others, failure=None):
+    """`want` and none of `others`; and reported as this failure of the contender, or as none."""
     return lambda r: (r["status"] == "ok" and bool(want(account(r))) and not any(account(r)[o] for o in others)
-                      and all("corrupt" in x for x in r["failures"]) and bool(r["failures"]) == (account(r)["corrupt"] > 0))
+                      and bool(r["failures"]) == bool(failure) and all(failure in x for x in r["failures"]))
 
 
 PLANTS = {
     "loss-up:0.01": only(lambda a: a["up"]["missing"] > 0 and a["down"]["missing"] == 0, "dup", "corrupt", "late"),
     "loss-down:0.01": only(lambda a: a["up"]["missing"] == 0 and a["down"]["missing"] > 0, "dup", "corrupt", "late"),
     "dup:0.01": only(lambda a: a["dup"] > 0 and a["missing"] == 0, "corrupt", "late"),
-    "corrupt:0.01": only(lambda a: a["corrupt"] > 0 and a["corrupt"] == a["missing"], "dup", "late"),
+    "corrupt:0.01": only(lambda a: a["corrupt"] > 0 and a["corrupt"] == a["missing"], "dup", "late", failure="corrupt"),
     "late:0.01:80": only(lambda a: a["late"] > 0 and a["missing"] == 0, "dup", "corrupt"),
 }
 
@@ -34,8 +34,9 @@ def port(r):
 # case: (workload, its arguments, the rule the row must meet)
 CASES = {f"C-clean-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE), clean) for n in ("direct", "zl4", "zl4-nocell", "nginx")}
 CASES |= {f"C-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE, plant=[p]), ok) for n in ("direct", "zl4", "nginx") for p, ok in PLANTS.items()}
-CASES |= {f"C-tcp-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="rr64", grid=RATE, plant=[p]), only(lambda a, k=k: a[k] > 0))
-          for n in ("zl4", "nginx") for p, k in (("corrupt:0.001", "corrupt"), ("loss-down:0.001", "missing"))}
+# On a TCP connection a lost reply is seen as the next one in its place, which the generator counts as foreign.
+CASES |= {f"C-tcp-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="rr64", grid=RATE, plant=[p]), only(lambda a, k=k: a[k] > 0, failure=f))
+          for n in ("zl4", "nginx") for p, k, f in (("corrupt:0.001", "corrupt", "corrupt"), ("loss-down:0.001", "missing", "foreign"))}
 CASES |= {f"C-dead-{n}": ("w1", dict(name=n, kind=k, grid=RATE, dead=True), lambda r: r["status"] == "ok" and account(r)["ontime"] == 0 and account(r)["offered"] > 0
                         and any("died" in x for x in r["failures"]))
           for n, k in (("zl4", "udp64"), ("nginx", "churn"))}

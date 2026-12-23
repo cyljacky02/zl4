@@ -1103,6 +1103,12 @@ def report(kernels, a):
     return 1 if failed else 0
 
 
+def needs_python(tool):
+    """Ends `tool` at once, in one sentence, under a Python that would fail it halfway."""
+    if sys.version_info < MIN_PYTHON:
+        sys.exit(f"{tool} needs Python {'.'.join(map(str, MIN_PYTHON))} or later, and this is {'.'.join(map(str, sys.version_info[:3]))}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -1124,6 +1130,8 @@ def main():
     c.add_argument('--compare', action='store_true')
     c.add_argument('evidence', type=Path, nargs='+')
     a = ap.parse_args()
+    if a.cmd != 'run':  # whose record of the guest names it
+        needs_python('process_wire.py')
     if a.cmd == 'checks':
         return checks(a.evidence, a.compare)
     if a.cmd == 'plan':
