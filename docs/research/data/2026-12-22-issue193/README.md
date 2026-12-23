@@ -14,11 +14,22 @@ directory has the tools it needs and will have the record of the counted run.
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
 | 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 7 + at most 45 (`cell_sustain`, #185) |
 | 4 | #184's lane, by its [contract v4](../../2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
-| 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison` | the comparison guest, host otherwise idle | 95 |
+| 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
 | 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 
 `.github/qualify.py`'s head says where in `$E` each result goes. Step 5's
-tables: `harness/analyse.py $E/comparison/rows.jsonl.gz $E/comparison/SESSION.json`.
+tables: `harness/analyse.py $E/comparison/N/rows.jsonl.gz $E/comparison/N/SESSION.json`.
+
+Steps 3, 4 and 5 go by the contract's rule on the host's load. Each set, that
+is each word after `OUT` in step 3, each lane and the comparison, has a place of
+its own, `1` and then `2` if that was void, and there a log:
+
+1. `hostload.sh PLACE/hostload.log &`, and wait until that file is there: the
+   host has then been quiet for ten minutes;
+2. the set;
+3. after one more sample, `SIGTERM` to `hostload.sh`;
+4. `.github/qualify.py load PLACE/hostload.log`: exit 3 means void, and only
+   then does the set run again.
 
 ## The comparison
 

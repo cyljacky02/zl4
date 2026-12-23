@@ -1,6 +1,7 @@
 # #193 contract: qualifying the integrated candidate of #167
 
-Committed before any counted row. It fixes which binary is judged, where, by
+Committed before any counted row; one rule, on the host's load, was added after
+some had been seen, and is marked so. It fixes which binary is judged, where, by
 which rows, against which bounds, and when the answer is no. The numbers are
 the closing decisions of 2026-12-22 for #167. A change after the first counted
 row is a new version of this file; rows keep the version they ran under.
@@ -34,6 +35,10 @@ And one thing is said that was not: a case may set itself up more than once,
 as below. Before, a setup that chance missed was a red row that said nothing
 about the candidate.
 
+**Changed on 2026-12-23 again, after counted rows had been seen:** the section
+"The host's load". It says which rows, and why the rule does not favour a
+result. No bound and no check of any row is changed by it.
+
 ## The candidate
 
 One full 40-character commit, frozen by the lead. Every row must come from a
@@ -63,6 +68,80 @@ binary built from it:
 | arm64, comparison guest | 6.18.68 | the comparison below, nothing else |
 
 All of them are required. None stands in for another.
+
+### The host's load
+
+The arm64 guests share one Mac with other work. Every claim about time depends
+on that Mac having CPU to spare, and nothing inside a guest shows whether it
+had.
+
+A **set** is what runs as one: `product`, `timed` or `adapter` on one kernel,
+#184's lane on one kernel, or the comparison.
+
+- **Log.** A process on the host, outside every guest, writes down the load
+  average every 10 s for every set, from before its start until after its end
+  (`hostload.sh`, in the comparison's directory).
+- **Start.** A set starts only after the one-minute load has been under 3.0 for
+  ten minutes. The log begins with those ten minutes.
+- **Void.** A set in which the one-minute load was above 6.0 at more than six
+  samples in a row, or whose log has a gap of over 60 s, is void. That is
+  decided from the log alone, whatever the rows say, and for a set that passed
+  as well as for one that failed.
+- **Again.** A void set is kept with its log and listed in the verdict, and the
+  whole set runs again in a new place. Nothing else is ever run again.
+- **Counts.** A set that is not void counts, red or green. No row of it is
+  dropped, and no limit of any row changes. Each place has exactly one such
+  set, and it is the last one there.
+- **Refused.** A set without a log, with a log that does not cover the times of
+  its own rows, or that began on a host that was not quiet, is not void and is
+  not run again. The verdict is `NO-GO`. A log cut short is refused, not void:
+  otherwise cutting it would be a way to run a red set again.
+
+A set that is interrupted, because its host slept or its script was stopped,
+leaves a log that stops with it. When the next attempt begins, that log gets one
+more sample. The gap then shows, and the set is void like any other.
+
+**A void set hides nothing.** The verdict prints each of its red rows by name.
+A busy host may slow zl4; it may not make it wrong. So a red check that is not
+about time is a failure in a void set too, and no later set replaces it: a
+message that is wrong, lost, repeated or delivered to someone else, an account
+that does not add up, a zl4 that ended. `.github/process-wire-time.tsv` lists
+the checks that are about time, and those that only say that a case did not get
+its own setup. Every check that is not in that list counts as not about time,
+so a check that nobody thought of is a failure. A row whose driver gave up has
+no account of its messages: it is read for a zl4 that ended and for a connection
+that broke. In a void lane of #184 this holds for the gates of `D`, and for any
+product build that ends with a failure; in a void comparison, for `zl4` in each
+of its forms.
+
+**Added on 2026-12-23, after counted rows had been seen.** Until then this
+contract had no rule for a busy host but `NO-GO`. Seen by then:
+
+| Candidate | Counted rows | Load of the host | Result |
+| --- | --- | --- | --- |
+| `26f4cb33` | arm64 `product`, `adapter` and `timed`, both kernels | 2 to 4 | all passed |
+| `e7aa1123` | the same | 11 at the start of `product` and `adapter`, 1.5 to 4 later | all passed |
+| `e7aa1123` | #184's lane on 6.12.115 | 1.7 to 16 | stopped by three invalid rows in a row |
+| `5e76efb7` | arm64 `product` and `adapter`, both kernels | 10 to 14 | `product` red on both, `adapter` passed |
+
+In the last of these, with nothing offered, the flows of
+`udp_admission_pressure` made 1,000 to 3,500 exchanges a second, and not the
+usual 10,000; its control without any pressure was as slow. The load was
+another project's.
+
+Why this does not favour a result:
+
+- The rule reads the log and never the rows. It voids a set that passed just as
+  it voids one that failed. By this rule the green `product` sets of `e7aa1123`
+  could not have started, and could not have counted.
+- What a candidate gets again is a whole set, never a row, and only on account
+  of the host. A fault shows in the next set as it did in the void one.
+- If zl4 itself were what loads the host, every set would be void, none would
+  count, and there is no `GO` without one.
+- A fault that shows only on a busy host is still seen: above.
+- The limits were chosen from the load of these runs alone, 3 to 4 with two
+  guests at work and 1.5 to 3 with one, and before any set was judged by them.
+- No row of the candidates above counts for a later one.
 
 ## Bounds
 
@@ -205,18 +284,21 @@ Otherwise they are **not shown to**. The same sentence is given against
 `GO` only if all of this holds:
 
 1. every environment above is present, with the frozen commit, one digest per
-   build and the kernels named;
+   build and the kernels named, and on arm64 with exactly one set at each place
+   that is not void for the host's load;
 2. every suite and row required there is present once, carries the checks
    listed for it, and passes when judged again from the raw row;
 3. every planted fault was caught, for its own reason;
 4. the comparison is valid: its controls passed, every cell has five valid
    repetitions, and no attempt failed;
-5. this file, and the lists it refers to, are those of the frozen commit.
+5. no void set shows a failure that is not about time;
+6. this file, and the lists it refers to, are those of the frozen commit.
 
 Otherwise `NO-GO`, naming each reason. A missing environment, a skipped or
 repeated row, an invalid control or one failed hard guarantee is enough. A
 failed row is explained and repaired, and then the candidate is a new one:
-nothing is retried until it passes. Every attempt is kept.
+nothing is retried until it passes. Only a set that is void for the host's load
+runs again, by the rule above. Every attempt is kept.
 
 A setup is not an attempt. Some cases need what chance decides, as how the
 kernel spreads flows over two workers, or meet something that is there only for

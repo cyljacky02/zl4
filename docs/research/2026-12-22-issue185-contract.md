@@ -99,6 +99,14 @@ places further in the list. One run per kernel on the frozen candidate, arm64,
 6.12.115 and 6.18.68, each under the guest's timing lock with nothing else
 running. A capability shown on arm64 is not claimed as a deadline on x86_64.
 
+*Added on 2026-12-23, after counted rows had been seen* (two complete runs on
+each kernel, of two earlier candidates; all passed). "One run" means one that is
+not void for the host's load. [#193's contract](2026-12-22-issue193-contract.md)
+has the rule, under "The host's load", with what had been seen and why it does
+not favour a result. It voids a whole run, never a row or an attempt, and
+changes nothing in this file: what makes a row invalid, the five attempts and
+every bound stay.
+
 ## What makes a row invalid
 
 An invalid attempt says nothing about time. It is kept, and the row is run
