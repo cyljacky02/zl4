@@ -640,7 +640,8 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // (port_search.zig). A replacement's search costs the same and waits too,
     // unless it has a held socket, whose port needs none.
     const searches = &w.port_searches[@backingInt(family)];
-    if (drawn == null and !searches.mayAsk(sys.nowNs())) return refuseSource(w, moving);
+    const began = sys.nowNs();
+    if (drawn == null and !searches.mayAsk(began)) return refuseSource(w, moving);
     // A socket the process or kernel cannot provide is the proxy's
     // shortage: counted by reason and the backend is not blamed. Descriptor
     // and memory shortages are not logged; any other socket failure
@@ -652,11 +653,12 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     errdefer if (drawn) |d| d.rollback(w, family) else if (fd >= 0) sys.closeFd(fd);
     // Where the last search was long, the port behind the one it found is
     // tried first (port_search.zig). Taken, the socket is as it was, and the
-    // kernel is asked: what is accounted for is its search, not this.
+    // kernel is asked. That call is not part of what the search cost.
     const neighbour = &w.port_neighbours[@backingInt(family)];
     const guess: ?u16 = if (drawn == null) neighbour.take(&w.shared.automatic_ports) else null;
+    const guess_at = sys.nowNs();
     const guessed = if (guess) |p| sys.bindPort(fd, server.addr.family, p) else false;
-    const began = sys.nowNs();
+    const search_at = if (guess != null) sys.nowNs() else guess_at;
     // A connected datagram socket gives us source filtering and a plain recv
     // for the return path. The session exists only once that connect has
     // succeeded: before it, nothing is published, acquired or counted, and a
@@ -699,8 +701,8 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
         // other can be, and `settle` has asked the kernel after all.
         const held = guessed and (port == guess or port == 0);
         if (held) neighbour.hit(guess.?) else {
-            searches.asked(began, ended, port != null);
-            const long = ended -| began > port_search.FREE_NS;
+            searches.asked(began + (search_at -| guess_at), ended, port != null);
+            const long = ended -| search_at > port_search.FREE_NS;
             if (port) |p| neighbour.found(if (p != 0 or !long) p else (sys.localAddr(fd) catch sys.Addr{}).port, long);
         }
     }
