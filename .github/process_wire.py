@@ -831,6 +831,64 @@ def checks(paths, compare):
 
 
 # ---------------------------------------------------------------------------
+# A set that is void for the host's load (#193): what it shows all the same
+# ---------------------------------------------------------------------------
+
+TIME = Path(__file__).resolve().parent / 'process-wire-time.tsv'
+# What a driver without an account of its checks may say of zl4.
+ENDED = re.compile(rf'exited -(?!9\b)\d+|signal (?!9\b)\d+|SIG(?:SEGV|ABRT|BUS|ILL|FPE)|panic|{CUT_OFF}')
+
+
+@functools.cache
+def of_time():
+    """(suite, a pattern of check names) of every line of TIME."""
+    rows = [ln.split('\t') for ln in TIME.read_text().splitlines() if ln and ln[0] != '#']
+    return [(suite, why, re.compile('.*'.join(map(re.escape, check.split('*'))), re.S)) for suite, why, check in rows]
+
+
+def about_time(suite, check):
+    return any(name in ('*', suite) and rx.fullmatch(check) for name, _, rx in of_time())
+
+
+def shown(name, s, row):
+    """(what this red row shows that a busy host alone can do, what it cannot
+    do). A row whose driver gave up has no account: it is read for a zl4 that
+    ended and for a connection that broke."""
+    checks = row.get('checks') or {}
+    each = checks.items() if isinstance(checks, dict) else [(c.get('check'), c) if isinstance(c, dict) else ('?', c) for c in checks]
+    red = check_names(s, dict(checks={str(k): 0 for k, c in each if not (c is True or isinstance(c, dict) and c.get('ok') is True)}))
+    late, wrong = [k for k in red if about_time(name, k)], [k for k in red if not about_time(name, k)]
+    ended = [k for k in ('exit', 'exit_code', 'proxy_status', 'ended') if type(row.get(k)) is int and row[k] < 0 and row[k] != -signal.SIGKILL]
+    wrong += [f'zl4 ended with status {row[k]}' for k in ended]
+    if not red:
+        said = '; '.join(str(row[k]) for k in ('error', 'invalid', 'precondition', 'violations') if row.get(k)) or rejudged(s, row)[1] or 'it does not say why'
+        (wrong if ENDED.search(said) else late).append(f'no account: {said[:300]}')
+    return late, wrong
+
+
+def void_reading(lane):
+    """(its red rows by name, what a busy host cannot have done) of a set that
+    is void: `lane` is the directory with identity.json."""
+    red, wrong = {}, []
+    for name, s in SUITES.items():
+        path = lane / name / 'run/rows.jsonl'
+        if not path.exists():
+            continue
+        for ln in path.read_text().splitlines():
+            row = json.loads(ln)
+            if rejudged(s, row)[0] == 'pass':
+                continue
+            late, bad = shown(name, s, row)
+            for what in late + bad:
+                red.setdefault((name, what), []).append(row_id(s, row))
+            wrong += [f'{name}: {row_id(s, row)}: {x}' for x in bad]
+        if s.again:
+            for label, tried in attempts_in(lane / name).items():
+                wrong += [f'{name}: {r["label"]}: {x}' for r in tried if r.get('invalid') for x in beyond_lateness(r)]
+    return [f'{name}: {", ".join(rows)}: {what}' for (name, what), rows in red.items()], list(dict.fromkeys(wrong))
+
+
+# ---------------------------------------------------------------------------
 # plan
 # ---------------------------------------------------------------------------
 
@@ -881,6 +939,9 @@ def tree_problems():
     wanted = {(n, r.split('#')[0]) for n, s in SUITES.items() for r in s.rows}
     bad += [f'{CHECKS.name} has no checks for {n}: {c}: make it again from a lane that ran it' for n, c in sorted(wanted - listed)]
     bad += [f'{CHECKS.name} has checks for {n}: {c}, which no suite requires' for n, c in sorted(listed - wanted)]
+    named = {(n, c) for n, entries in json.loads(CHECKS.read_text())['suites'].items() for e in entries for c in e['checks']}
+    bad += [f'{TIME.name}: {suite}: no listed check is {rx.pattern}' for suite, why, rx in of_time()
+            if why not in ('time', 'setup') or not any(suite in ('*', n) and rx.fullmatch(c) for n, c in named)]
     # The adapter suites' binary is this source with this patch.
     got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
     if got.returncode != 0:
@@ -1002,7 +1063,7 @@ def run_suite(name, s, a, work, deadline):
             x = x.replace(k, v)
         return x
     end = min(deadline, time.monotonic() + 60 * s.minutes)
-    steps, problems, t0 = [], [], time.monotonic()
+    steps, problems, t0, began = [], [], time.monotonic(), round(time.time(), 1)
     todo = list(s.steps)
     for sid, argv, env in todo:
         with open(out / 'runner.out', 'a') as err, open(out / 'step.out', 'w+') as cap:
@@ -1045,7 +1106,7 @@ def run_suite(name, s, a, work, deadline):
         for pid in left:
             os.kill(pid, signal.SIGKILL)
     rcs = {st['id'] or name: st['rc'] for st in steps}
-    return dict(suite=name, seconds=round(time.monotonic() - t0, 1),
+    return dict(suite=name, began=began, ended=round(time.time(), 1), seconds=round(time.monotonic() - t0, 1),
                 steps=sum(not s.again or attempt_of(st['id'])[1] == 1 for st in steps), want_steps=len(s.steps), rcs=rcs,
                 problems=problems)
 

@@ -11,19 +11,27 @@ docs/research/2026-12-22-issue193-contract.md.
     qualify.py verdict --commit C --evidence DIR [--json FILE]
         Reads the raw rows and artifacts again and trusts no exit status, no
         summary and no conclusion of a run. One line per piece: present,
-        missing or failed. Then GO, or NO-GO with every reason. Exit 0 only
-        for GO. Run it in a clean checkout of C, or of a commit that adds
-        records alone.
+        missing or failed, or void for the host's load. Then GO, or NO-GO with
+        every reason. Exit 0 only for GO. Run it in a clean checkout of C, or
+        of a commit that adds records alone.
+    qualify.py load LOG
+        What the host-load rule says of one log, by the log alone. Exit 0: the
+        set counts, 3: it is void, 1: it is no log of a set.
 
 DIR holds:
     ci/run.json, ci/<artifact>/                     `fetch`
     bin/aarch64/zl4, bin/aarch64/zl4-adapter        build.sh of the comparison
-    arm64/<kernel>/{product,timed,adapter}/<kernel>/ process_wire.py's --out,
+    arm64/<kernel>/{product,timed,adapter}/N/<kernel>/ process_wire.py's --out,
                                                     or that packed as product.tar.gz ...
-    matched-cost/<kernel>.tar.gz                    #184's exported lanes
-    comparison/rows.jsonl.gz, comparison/SESSION.json
+    matched-cost/<kernel>/N/lane.tar.gz             #184's exported lanes, or as
+                                                    raw.tar.gz what a void one left
+    comparison/N/rows.jsonl.gz, comparison/N/SESSION.json
+N is 1, 2 ...: every attempt at a set has a place of its own, and in it
+hostload.log, which hostload.sh of the comparison's directory writes.
 """
 import argparse
+import calendar
+import gzip
 import hashlib
 import importlib.util
 import json
@@ -33,6 +41,7 @@ import subprocess as sp
 import sys
 import tarfile
 import tempfile
+import time
 from argparse import Namespace
 from pathlib import Path
 
@@ -93,15 +102,16 @@ class Verdict:
     def __init__(self):
         self.pieces, self.notes = [], {}
 
-    def add(self, where, what, reasons=(), missing=False, note=''):
+    def add(self, where, what, reasons=(), missing=False, note='', void=False):
         if note:
             self.notes[where, what] = note
         reasons = list(dict.fromkeys(reasons))
-        self.pieces.append((where, what, 'missing' if missing else 'failed' if reasons else 'present', reasons))
+        self.pieces.append((where, what, 'void' if void else 'missing' if missing else 'failed' if reasons else 'present', reasons))
 
     @property
     def go(self):
-        return bool(self.pieces) and all(state == 'present' for _, _, state, _ in self.pieces)
+        states = {state for _, _, state, _ in self.pieces}
+        return 'present' in states and states <= {'present', 'void'}
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +129,7 @@ def candidate(v, commit):
     if not bad and git('cat-file', '-e', f'{commit}^{{commit}}')[0]:
         bad.append('the commit is not in this checkout')
     if not bad:
-        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT, f'{RECORD}/harness', f'{RECORD}/plan.json']
+        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT, f'{RECORD}/harness', f'{RECORD}/plan.json', f'{RECORD}/hostload.sh']
         rc, out = git('diff', '--name-only', commit, '--', *same)
         _, new = git('ls-files', '--others', '--exclude-standard', '--', *same)
         bad += [f'{f} is not the candidate\'s' for f in (out + '\n' + new).split()]
@@ -149,6 +159,105 @@ def lane(v, where, root, kernel, a, names):
             v.add(where, n, ['no rows'], missing=True)
         else:
             v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'], note=table.get(n, {}).get('attempts'))
+
+
+# The host's load (the contract, under that name). A log has one line for every
+# sample: the epoch second and what macOS's `sysctl -n vm.loadavg` said.
+BUSY, IN_A_ROW, GAP, QUIET, QUIET_FOR, EVERY = 6.0, 6, 60, 3.0, 600, 10
+
+
+def load_samples(path):
+    """[(second, one-minute load)] of a log, or ValueError."""
+    out = []
+    for ln in path.read_text(errors='replace').splitlines():
+        m = re.fullmatch(r'(\d{10}) \{ (\d+\.\d+) \d+\.\d+ \d+\.\d+ \}', ln)
+        if not m:
+            raise ValueError(f'not a sample: {ln[:80]!r}')
+        out.append((int(m[1]), float(m[2])))
+        if len(out) > 1 and out[-1][0] < out[-2][0]:
+            raise ValueError(f'the log goes back in time at {out[-1][0]}')
+    if not out:
+        raise ValueError('the log is empty')
+    return out
+
+
+def void_for(samples):
+    """Why the set of this log is void, or None: from the log alone."""
+    row = longest = 0
+    for t, load in samples:
+        row = row + 1 if load > BUSY else 0
+        if row > longest:
+            longest, until = row, t
+    if longest > IN_A_ROW:
+        return f'the load was above {BUSY} at {longest} samples in a row, up to {stamp(until)}; at most {max(x for _, x in samples)}'
+    gap, at = max(((b[0] - a[0], a[0]) for a, b in zip(samples, samples[1:])), default=(0, 0))
+    return f'the log has no sample for {gap} s after {stamp(at)}' if gap > GAP else None
+
+
+def stamp(t):
+    return time.strftime('%FT%TZ', time.gmtime(t))
+
+
+def not_covered(samples, ran):
+    """What is wrong with a log that is not void, for a set whose rows ran in `ran`."""
+    first, last = samples[0][0], samples[-1][0]
+    bad = [f'it has {len(samples)} samples in {last - first} s, fewer than half of one every {EVERY} s'] if len(samples) < (last - first) / EVERY / 2 else []
+    if any(load >= QUIET for t, load in samples if t <= first + QUIET_FOR):
+        bad.append(f'the load was not under {QUIET} for ten minutes before the start')
+    if ran is None:
+        return bad + ['its rows do not say when they ran']
+    if ran[0] < first + QUIET_FOR:
+        bad.append(f'the rows begin {stamp(ran[0])}, and the log shows no ten minutes before that: it begins {stamp(first)}')
+    if ran[1] > last:
+        bad.append(f'the log ends {stamp(last)}, before the rows do, {stamp(ran[1])}')
+    return bad
+
+
+def the_set(v, where, root, what, ran, reading):
+    """The directory of the one set of this place that counts, or None. Its
+    attempts are 1, 2 ...; every one but the last must be void. `ran` gives the
+    time of a set's rows, and `reading` what a void one shows all the same."""
+    found = {int(d.name): d for d in root.glob('[0-9]*') if d.is_dir() and d.name.isdigit()}
+    counts = []
+    for n in range(1, max(found, default=0) + 1):
+        piece, d, why, samples = f'{what}, attempt {n}', found.get(n), None, None
+        try:
+            if d is None:
+                raise ValueError(f'attempt {n} is not kept')
+            samples = load_samples(d / 'hostload.log')
+            why = void_for(samples)
+        except FileNotFoundError:
+            v.add(where, piece, ['it has no log of the host\'s load'])
+        except ValueError as e:
+            v.add(where, piece, [f'its log of the host\'s load: {e}' if d else str(e)])
+        if not why:
+            counts.append((n, d, samples))
+            continue
+        try:
+            red, wrong = reading(d)
+        except Exception as e:  # what cannot be read is said, and may hide what would fail
+            red, wrong = [], [f'it is void, and its rows cannot be read: {type(e).__name__}: {e}']
+        v.add(where, piece, [why, *red], void=True)
+        if wrong:
+            v.add(where, f'{piece}: what no busy host does', wrong)
+    if not found:
+        return None
+    if not counts:
+        v.add(where, what, ['every attempt is void'], missing=True)
+        return None
+    if len(counts) > 1:
+        v.add(where, what, [f'{len(counts)} sets that are not void, attempts {", ".join(str(n) for n, _, _ in counts)}; want exactly one'])
+        return None
+    n, d, samples = counts[0]
+    if n != max(found):
+        v.add(where, what, [f'attempt {max(found)} was made after the one that counts, {n}'])
+    if samples:
+        try:
+            at = ran(d)
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            at = None
+        v.add(where, f'{what}, attempt {n}: the host\'s load', not_covered(samples, at))
+    return d
 
 
 def one_dir(root, pattern):
@@ -233,9 +342,20 @@ def arm64(v, root, commit, work):
     for kernel in ARM_KERNELS:
         boots = {}
         for kind in ('product', 'timed', 'adapter'):
-            d, where = root / 'arm64' / kernel / kind, f'arm64 {kernel} {kind}'
-            if not d.is_dir():
-                d = unpacked(d.with_name(kind + '.tar.gz'), work / f'arm64-{kernel}-{kind}')
+            where = f'arm64 {kernel} {kind}'
+
+            def opened(d):
+                return d if (d / kernel).is_dir() else unpacked(d / f'{kind}.tar.gz', work / f'arm64-{kernel}-{kind}-{d.name}')
+
+            def ran(d):
+                status = [json.loads(ln) for ln in (opened(d) / kernel / 'status.jsonl').read_text().splitlines()]
+                return min(st['began'] for st in status), max(st['ended'] for st in status)
+
+            def reading(d):
+                red, wrong = pw.void_reading(opened(d) / kernel)
+                return red if (opened(d) / kernel).is_dir() else ['it kept no rows'], wrong
+            d = the_set(v, where, root / 'arm64' / kernel / kind, 'set', ran, reading)
+            d = opened(d) if d else work / 'none'
             suffix, ident = '', d / kernel / 'identity.json'
             try:
                 # The suffix is the build's own word; its form is the contract's.
@@ -251,13 +371,53 @@ def arm64(v, root, commit, work):
             v.add(f'arm64 {kernel}', 'one boot', [] if len(set(boots.values())) == 1 else [f'{len(set(boots.values()))} boots: {boots}'])
 
 
+def lane_rows(d):
+    """(rows, blocks.log) of a #184 lane, exported or as it lay in the guest."""
+    archive = next((d / n for n in ('lane.tar.gz', 'raw.tar.gz') if (d / n).exists()), None)
+    if archive is None:
+        return [], ''
+    with tarfile.open(archive) as t:
+        files = {Path(m.name).name: t.extractfile(m).read().decode() for m in t if Path(m.name).name in ('rows.jsonl', 'blocks.log')}
+    return [json.loads(ln) for ln in files.get('rows.jsonl', '').splitlines()], files.get('blocks.log', '')
+
+
+def lane_ran(d):
+    """From the start of the first row, which its scope names, to the last
+    time of day in blocks.log."""
+    rows, log = lane_rows(d)
+    starts = [int(re.search(r'-(\d{10})-\d+\.scope$', r['scope'])[1]) for r in rows]
+    h, m, s = map(int, re.findall(r'\b(\d\d):(\d\d):(\d\d)\b', log)[-1])
+    return min(starts), max(starts) + (h * 3600 + m * 60 + s - max(starts)) % 86400
+
+
+# In a void lane: what of D's gates is about time, and of its two protected
+# services the late messages. Another arm may fail its gates in any lane; a
+# product build that ends with a failure may not.
+LATE_GATES = {'protected', 'useful', 'recovery', 'cpu-ceiling'}
+
+
+def lane_reading(d):
+    red, wrong = [], []
+    for r in lane_rows(d)[0]:
+        label, gates = r.get('label'), r.get('gate_failures') or []
+        red += [f'{label}: {", ".join(gates)}'] if gates else [f'{label}: no account: {r["invalid"]}'] if r.get('invalid') else []
+        if r.get('arm') == 'D':
+            wrong += [f'{label}: {g}' for g in gates if g not in LATE_GATES]
+            wrong += [f'{label}: protected {kind}: {p[k]} {k}' for kind, p in (r.get('protected') or {}).items() if isinstance(p, dict) for k in ('missing',) if p.get(k)]
+            wrong += [f'{label}: protected: {n} stray replies' for k in ('udp_stray', 'tcp_stray') if (n := (r.get('protected') or {}).get(k))]
+        elif r.get('arm') not in ('X', 'Xm') and any(type(x) is int and x != 0 for x in (r.get('exit') or {}).values()):
+            wrong.append(f'{label}: exit {r["exit"]}')
+    return red or ([] if lane_rows(d)[0] else ['it kept no rows']), wrong
+
+
 def matched_cost(v, root, commit):
     """#184's lanes, by its own verifier, on the archives it exported. The
     profile asked for is D. That contract has a fallback, Dd, which stands only
     if it qualifies on both kernels: it is reported, and is no pass of D."""
     tool, qualify = ROOT / 'test/wire/udp_matched_cost_verify_v4.py', {}
     for kernel in ARM_KERNELS:
-        where, archive, manifest = f'arm64 {kernel}', root / f'matched-cost/{kernel}.tar.gz', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
+        where, manifest = f'arm64 {kernel}', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
+        archive = (the_set(v, where, root / f'matched-cost/{kernel}', "#184's matched-cost lane", lane_ran, lane_reading) or root / 'none') / 'lane.tar.gz'
         gone = [what for what, there in ((f'{tool.name} is not in this tree', tool.exists()), ('no committed manifest', manifest), ('no exported lane', archive.exists())) if not there]
         if gone:
             v.add(where, "#184's matched-cost lane", gone, missing=True)
@@ -285,14 +445,38 @@ def matched_cost(v, root, commit):
             if fallback else 'and its fallback Dd does not qualify on both kernels: #184 is not complete'])
 
 
+# A cell of the comparison that ended without a result because it took too long.
+SLOW = re.compile(r'not ready after|did not finish|TimeoutExpired')
+
+
 def comparison(v, root, commit, digest):
+    spec = importlib.util.spec_from_file_location('analyse', ROOT / RECORD / 'harness/analyse.py')
+    analyse = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyse)
+
+    def rows_in(d):
+        path = d / 'rows.jsonl.gz'
+        return [json.loads(ln) for ln in gzip.decompress(path.read_bytes()).splitlines()] if path.exists() else []
+
+    def ran(d):
+        ends = [(calendar.timegm(time.strptime(r['env']['utc'], '%Y-%m-%dT%H:%M:%SZ')), r['seconds']) for r in rows_in(d)]
+        return min(t - s for t, s in ends), max(t for t, _ in ends)
+
+    def reading(d):
+        red, wrong = [], []
+        for r in rows_in(d):
+            if r['case'].startswith('C-'):  # a control's fault is planted
+                continue
+            bad = analyse.failures(r) + [f'{n}: {a["dup"]} dup messages' for n, a in analyse.services(r).items() if a.get('dup')]
+            red += [f'{r["id"]}: {x}' for x in bad]
+            if str(r['params'].get('contender')).startswith('zl4'):
+                wrong += [f'{r["id"]}: {x}' for x in bad if not SLOW.search(x)]
+        return red or ([] if rows_in(d) else ['it kept no rows']), wrong
+    root = the_set(v, 'comparison', root, 'session', ran, reading) or root / 'none'
     rows, session = root / 'rows.jsonl.gz', root / 'SESSION.json'
     if not rows.exists() or not session.exists():
         v.add('comparison', 'five valid repetitions of every cell', ['no rows.jsonl.gz or no SESSION.json'], missing=True)
         return ()
-    spec = importlib.util.spec_from_file_location('analyse', ROOT / RECORD / 'harness/analyse.py')
-    analyse = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(analyse)
     try:
         got = analyse.read(rows)
         bad = analyse.problems(got, json.loads(session.read_text()), commit, digest)
@@ -326,14 +510,16 @@ def show(v, said, commit):
             print(f'\n{w}')
             where = w
         print(f'  {state:8} {what}' + (f': {v.notes[w, what]}' if (w, what) in v.notes else ''))
-        for r in reasons[:8]:
-            print(f'             {r[:400]}')
-        if len(reasons) > 8:
-            print(f'             and {len(reasons) - 8} more')
-    n = {s: sum(p[2] == s for p in v.pieces) for s in ('present', 'missing', 'failed')}
+        shown = reasons if state == 'void' else reasons[:8]  # a void set's red rows are all named
+        for r in shown:
+            print(f'             {r if state == "void" else r[:400]}')
+        if len(reasons) > len(shown):
+            print(f'             and {len(reasons) - len(shown)} more')
+    n = {s: sum(p[2] == s for p in v.pieces) for s in ('present', 'missing', 'failed', 'void')}
     if said:
         print('\nThe comparison\n  ' + '\n  '.join(said))
-    print(f"\n{'GO' if v.go else 'NO-GO'}: {commit}: {n['present']} present, {n['missing']} missing, {n['failed']} failed")
+    print(f"\n{'GO' if v.go else 'NO-GO'}: {commit}: {n['present']} present, {n['missing']} missing, {n['failed']} failed"
+          + (f"; {n['void']} sets void for the host's load" if n['void'] else ''))
 
 
 def fetch(run, root):
@@ -351,6 +537,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list')
     sub.add_parser('suites').add_argument('kind', choices=sorted(LAB))
+    sub.add_parser('load').add_argument('log', type=Path)
     f, g = sub.add_parser('fetch'), sub.add_parser('verdict')
     f.add_argument('--run', required=True)
     g.add_argument('--commit', required=True)
@@ -361,6 +548,14 @@ def main():
     if a.cmd == 'suites':
         print(only(a.kind))
         return 0
+    if a.cmd == 'load':
+        try:
+            why = void_for(load_samples(a.log))
+        except (OSError, ValueError) as e:
+            print(f'no log of a set: {e}')
+            return 1
+        print(f'void: {why}' if why else 'not void: the set counts')
+        return 3 if why else 0
     if a.cmd == 'fetch':
         fetch(a.run, a.evidence)
         return 0

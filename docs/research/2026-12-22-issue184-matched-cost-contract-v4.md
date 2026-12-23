@@ -138,6 +138,34 @@ change was written. The rule was written from the rehearsal and the
 2026-12-21 rows; of the counted lane only the log of exit codes was seen, and
 that afterwards. The change applies to every v4 lane alike.
 
+## Added on 2026-12-23, after counted rows had been seen: the host's load
+
+**What was seen.** The counted lane of `e7aa1123` on 6.12.115: 24 of its 40
+rows. The load of the host, which another project used, went from 1.7 to 16
+within it. Its last three rows were invalid, the prober having fallen up to 178
+ms behind its clock, and the lane stopped by its own rule.
+
+**The rule** is [#193's](2026-12-22-issue193-contract.md), under "The host's
+load": a lane is void if its log shows the host above the limit or has a gap,
+whatever its rows say. For this contract it means:
+
+- "One counted lane per kernel" is one lane that is not void.
+- A void lane is **moved aside, not resumed**. The next one starts in a new
+  directory with its first row, its own calibration included. None of its rows
+  is taken over.
+- **The manifest stays valid** for the next lane if the three binaries and the
+  boot are the same, which the lane script checks against it before the first
+  row. It is still committed once, and before the first row of any lane. With
+  other binaries or on another boot there is no further lane on this manifest.
+- The stop rules stay as they are. A lane that is not void and was stopped by
+  three invalid rows in a row is not resumed and not repeated. One that ran out
+  of its 57 minutes is resumed as before, under the same log, which goes on
+  between the two holds.
+- The uncounted smoke row is not repeated.
+
+**What did not change.** No threshold, no gate, no control, nothing the driver
+or the verifier does, and not how `D` is read.
+
 ## Not claimed
 
 As in v3, for two arm64 guests of one host. Not x86_64, not release
