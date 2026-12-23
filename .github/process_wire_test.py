@@ -4,8 +4,9 @@ its verdict must reject, through its one entry point, `verify`.
 
 Each case is a whole synthetic lane with one thing changed, and must fail
 with exactly the ::error:: lines given; the unchanged lane must pass, so a
-verdict that rejects everything is caught too. No proxy runs here: the
-faults planted in real drivers and runners are the lane's first suites.
+verdict that rejects everything is caught too. Then what `checks` makes of
+such lanes. No proxy runs here: the faults planted in real drivers and
+runners are the lane's first suites.
 """
 import json
 import shutil
@@ -28,10 +29,21 @@ IDENT = dict(note=pw.NOTE, revision=REV, sha256=SHA, arch='x86_64', binary_arch=
              version=pw.identity_line(Namespace(revision=REV, lab_suffix='')), problems=[])
 
 
-def row(s, rid):
+def names(name, rid, ident):
+    """The checks this row must carry, as its driver would name them."""
+    for e in json.loads((HERE / 'process-wire-checks.json').read_text())['suites'][name]:
+        where = e.get('where', {})
+        if rid.split('#')[0] in e['cases'].split() and ident['kernel'].startswith(where.get('kernel', '')) \
+                and where.get('arch', ident['arch']) == ident['arch']:
+            return [n.replace('N', str(i)) if pw.SUITES[name].readings else n for i, n in enumerate(e['checks'])]
+
+
+def row(name, rid, ident=IDENT):
     """A passing row as this suite's runner keeps it: what its shape declares
     and no more, and the machine and binary under the names it has for them."""
-    checks = {'relayed': True} if s.shape.checks == 'map' else [{'check': 'relayed', 'ok': True}]
+    s, checks = pw.SUITES[name], {n: True for n in names(name, rid, ident)}
+    if s.shape.checks == 'list':
+        checks = [{'check': n, 'ok': True} for n in checks]
     says = dict(kernel=KERNEL, boot_id=BOOT, sha=SHA, sha256=SHA, binary_sha256=SHA, identity={'binary_sha256': SHA})
     own = {'verdict': {}, 'ok': {'ok': True}, 'status': {'status': 0}}[s.shape.outcome]
     return {'label': 'x', s.ident: rid, 'checks': checks, 'driver_rc': 0, **own, 'verdict': 'pass',
@@ -47,7 +59,7 @@ def lane(root):
             f.write(json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                     rcs={sid or name: int(s.fails) for sid, _, _ in s.steps})) + '\n')
             (d / name / 'run').mkdir(parents=True)
-            (d / name / 'run/rows.jsonl').write_text(''.join(json.dumps(row(s, r)) + '\n' for r in s.rows))
+            (d / name / 'run/rows.jsonl').write_text(''.join(json.dumps(row(name, r)) + '\n' for r in s.rows))
     write(d / 'complete.json', dict(suites=list(LANE)))
     return d
 
@@ -60,6 +72,11 @@ def edit_rows(d, suite, f):
     path = d / suite / 'run/rows.jsonl'
     rows = [json.loads(ln) for ln in path.read_text().splitlines()]
     path.write_text(''.join(json.dumps(r) + '\n' for r in f(rows)))
+
+
+def renamed(edit):
+    """The checks of the first row, a map, by other names."""
+    return lambda rows: [rows[0] | dict(checks={n: True for n in edit(list(rows[0]['checks']))})] + rows[1:]
 
 
 def first(**kw):
@@ -84,6 +101,14 @@ def died(d, after):
     for n in names[after:]:
         shutil.rmtree(d / n)
     (d / 'complete.json').unlink()
+
+
+NOT_THOSE = 'not the checks process-wire-checks.json requires: '
+
+
+def differs(name, rid, extra):
+    want = names(name, rid, IDENT)
+    return f'{NOT_THOSE}lacks {len(want)}: ' + '; '.join(n[:120] for n in want[:4]) + f', and has beyond them 1: {extra}'
 
 
 ALL = len(LANE)
@@ -128,6 +153,19 @@ CASES = {
         x | dict(verdict='fail', driver_rc=1, violations=['B1 late']) if x['label'] == 'strand-refuse_long' else x for x in rows]),
         status(d, 'credit', rcs={'strand-refuse_long': 1})),
         ['credit: strand-refuse_long exited 1', 'credit: strand-refuse_long: fail: B1 late']),
+    # #167's final review, 6: the row's name and nothing it is there to show.
+    'pass that checked only that it relayed': (lambda d: edit_rows(d, 'udp_source_exhaustion', first(checks={'relayed': True})), [
+        'udp_source_exhaustion: small-retry-first: ' + differs('udp_source_exhaustion', 'small-retry-first', extra='relayed')]),
+    'pass that lost one check': (lambda d: edit_rows(d, 'config_range', renamed(lambda n: n[1:])), [
+        f'config_range: check_and_start: {NOT_THOSE}lacks 1: ' + names('config_range', 'check_and_start', IDENT)[0]]),
+    'pass with a check more': (lambda d: edit_rows(d, 'config_range', renamed(lambda n: [*n, 'new'])), [
+        f'config_range: check_and_start: {NOT_THOSE}has beyond them 1: new']),
+    'pass with the checks of another kernel': (lambda d: edit_rows(d, 'plan_wire', lambda rows: [
+        x | dict(checks=dict.fromkeys(names('plan_wire', 'optional_kernel', IDENT | dict(kernel='6.18.60')), True))
+        if x['case'] == 'optional_kernel' else x for x in rows]),
+        [f'plan_wire: optional_kernel: {NOT_THOSE}lacks 3: names_feature; no_inet_bind; refused, and has beyond them 2: clean_exit; served']),
+    'pass with other readings in its checks': (lambda d: edit_rows(d, 'udp_accounting', renamed(
+        lambda n: [x.replace('got ', 'got 9') for x in n])), []),
     'skipped case': (lambda d: edit_rows(d, 'udp_accounting', first(verdict='skip')), ['udp_accounting: cohort: skipped']),
     'skip beside a pass': (lambda d: edit_rows(d, 'udp_accounting', first(skipped='no tc')), ['udp_accounting: cohort: skipped']),
     'steps cut short': (lambda d: status(d, 'credit', steps=3), [f"credit: ran 3 of {len(pw.CREDIT_ROWS)} steps"]),
@@ -136,7 +174,8 @@ CASES = {
     'wrong kernel': (lambda d: (ident(d, kernel='6.18.60-061860-generic'),
                                 [edit_rows(d, n, lambda r: [x | dict(kernel='6.18.60-061860-generic') if 'kernel' in x else x for x in r])
                                  for n in LANE]),
-                     ['wrong kernel: booted 6.18.60-061860-generic, not 6.12.115']),
+                     ['wrong kernel: booted 6.18.60-061860-generic, not 6.12.115',
+                      f'plan_wire: optional_kernel: {NOT_THOSE}lacks 2: clean_exit; served, and has beyond them 3: names_feature; no_inet_bind; refused']),
     'row from another kernel': (lambda d: edit_rows(d, 'plan_wire', first(kernel='6.18.60-061860-generic')),
                                 [f'plan_wire: dual_tcp: ran with kernel 6.18.60-061860-generic, not {KERNEL}']),
     'row from another boot': (lambda d: edit_rows(d, 'plan_wire', first(boot_id='x')), [f'plan_wire: dual_tcp: ran with boot_id x, not {BOOT}']),
@@ -148,8 +187,10 @@ CASES = {
     'digest mismatch': (lambda d: ident(d, sha256='cd' * 32, problems=['digest mismatch: x']),
                         ['digest mismatch: x', f"the lane's sha256 is {'cd' * 32}, not {SHA}"]
                         + [f'{n}: {r}: ran with sha256 {SHA}, not ' + 'cd' * 32 for n, s in LANE.items()
-                           for r in s.rows if ('sha256', SHA) in pw.attested(row(s, r))]),
-    'wrong architecture': (lambda d: ident(d, arch='aarch64'), ["the lane's arch is aarch64, not x86_64"]),
+                           for r in s.rows if ('sha256', SHA) in pw.attested(row(n, r))]),
+    'wrong architecture': (lambda d: ident(d, arch='aarch64'), ["the lane's arch is aarch64, not x86_64",
+        f'together: together: {NOT_THOSE}lacks 7: admission.recovered_in_time; health.outage_seen_in_time; health.recovery_seen_in_time; '
+        'isolation.backlog_gone_in_time']),
     'another revision': (lambda d: ident(d, revision='f' * 40), [f"the lane's revision is {'f' * 40}, not {REV}"]),
     'absent tool': (lambda d: (ident(d, problems=['missing tool: strace']), died(d, 0), (d / 'status.jsonl').unlink()),
                     ['missing tool: strace', 'no readable suite status: FileNotFoundError', 'the lane did not finish: the guest or its script died first']
@@ -169,6 +210,40 @@ def drop_status(d, suite, copies=0):
                             for _ in range(copies if json.loads(ln)['suite'] == suite else 1)))
 
 
+def made():
+    """What `checks` makes of the rows of two lanes, and whether it says that the committed file is stale."""
+    committed = json.loads(pw.CHECKS.read_text())['suites']
+
+    def suites(tmp, edit=lambda a, b: None):
+        a, b = lane(Path(tmp, 'a')), lane(Path(tmp, 'b'))
+        there = IDENT | dict(kernel='6.18.60-061860-generic')
+        write(b / 'identity.json', there)
+        for n, s in LANE.items():
+            edit_rows(b, n, lambda _: [row(n, r, there) for r in s.rows])
+        edit(a, b)
+        text, bad = pw.made_checks([Path(tmp)])
+        return json.loads(text)['suites'], [x for x in bad if x.split(':')[0] in LANE]
+
+    def same(got, but=()):
+        return {n for n in LANE if n != 'together' and got[n] != committed[n]} == set(but)
+
+    def entries(got, name, case):
+        return {tuple(e.get('where', {}).items()): e['checks'] for e in got[name] if case in e['cases'].split()}
+    for name, edit, ok in (
+            ('checks: the committed file is what lanes that pass give', lambda a, b: None, lambda got, bad: same(got) and not bad),
+            ('checks: a driver that gained a check on both kernels', lambda a, b: [
+                edit_rows(d, 'config_range', renamed(lambda n: [*n, 'zz new'])) for d in (a, b)], lambda got, bad: same(got, ['config_range'])
+                and list(entries(got, 'config_range', 'check_and_start').values())[0][-1] == 'zz new' and not bad),
+            ('checks: and on one kernel only names that kernel', lambda a, b: edit_rows(b, 'config_range', renamed(lambda n: [*n, 'zz new'])),
+             lambda got, bad: set(entries(got, 'config_range', 'check_and_start')) == {(('kernel', '6.12'),), (('kernel', '6.18'),)}),
+            ('checks: a failing row gives none', lambda a, b: [edit_rows(d, 'config_range', first(verdict='fail', driver_rc=1, failed=['x'])) for d in (a, b)],
+             lambda got, bad: bad == ['config_range: check_and_start: no passing row in this evidence']),
+            ('checks: repetitions that differ are refused', lambda a, b: edit_rows(a, 'control_retirement', renamed(lambda n: n[1:])),
+             lambda got, bad: bad == ['control_retirement: idle: 2 different sets of checks in one lane'])):
+        with tempfile.TemporaryDirectory() as tmp:
+            yield name, ok(*suites(tmp, edit))
+
+
 def main():
     failed = []
     for name, (mutate, want) in CASES.items():
@@ -184,8 +259,11 @@ def main():
         if not ok:
             failed.append(name)
             print(f'     exit {p.returncode}\n     ' + '\n     '.join(got[:6] + [p.stderr[-600:]]) + '\n     wanted:\n     ' + '\n     '.join(wanted[:6]))
+    for name, ok in made():
+        print('ok  ' if ok else 'FAIL', name)
+        failed += [name] if not ok else []
     if failed:
-        print(f"::error::process_wire_test.py: {len(failed)} of {len(CASES)} failed: {', '.join(failed)}")
+        print(f"::error::process_wire_test.py: {len(failed)} failed: {', '.join(failed)}")
     return 1 if failed else 0
 
 

@@ -21,6 +21,11 @@ and passing it does not satisfy #193.
     process_wire.py verify --sha256 S --revision R --arch A --evidence DIR KERNEL...
         Reads that evidence again, trusting no exit status: one ::error::
         line per problem, exit 0 only without any.
+    process_wire.py checks [--compare] EVIDENCE...
+        Writes process-wire-checks.json from the passing rows of every lane
+        found under EVIDENCE (directories or .tar.gz; of two rows of one case on
+        one kernel, architecture and build, the later argument's is taken).
+        With --compare it only says whether the file is what they give.
 
 A row is a pass only as test/wire/wire_verdict.py judges it: the driver
 exited 0 and printed exactly that row, whose checks are named and all ok. The
@@ -29,6 +34,9 @@ here (the adapt_* functions) the same way. What fields such a row may carry
 is the runner's own `wire_shape`, read from the runner (`declared`), or the
 shape given here; `verify` holds every kept row to it again. Rows a suite
 requires are named below; a runner's further rows run and must pass too.
+The checks each required row must carry, no fewer and no others, are in
+process-wire-checks.json. A driver that gains, loses or renames a check fails
+its lane until `checks` has made that file again from the lane's own rows.
 
 A suite marked laboratory only is in no lane of test.yml: it runs by name.
 For a lab guest, `run` and `verify` also take --only SUITE,... and
@@ -38,9 +46,11 @@ neither: `plan` checks that.
 """
 import argparse
 import builtins
+import collections
 import ctypes
 import functools
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -50,6 +60,8 @@ import signal
 import subprocess as sp
 import symtable
 import sys
+import tarfile
+import tempfile
 import time
 from pathlib import Path
 
@@ -94,10 +106,11 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own='', lab=False, again=False):
+                 fails=False, shape=None, own='', lab=False, again=False, readings=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
         self.lab = lab      # timed: only a laboratory guest runs it, by --only
         self.again = again  # a step whose row is invalid (exit 2) runs once more after the others, labelled @2
+        self.readings = readings  # its checks' names hold what was read: see `check_names`
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
         self.adapter, self.ident, self.minutes, self.lists = adapter, ident, minutes, lists
@@ -367,11 +380,11 @@ SUITES = {
     'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
-        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')]),
+        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')], readings=True),
     # The product moves no flow, so #172's driver runs its pinned mode: its
     # move cases need the movement adapter (`adapter_moves`).
     'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
-                                rows='full-first nonfull-first', own='order'),
+                                rows='full-first nonfull-first', own='order', readings=True),
     # #187's: a binding also retires without a move. Its rows repeat:* and
     # simul:* need the movement adapter too (`adapter_retiring`).
     'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
@@ -408,7 +421,7 @@ SUITES = {
     # its --lab-suffix, `together` beside them.
     'adapter_moves': appended('udp_move_transactional.sh', [('moves', ['@BIN@', ROWS, '--wildcard', 'full-first', 'nonfull-first',
                                                                        'connect-failure'])],
-                              rows='full-first nonfull-first connect-failure', own='order', lab=True),
+                              rows='full-first nonfull-first connect-failure', own='order', lab=True, readings=True),
     'adapter_refusals': appended('udp_move_refusals.sh', [('refusals', ['@BIN@', ROWS])],
                                  rows='socket memory descriptors submission pending', lab=True),
     # #173's moves on a reservation, and the same without one, which must fail.
@@ -589,6 +602,140 @@ def adapt_pktinfo(steps, out):
 
 
 # ---------------------------------------------------------------------------
+# The checks each row must carry
+# ---------------------------------------------------------------------------
+# CHECKS is made by `checks` and by nothing else. A case has one entry, or one
+# for each kernel line, architecture or build on which its checks differ, which
+# names that. Repetitions (#0, #1 ...) are one case.
+
+CHECKS = Path(__file__).resolve().parent / 'process-wire-checks.json'
+VARIES = 'kernel', 'arch', 'build'
+
+
+def environment(ident):
+    """What a case's checks may depend on, of a lane's identity."""
+    return dict(kernel='.'.join(ident['kernel'].split('.')[:2]), arch=ident['arch'],
+                build='adapter' if ' TEST-ADAPTER-' in ident['version'] else 'product')
+
+
+def check_names(s, row):
+    """The names of a row's checks, sorted. Where the driver puts what it read
+    into them (`readings`), numbers and socket tables are left out."""
+    checks = row.get('checks') or {}
+    names = [str(k) for k in checks] if isinstance(checks, dict) else [str(c.get('check')) if isinstance(c, dict) else '?' for c in checks]
+    if s.readings:
+        names = [re.sub(r'\d+', 'N', re.sub(r'\{(\d[^{}]*)?\}', '{..}', n)) for n in names]
+    return sorted(names)
+
+
+def row_id(s, row):
+    rid = str(row.get(s.ident)) if isinstance(row, dict) else '?'
+    if s.ident == 'case' and rid not in s.rows and str(row.get('label')) in s.rows:
+        return str(row['label'])  # cell_budget.sh names its rows by label
+    return rid
+
+
+@functools.cache
+def required_checks():
+    """{(suite, case): [(where, names)]} of CHECKS."""
+    out = {}
+    for name, entries in json.loads(CHECKS.read_text())['suites'].items():
+        for e in entries:
+            for case in e['cases'].split():
+                out.setdefault((name, case), []).append((e.get('where', {}), e['checks']))
+    return out
+
+
+def check_difference(name, s, rid, row, ident):
+    """How the checks of a passing row are not those its case must carry."""
+    env, listed = environment(ident), required_checks().get((name, rid.split('#')[0]), [])
+    want = [names for where, names in listed if where.items() <= env.items()]
+    if len(want) != 1:
+        return f'{CHECKS.name} has {len(want)} lists of checks for it on {" ".join(env.values())}, want 1'
+    got, want = collections.Counter(check_names(s, row)), collections.Counter(want[0])
+    parts = [f'{what} {len(names)}: ' + '; '.join(n[:120] for n in names[:4]) for what, names in (
+        ('lacks', sorted((want - got).elements())), ('has beyond them', sorted((got - want).elements()))) if names]
+    return f'not the checks {CHECKS.name} requires: ' + ', and '.join(parts) if parts else None
+
+
+def lanes_in(paths, work):
+    """(directory, identity) of every lane under `paths`, in their order."""
+    for n, path in enumerate(paths):
+        packed = [path] if path.is_file() else sorted(path.rglob('*.tar.gz'))
+        roots = [] if path.is_file() else [path]
+        for m, archive in enumerate(packed):
+            with tarfile.open(archive) as t:
+                if any(x.name.endswith('/identity.json') for x in t):
+                    roots.append(work / f'{n}-{m}')
+                    t.extractall(roots[-1], filter='data')
+        for f in sorted(f for r in roots for f in r.rglob('identity.json')):
+            ident = json.loads(f.read_text())
+            if {'kernel', 'arch', 'version', 'revision'} <= set(ident) and (f.parent / 'status.jsonl').exists():
+                yield f.parent, ident
+
+
+def made_checks(paths):
+    """(the text of CHECKS as the evidence gives it, problems). A lane given
+    later replaces what an earlier one of the same environment showed."""
+    seen, sources, bad = {}, {}, []
+    with tempfile.TemporaryDirectory() as work:
+        for lane, ident in lanes_in(paths, Path(work)):
+            env, here = tuple(environment(ident).values()), {}
+            for name, s in SUITES.items():
+                path = lane / name / 'run/rows.jsonl'
+                for row in [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []:
+                    rid = row_id(s, row)
+                    if rid in s.rows and not row.get('skipped') and rejudged(s, row)[0] == 'pass':
+                        here.setdefault((name, rid.split('#')[0]), set()).add(tuple(check_names(s, row)))
+            for (name, case), names in here.items():
+                if len(names) != 1:
+                    bad.append(f'{name}: {case}: {len(names)} different sets of checks in one lane')
+                seen.setdefault((name, case), {})[env] = min(names)
+                sources[name, case, env] = ident['revision']
+    suites = {}
+    for name, s in SUITES.items():
+        entries = {}
+        for case in dict.fromkeys(r.split('#')[0] for r in s.rows):
+            by = seen.get((name, case))
+            if not by:
+                bad.append(f'{name}: {case}: no passing row in this evidence')
+                continue
+            # The fewest of kernel, architecture and build that tell its lists apart.
+            for keys in (k for n in range(len(VARIES) + 1) for k in itertools.combinations(range(len(VARIES)), n)):
+                lists = {}
+                for env, names in by.items():
+                    lists.setdefault(tuple(env[k] for k in keys), set()).add(names)
+                if all(len(x) == 1 for x in lists.values()):
+                    break
+            for values, names in sorted(lists.items()):
+                entries.setdefault((tuple(zip((VARIES[k] for k in keys), values)), *names), []).append(case)
+        suites[name] = [dict(cases=' '.join(cases), **(dict(where=dict(where)) if where else {}), checks=list(names))
+                        for (where, names), cases in entries.items()]
+    made = sorted({f'{rev} {" ".join(env)}' for (_, _, env), rev in sources.items()})
+    return json.dumps(dict(made_by='process_wire.py checks EVIDENCE...; not by hand', made_from=made, suites=suites), indent=1) + '\n', bad
+
+
+def checks(paths, compare):
+    text, bad = made_checks(paths)
+    old = CHECKS.read_text() if CHECKS.exists() else ''
+    for b in bad:
+        print(f'::error::process-wire checks: {b}')
+    if bad:
+        return 1
+    new, was = json.loads(text), json.loads(old) if old else dict(suites={})
+    changed = [n for n in SUITES if new['suites'].get(n) != was['suites'].get(n)] + sorted(set(was['suites']) - set(SUITES))
+    print(f'{CHECKS.name}: {len(changed)} suites change{"" if not changed else ": " + ", ".join(changed)}')
+    for name, entries in new['suites'].items():
+        for e in entries:
+            if 'where' in e:
+                print(f"  varies: {name}: {e['cases']} on {' '.join(e['where'].values())}: {len(e['checks'])} checks")
+    if compare:
+        return 1 if changed else 0
+    CHECKS.write_text(text)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # plan
 # ---------------------------------------------------------------------------
 
@@ -631,6 +778,14 @@ def tree_problems():
                 continue
             lost = {r.split('#')[0] for r in s.rows} - set(got.stdout.replace(',', ' ').split())
             bad += [f'suite {name} requires {r}, which {s.lists} does not list' for r in sorted(lost)]
+    try:
+        listed = set(required_checks())
+    except (OSError, ValueError, KeyError) as e:
+        listed = set()
+        bad.append(f'{CHECKS.name} cannot be read: {type(e).__name__}: {e}')
+    wanted = {(n, r.split('#')[0]) for n, s in SUITES.items() for r in s.rows}
+    bad += [f'{CHECKS.name} has no checks for {n}: {c}: make it again from a lane that ran it' for n, c in sorted(wanted - listed)]
+    bad += [f'{CHECKS.name} has checks for {n}: {c}, which no suite requires' for n, c in sorted(listed - wanted)]
     # The adapter suites' binary is this source with this patch.
     got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
     if got.returncode != 0:
@@ -872,9 +1027,7 @@ def suite_problems(lane, name, st, ident):
     except (OSError, wv.Malformed) as e:
         bad.append(f'rows.jsonl: {e}')
     for r in rows:
-        rid = str(r.get(s.ident)) if isinstance(r, dict) else '?'
-        if s.ident == 'case' and rid not in s.rows and str(r.get('label')) in s.rows:
-            rid = str(r['label'])  # cell_budget.sh names its rows by label
+        rid = row_id(s, r)
         seen[rid] = seen.get(rid, 0) + 1
         where = f'{rid}:'
         if r.get('skipped') or r.get('verdict') in ('skip', 'skipped'):
@@ -883,6 +1036,8 @@ def suite_problems(lane, name, st, ident):
         verdict, why = rejudged(s, r)
         if verdict != 'pass':
             bad.append(f'{where} {verdict}: {str(why)[:400]}')
+        elif rid in s.rows and (differs := check_difference(name, s, rid, r, ident)):
+            bad.append(f'{where} {differs}')
         for key, value in attested(r):
             if value != ident[key] and not (key == 'version' and value.startswith(ident[key] + '\n')):
                 bad.append(f'{where} ran with {key} {value[:120]}, not {ident[key]}')
@@ -965,7 +1120,12 @@ def main():
     r.add_argument('--minutes', type=int, default=50)
     v.add_argument('--evidence', required=True)
     v.add_argument('kernels', nargs='+')
+    c = sub.add_parser('checks')
+    c.add_argument('--compare', action='store_true')
+    c.add_argument('evidence', type=Path, nargs='+')
     a = ap.parse_args()
+    if a.cmd == 'checks':
+        return checks(a.evidence, a.compare)
     if a.cmd == 'plan':
         bad = tree_problems()
         for b in bad:

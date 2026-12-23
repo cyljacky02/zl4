@@ -38,14 +38,15 @@ def lane(root, kernel, sha, arch, names, suffix='', only=''):
     """One lane's evidence, as process_wire_test makes it, for this machine."""
     pwt.KERNEL, pwt.SHA, pwt.BOOT = f'{kernel}-generic', sha, f'boot-{arch}-{kernel}'
     d = root / kernel
-    write(d / 'identity.json', pwt.IDENT | dict(sha256=sha, arch=arch, binary_arch=arch, kernel=pwt.KERNEL, boot_id=pwt.BOOT,
-                                              version=pwt.IDENT['version'] + suffix, lab=[only, suffix] if only or suffix else None))
+    ident = pwt.IDENT | dict(sha256=sha, arch=arch, binary_arch=arch, kernel=pwt.KERNEL, boot_id=pwt.BOOT,
+                             version=pwt.IDENT['version'] + suffix, lab=[only, suffix] if only or suffix else None)
+    write(d / 'identity.json', ident)
     status = ''
     for name in names:
         s = pw.SUITES[name]
         status += json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                   rcs={i or name: int(s.fails) for i, _, _ in s.steps})) + '\n'
-        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(s, r)) + '\n' for r in s.rows))
+        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident)) + '\n' for r in s.rows))
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
 
