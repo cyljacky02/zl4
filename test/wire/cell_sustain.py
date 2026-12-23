@@ -88,7 +88,7 @@ def pattern(seed, n):
 
 def busy_payload(listener, flow, seq):
     """Reply `seq` of a listener's schedule, for `flow`. An empty one says
-    nothing and can only be counted."""
+    nothing of itself: only the socket it came to says whose it is."""
     size = SIZES[seq % len(SIZES)]
     if not size:
         return b''
@@ -284,7 +284,7 @@ def busy_backend(ctl, socks, rate):
     ctl.send(dict(log=log, slip=slip, skipped=skipped, asked=asked))
 
 
-def busy_clients(ctl, vips, per, cohorts, ns):
+def busy_clients(ctl, vips, per, cohorts, ns, plant):
     """The busy listeners' clients, in the namespace behind the shaped link."""
     os.setns(ns)
 
@@ -296,7 +296,7 @@ def busy_clients(ctl, vips, per, cohorts, ns):
         return s
     seen = [array.array('l') for _ in vips]
     when = [array.array('d') for _ in vips]
-    empties = [array.array('d') for _ in vips]
+    empties = [(array.array('d'), array.array('l')) for _ in vips]     # when, flow
     wrong, asks = [], 0
     poll = select.epoll()
     of = {}                 # fd -> [socket, listener, flow, answered]
@@ -355,10 +355,13 @@ def busy_clients(ctl, vips, per, cohorts, ns):
                     break
                 now = time.monotonic()
                 e[3] = True
+                if plant == 'cut' and m and flow % 4 == 1:     # a flow that is sent empty ones too
+                    m = plant = b''
                 if src != vips[k]:
                     wrong.append(('source', src, len(m)))
                 elif not m:
-                    empties[k].append(now)
+                    empties[k][0].append(now)
+                    empties[k][1].append(flow)
                 else:
                     seq = int.from_bytes(m[4:8], 'big')
                     if len(m) < 8 or m != busy_payload(k, flow, seq):
@@ -420,7 +423,8 @@ def stuck_peer(ctl, make, tag, other, size):
 class Plan:
     """One row's sockets and configuration, made before the proxy starts."""
 
-    def __init__(self, geometry, load, on, host, stats):
+    def __init__(self, geometry, load, on, host, stats, plant=None):
+        self.plant = plant
         self.g, self.geometry, self.load, self.on, self.host = GEOMETRY[geometry], geometry, load, on, host
         self.busy = {'quiet': 0, 'one': 1}.get(load, 2)
         self.count = self.g['tcp_count' if load == 'tcp' else 'count']
@@ -547,7 +551,7 @@ def run(lab, plan, p, row, broken, scratch):
         role('relief', run_later, 'tc qdisc change dev slow root tbf rate 10gbit burst 1048576 limit 16777216'.split(), None)
         role('qdisc', run_later, 'tc -s -j qdisc show dev slow'.split(), f'{scratch}/qdisc')
         role('busy_backend', busy_backend, plan.backends, plan.rate)
-        role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child)
+        role('busy_clients', busy_clients, plan.vips, RETIRING_FLOWS if cohorts else FLOWS, cohorts, lab.child, plan.plant)
     if plan.load == 'tcp':
         size = STUCK
         role('stuck_servers', stuck_peer, lambda: [plan.stuck.accept()[0] for _ in range(plan.g['relays'])], b's', b'c', size)
@@ -695,25 +699,37 @@ def run(lab, plan, p, row, broken, scratch):
     during = [s for s in samples if QUIET_S <= s['t'] < LOAD_S]
     if plan.busy:
         steps, carried = [], [0] * len(STEPS)
-        ledger = dict(offered=0, received=0, twice=0)
+        # The counters below are of the whole worker. Of the quiet service's
+        # own replies its two peers know how many went missing.
+        quiet_lost = sum(echoed['udp'].values()) - sum(map(bool, probe['back'][0])) - probe['twice']
+        ledger = dict(offered=0, received=0, twice=0, empty_not_offered=0, quiet_replies_lost=quiet_lost)
         again = dict(offered=0, on_time=0)
         for k in range(plan.busy):
-            when, _ = sent['log'][k]
+            when, flows = sent['log'][k]
             first = {}
             for q, t in zip(read['seen'][k], read['when'][k]):
                 ledger['twice'] += q in first
                 first.setdefault(q, t)
-            empty = [q for q in range(len(when)) if not SIZES[q % len(SIZES)]]
+            empty = {}
+            for q, f in enumerate(flows):
+                if not SIZES[q % len(SIZES)]:
+                    empty.setdefault(f, []).append(q)
             # Empty replies carry nothing to tell them by: each is taken for
-            # the oldest one unanswered, which can only make it older.
-            for q, t in zip(empty, read['empties'][k]):
-                first[q] = t
+            # the oldest one its flow was offered and has not had, which can
+            # only make it older. One too many was another's, or a longer reply
+            # cut to nothing. The cell sheds for want of buffers, and an empty
+            # one holds none, so the flow has all the others.
+            for t, f in zip(*read['empties'][k]):
+                if empty.get(f) and when[empty[f][0]] <= t:
+                    first[empty[f].pop(0)] = t
+                else:
+                    ledger['empty_not_offered'] += 1
             for q, t in first.items():
                 n = int((t - t0 - QUIET_S) // STEP_S)
                 if 0 <= n < len(STEPS):
                     carried[n] += SIZES[q % len(SIZES)] + 28
             ledger['offered'] += len(when)
-            ledger['received'] += len(read['seen'][k]) + len(read['empties'][k])
+            ledger['received'] += len(read['seen'][k]) + len(read['empties'][k][0])
             for n, (start, length, _) in enumerate(busy_schedule(plan.rate)):
                 mine = [q for q, t in enumerate(when) if start <= t - t0 < start + length + .5 and
                         (n == len(STEPS) or t - t0 < start + length)]
@@ -739,7 +755,8 @@ def run(lab, plan, p, row, broken, scratch):
         valid('past_the_plateau', carried[2] <= PLATEAU * carried[1], f'offering twice as much still carried more: {carried}')
         valid('shaped_link_lost_nothing', qdisc['drops'] == 0, qdisc)
         valid('offers_on_schedule', sent['slip'] <= .5 and sent['skipped'] <= .02 * ledger['offered'], row['busy_service'])
-        rule('busy_whole_and_once', not read['wrong_n'] and not ledger['twice'], f'{read["wrong_n"]} wrong, {ledger["twice"]} twice')
+        rule('busy_whole_and_once', not read['wrong_n'] and not ledger['twice'] and not ledger['empty_not_offered'],
+             f'{read["wrong_n"]} wrong, {ledger["twice"]} twice, {ledger["empty_not_offered"]} empty and not offered: {read["wrong"][:3]}')
         # What zl4 did not reject the kernel must have counted: at the full
         # receive queue of a flow's socket, which its workers do not read
         # while the arena is exhausted, or for a flow that had ended. Only a
@@ -747,8 +764,9 @@ def run(lab, plan, p, row, broken, scratch):
         # counted nowhere: one a flow at most.
         ended = moved('zl4_timeouts') if cohorts else 0
         ledger['failed_down'] = moved('zl4_udp_failed', direction='down')
-        ledger['unnamed'] = ledger['offered'] - ledger['received'] - ledger['shed_down'] - ledger['failed_down']
-        rule('busy_loss_all_named', ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'] + ended, ledger)
+        # Fewer than none: something was counted as lost and came, or came twice.
+        ledger['unnamed'] = ledger['offered'] + quiet_lost - ledger['received'] - ledger['shed_down'] - ledger['failed_down']
+        rule('busy_loss_all_named', 0 <= ledger['unnamed'] <= kernel['RcvbufErrors'] + kernel['NoPorts'] + ended, ledger)
         rule('busy_service_back', again['offered'] and again['on_time'] == again['offered'], again)
         if plan.on:
             own = val(m1, 'zl4_cell_buffers_peak', cell='bulk')

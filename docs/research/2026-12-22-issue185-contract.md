@@ -7,6 +7,12 @@ decisions of 2026-12-22 for #167, taken from the bounds #184 froze. They are
 not tuned after a counted row: a change is a new version of this file, and
 rows keep the version they ran under.
 
+**Version 2, 2026-12-23, still before any counted row.** The final review of
+#167 found faults that a row let through. No bound is changed or loosened. New:
+empty replies are matched to what their own flow was offered, no longer to the
+whole listener's; a loss counted that did not happen fails as one not counted
+does; the rows with a planted fault.
+
 ## What is promised
 
 Isolation **between listeners in different cells**, where the busy ones are
@@ -71,8 +77,13 @@ what is still to be served.
   1,000 bytes. A late answer is one after 50 ms, counted from the send. The
   TCP stream must be exact both ways and end with both ends of stream.
 - **Busy datagrams** of 0, 64, 300, 512, 1,200, 1,472 and 2,048 bytes, each
-  but the empty ones carrying its listener, flow and number. Useful means whole
-  within 1 s; useful, late and missing are reported, not judged.
+  but the empty ones carrying its listener, flow and number. An empty one is
+  matched to the empty ones its own flow had been offered by then, and one too
+  many fails the row: it was another flow's, or a longer reply cut to nothing.
+  (Not seen: a cut on a flow that has also lost an empty one, under a name. With
+  the profile zl4 sheds for want of buffers, and an empty datagram holds none.)
+  Useful means whole within 1 s; useful, late and missing are reported, not
+  judged.
 - **Peers** are processes of their own: the quiet client, the quiet backend,
   the busy backends, the busy clients (behind the shaped path, in a network
   namespace of their own) and the two ends of the stuck relays. Each reports
@@ -107,12 +118,18 @@ as missing. A row is **never** invalid for a quiet message that came late.
 
 - A row with the profile **passes** if every bound above holds, every busy
   datagram offered is received whole or lost under a name (a zl4 rejection or
-  failed send by reason, or a kernel counter), and the counters that must stay
-  0 do. One loss has no counter: a reply that reaches a flow's socket in the
+  failed send by reason, or a kernel counter), no more of them than are missing,
+  and the counters that must stay 0 do. The counters are the whole worker's, so
+  the quiet service's own replies that zl4 shed, which only `two-off` may have,
+  are taken off by what its two peers say. One loss has no counter: a reply that reaches a flow's socket in the
   very lap that ends the flow. `retired` allows one for each flow that ended.
 - A `two-off` row must be valid and **fail the quiet bound**, and only that.
   If it holds the quiet bound, the load proves nothing and the criterion is
   not met.
+- The rows with a **planted fault**, run once each after the list, must fail by
+  the rule named: `constrained-one-cut`, in which the driver takes one busy
+  reply for an empty one, by `busy_whole_and_once`. If one does not, the rows
+  that passed prove less than they say, and the criterion is not met.
 - The criterion is met on a kernel when all five repetitions of all twelve
   rows are as required. One failure is a failure: it is a defect to explain
   and repair, and the run is repeated whole on the repaired build.

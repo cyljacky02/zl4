@@ -220,6 +220,10 @@ RETIRING_ROWS = [f'repeat:{r}' for r in (
 SUSTAIN = [f'{g}-{n}' for g in ('constrained', 'default') for n in ('quiet', 'one', 'two', 'two-off', 'retired', 'tcp')]
 SUSTAIN_ROWS = {f'{i}#{r}': f"sustain --geometry {i.split('-')[0]} --load {i.split('-')[1]} --budget {'off' if i.endswith('off') else 'on'}"
                 for r in range(5) for i in SUSTAIN[2 * r:] + SUSTAIN[:2 * r]}
+# The same with a fault planted, once each after them, and the rule that must
+# fail for it.
+SUSTAIN_FAULTS = {'constrained-one-cut#0': 'busy_whole_and_once'}
+SUSTAIN_ROWS |= {i: f"sustain --geometry constrained --load one --plant {i.split('-')[2].removesuffix('#0')}" for i in SUSTAIN_FAULTS}
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()
 OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
@@ -510,7 +514,8 @@ def adapt_unfunded(steps, out):
 
 def adapt_sustain(steps, out):
     """The judged rows as they are, but for those without the profile: a pass
-    is one that failed its quiet bound and nothing else."""
+    is one that failed its quiet bound and nothing else. One with a fault
+    planted passes if it failed the rule the fault is for."""
     path, rows = out / 'judged.jsonl', []
     for r in parsed(path.read_text()) if path.exists() else []:
         first = str(r.get('label')).removesuffix('@2')
@@ -519,12 +524,15 @@ def adapt_sustain(steps, out):
             r.update(label=first, case=first)
         rows.append(r)
     for n, r in enumerate(rows):
-        if '-off#' not in r['label']:
+        said, fault = r.get('violations') or [], SUSTAIN_FAULTS.get(r['label'])
+        if '-off#' not in r['label'] and not fault:
             continue
-        said = r.get('violations') or []
-        checks = dict(counterexample=r.get('role') == 'counterexample', valid=not r.get('invalid'),
-                      violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail',
-                      only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
+        checks = dict(valid=not r.get('invalid'), violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail')
+        if fault:
+            checks['for_the_planted_reason'] = bool(r.get('plant')) and any(v.startswith(fault + ':') for v in said)
+        else:
+            checks |= dict(counterexample=r.get('role') == 'counterexample',
+                           only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
         rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version')}, case=r['label'],
                               checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
         rows[n]['label'] = r['label']
