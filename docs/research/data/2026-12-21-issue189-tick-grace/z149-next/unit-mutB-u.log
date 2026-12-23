@@ -1,0 +1,15 @@
+1/2 worker.test.a held relay is closed on the lap that reaches the drain deadline, not at a later tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+2/2 worker.test.a draining worker's wait ends at its drain deadline, not at a longer tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+[error] worker 0: operations still in flight 4810 ms past drain_timeout (connections 1, sessions 0, cancels, deadlines and credit turns 2, wake reads 0, ticks 1); retaining worker memory and failing the stop
+expected .busy, found .abandoned
+worker submission child: TestExpectedEqual
+expected 0, found 1
+FAIL (TestExpectedEqual)
+1 passed; 0 skipped; 1 failed.
+error: the following test command failed with exit code 1:
+.zig-cache/o/7a1a2d91d83457d91a0683a0e9dc4723/root --seed=0x9bc8d159

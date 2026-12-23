@@ -1,0 +1,311 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+uid=501(bread) gid=1000(bread) groups=1000(bread)
+Sun Dec 20 09:35:58 UTC 2026
+net:[4026532345]
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+0.17.0
+5165c9a2d17938a8173839b3adf81d025b558d38d9e9711237a6fa5b8d8bb3f7  /home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/zig
+f589f20e386f6c13794ad2c5df027b6f8e3d0d222dbb52cd4fe16b9c6cc31f41  src/worker.zig
+9ca03e60472b146a0d66087f3156e3667f22e35c0056866e860ff8cb93ee6d12  src/rearm.zig
+0400bf96d1e88470819324c16bd0388d0676e221850dd0b31a53ed0b48c2472d  src/udp.zig
++ case $1 in
++ /home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/zig fmt --check src/worker.zig src/rearm.zig src/udp.zig
++ /home/bread.guest/z167-lab/zig-aarch64-linux-0.17.0/zig test -j1 --dep build_options -Mroot=src/main.zig -Mbuild_options=/home/bread.guest/z167-lab/183-bulk.v0SoYxUW/options.zig
+1/191 main.test.a refused signal reader refuses the start and leaves the signal mask as it was...[error] signalfd was refused with MFILE (errno 24): SIGTERM, SIGINT and SIGQUIT are read through it, so without it zl4 could only be stopped with SIGKILL, which drains nothing. Under a seccomp profile, allow signalfd4; EMFILE, ENFILE and ENOMEM are descriptor and memory limits
+OK
+2/191 main.test.a signal reader that cannot be polled refuses the start too...[error] poll on the signalfd was refused with PERM (errno 1): the stop signals could not be waited for. Under a seccomp profile, allow poll and ppoll
+OK
+3/191 main.test.a stop signal ends the wait, and so does the stop flag set while it waits...OK
+4/191 config.test.parse a full config...OK
+5/191 config.test.scalar parsers...OK
+6/191 config.test.prefer without a poll is refused...[error] napi_prefer_busy_poll needs napi_busy_poll: there is no poll to prefer
+OK
+7/191 config.test.proxy_protocol on a UDP listener is refused, in either version, and `off` is not...[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+[error] proxy_protocol is not supported on a UDP listener (listen udp 0.0.0.0:1): the specification requires the header in front of the payload in every datagram, and zl4 does not send that yet. Remove proxy_protocol from this block
+OK
+8/191 config.test.static tracking without a poll is refused...[error] napi_tracking static needs napi_busy_poll: there is no poll to feed
+OK
+9/191 plan.test.listeners that claim the same traffic are refused before anything is bound...[error] listen tcp 127.0.0.1:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: they are the same IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp 127.0.0.1:53 (line 1) and listen udp 0.0.0.0:53 (line 2) claim the same datagrams: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp [0:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:7f00:1]:80 (line 1) and listen tcp 127.0.0.1:80 (line 2) claim the same connections: they are the same IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:ffff:0:0]:80 (line 1) and listen tcp 10.1.2.3:80 (line 2) claim the same connections: 0.0.0.0 covers every IPv4 address (an IPv4-mapped IPv6 address is the IPv4 address it maps). Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [0:0:0:0:0:0:0:0]:80 (line 1) and listen tcp 0.0.0.0:80 (line 2) claim the same connections: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen udp [0:0:0:0:0:0:0:0]:53 (line 1) and listen udp 127.0.0.1:53 (line 2) claim the same datagrams: [::] takes IPv4 as well as IPv6 (zl4 listens dual-stack), so it covers every address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp 0.0.0.0:9600 (line 2) and stats 127.0.0.1:9600 claim the same connections: 0.0.0.0 covers every IPv4 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+[error] listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 1) and listen tcp [fe80:0:0:0:0:0:0:1]:80 (line 2) claim the same connections: they are the same IPv6 address. Which block gets them would be the kernel's choice, not this file's. Give each its own port, or addresses that do not overlap
+OK
+10/191 plan.test.disjoint addresses, other ports and other transports compile...OK
+11/191 plan.test.steering that cannot hold is refused from the configuration alone...[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[error] reuseport_steer cpu requires no more workers than CPUs (8 workers, 4 cpus): worker 4 onwards is pinned to a CPU another worker already owns
+[error] reuseport_steer cpu is set but no listener is TCP; steering is not applied to UDP
+[error] workers 1025 is more than one run starts (1024)
+OK
+12/191 plan.test.workers 0 becomes one per CPU of the host the plan is for...OK
+13/191 plan.test.the shared state carries each listener's balance, deadline and thresholds...OK
+14/191 pool.test.pool alloc/free reuses slots and bumps generation...OK
+15/191 pool.test.wheel fires entries once...OK
+16/191 pool.test.rng stays in range...OK
+17/191 bufring.test.span walks entries FIFO and degrades loudly on desync...OK
+18/191 bufring.test.recv bundle spans multiple buffers FIFO on the real kernel...OK
+19/191 bufring.test.buffer ring hands out and reclaims buffers...OK
+20/191 bufring.test.a pinned buffer's release defers to the last unpin...OK
+21/191 rearm.test.an accept out of descriptors waits for the tick and warns once an episode...OK
+22/191 rearm.test.a dry ring parks receives and returned credit sets a bounded budget...OK
+23/191 rearm.test.an arm that ends for any other reason is due again at once...OK
+24/191 rearm.test.a retired arm is never due again, and leaves the parked list whole...OK
+25/191 rearm.test.positive credit below the bulk wake gives the oldest parked receive a turn, and zero credit none...OK
+26/191 rearm.test.a due receive queues behind earlier waiters at any credit...OK
+27/191 rearm.test.retiring a waiter at the head, middle or tail leaves the queue whole and in order...OK
+28/191 rearm.test.an unused turn does not let a later receive past the queue...OK
+29/191 rearm.test.a waiter retired and its slot reused at once rejoins at the tail, cutting nobody off...OK
+30/191 upstream.test.round robin honours weights...OK
+31/191 upstream.test.hash balance is stable and consistent under removal...[warn ] backend 0.0.0.0:1002 is DOWN
+OK
+32/191 upstream.test.least_conn and p2c prefer idle backends...OK
+33/191 upstream.test.pick avoids the failed backend on retry...OK
+34/191 proxyproto.test.v2 ipv4 header...OK
+35/191 proxyproto.test.v2 ipv6 udp header...OK
+36/191 proxyproto.test.v1 header text...OK
+37/191 proxyproto.test.mismatched families degrade to LOCAL...OK
+38/191 metrics.test.Stats stays a whole number of cache lines...OK
+39/191 metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line...OK
+40/191 metrics.test.slot-use mask scrapes the bitwise OR of every worker, never a sum...SKIP
+41/191 metrics.test.peer aborts are counted apart from io_errors...OK
+42/191 metrics.test.render produces one line per counter...OK
+43/191 metrics.test.render exposes eligible send sizes by zero-copy outcome...OK
+44/191 metrics.test.final counters log reaches the last registry series...OK
+45/191 metrics.test.stale counters stay distinct series; per-worker conns_active agrees with the aggregate...OK
+46/191 metrics.test.stats endpoint: a silent client neither stalls a scrape nor holds the thread...OK
+47/191 metrics.test.UDP flow refusals render one bounded series per reason...OK
+48/191 worker.test.ENOMEM handling alone samples limits and terminal snapshot never touches a ring...SKIP
+49/191 worker.test.setup seam matches std constructor and records validation and raw setup outcomes...SKIP
+50/191 worker.test.setup seam modern and basic queues are mapped usable and equivalent to std...SKIP
+51/191 worker.test.evidence correlates a real cancel CQE to its exact target without a connection reference...SKIP
+52/191 worker.test.receive cancellation submission identifies its operation and direction...SKIP
+53/191 worker.test.dispatch emits connection-free evidence before recycling the connection...SKIP
+54/191 worker.test.kick emits the selected zero-copy slot and opcode...SKIP
+55/191 worker.test.kick emits SENDMSG_ZC for a multi-buffer chain...SKIP
+56/191 worker.test.dispatch emits a TCP send completion for its exact slot...SKIP
+57/191 worker.test.dispatch records notification completion and release separately...SKIP
+58/191 worker.test.dispatch records full-buffer ownership in the zero-copy chain...SKIP
+59/191 worker.test.dispatch records the buffer and partial prefix pinned by a send...SKIP
+60/191 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+61/191 worker.test.dispatch preserves ownership when a partial pin and a later held chain release in either order...SKIP
+62/191 worker.test.stale notification completion is classified without dereferencing the freed connection...SKIP
+63/191 worker.test.stale receive buffer cleanup retains the old generation and signed error result...SKIP
+64/191 worker.test.a copied batch holds every buffer it names before dispatch retires them...SKIP
+65/191 worker.test.dispatch preserves zero-copy snapshots across receive pause and cancellation...SKIP
+66/191 worker.test.dispatch retains pause correlation through send-driven unpause until a new receive...SKIP
+67/191 worker.test.closing paused receives retain per-buffer arrival evidence before release...SKIP
+68/191 worker.test.dispatch classifies a receive completion that arrives after pause...SKIP
+69/191 worker.test.user_data round-trips every field...OK
+70/191 worker.test.reserving two entries with one slot free submits before handing out either...OK
+71/191 worker.test.accept shortage diagnostics do not infer which ENFILE resource ran out...OK
+72/191 worker.test.slot-use mask records each zero-copy slot whose data completion owes a notification...OK
+73/191 worker.test.slot-use mask ignores copying sends, errors, empty and notification-free completions, and notifications...OK
+74/191 worker.test.a refused control re-arm never waits after the ring accepts only idle receives...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+75/191 worker.test.a refused wake re-arm still observes shutdown and does not duplicate a queued wake...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[error] worker 0: io_uring_enter: FileDescriptorInBadState
+OK
+76/191 worker.test.a submission names its object and holds a reference to it...OK
+77/191 worker.test.a connection is freed once every submission naming it has completed, and not before...OK
+78/191 worker.test.a zero-copy send holds its connection until its notification arrives...OK
+79/191 worker.test.a connect holds its connection until it completes...OK
+80/191 worker.test.a session is freed once every submission naming it has completed, and not before...OK
+81/191 worker.test.UDP cancellation settles only its target and does not consume another pending send...OK
+82/191 worker.test.a receive the ring refuses is armed at the next tick...[warn ] worker 0: submission queue exhausted
+OK
+83/191 worker.test.a send the ring refuses is made at the next tick, and the connection stays open...[warn ] worker 0: submission queue exhausted
+OK
+84/191 worker.test.a full-ring deferred kick lifts uncharged ENOMEM backoff before refusal and recovers at the tick...[warn ] worker 0: submission queue exhausted
+OK
+85/191 worker.test.a connect the ring refuses is made at the next tick, to the backend and on the socket it chose...[warn ] worker 0: submission queue exhausted
+OK
+86/191 worker.test.a pause whose cancel the ring refuses is cancelled at the next tick...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+87/191 worker.test.a teardown the ring refuses keeps its sockets until the next tick closes them...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+88/191 worker.test.a connection whose closes the ring refused is not freed while it holds its sockets...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+89/191 worker.test.a session's return receive the ring refuses is armed at the next tick...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+90/191 worker.test.a session teardown the ring refuses keeps its socket until the next tick closes it...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+91/191 worker.test.a tick the ring refuses is armed again before the worker waits, and only then...[warn ] worker 0: submission queue exhausted
+OK
+92/191 worker.test.bulk credit batches at most 32 parked receives per lap and continues oldest first...OK
+93/191 worker.test.a timeout-zero UDP turn refused by the ring queues one return receive at the next tick...[warn ] worker 0: submission queue exhausted
+OK
+94/191 worker.test.a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+95/191 worker.test.a tick refused while it is being retired is waited out, not asked for again...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+OK
+96/191 worker.test.a final completion withheld past the drain bound is given up on, not released...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels, deadlines and credit turns 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+OK
+97/191 workers.test.failed worker initialization releases prepared descriptors before returning...[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0: PermissionDenied
+OK
+98/191 workers.test.worker ownership survives repeated shutdown and auxiliary borrowers...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+99/191 workers.test.fatal ring shutdown retains in-flight backing through owner finish...[info ] 1/1 workers running
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: io_uring_enter: SystemResources
+[error] worker 0: ring unusable, stopping
+OK
+100/191 workers.test.the owner releases a live worker without io_uring_register on its ring...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+101/191 workers.test.a joined worker leaves the owner only its eventfd...[info ] 1/1 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+102/191 workers.test.startup rejection after readiness joins and releases live workers...[info ] 1/1 workers running
+[error] reuseport_steer cpu requires `affinity on`: steering indexes the group by CPU id, and an unpinned worker is not on the CPU its slot names
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+103/191 workers.test.preparation refusal releases an earlier listener before returning...[error] bind: ADDRINUSE
+[error] worker 0 failed to start: Sys
+OK
+104/191 workers.test.a partial start takes a failed worker's listening sockets out of service...[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] worker 1: ProcessFdQuotaExceeded
+[info ] 1/2 workers running
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+105/191 workers.test.a worker out of descriptors retries accept on its tick, then accepts the connection that waited...[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 228 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+106/191 workers.test.a wildcard listener's PROXY header names the address the client reached...[info ] 1/1 workers running
+[info ] worker 0: draining 1 connections, closing 0 udp sessions
+OK
+107/191 workers.test.arena refusal during worker startup releases every mapping...[error] mmap(4194304) failed: OutOfMemory
+[error] worker 0: Sys
+OK
+108/191 tcp.test.Conn stays compact across supported zero-copy slot layouts...OK
+109/191 tcp.test.relay: an accepted client connects upstream with its deadline linked, then receives on both sides...OK
+110/191 tcp.test.relay: bytes received on one side leave from the same buffer on the other, which goes back to the kernel once sent...OK
+111/191 tcp.test.relay: a short send resends the rest of its buffer, which goes back only once all of it is sent...OK
+112/191 tcp.test.relay: a backlog of several buffers leaves as one scatter/gather send, in arrival order...OK
+113/191 tcp.test.relay: a zero-copy send holds its buffer until its notification, and the next send takes a free slot...OK
+114/191 tcp.test.relay: a backlog sent zero-copy leaves as one SENDMSG_ZC, held until its own notification...OK
+115/191 tcp.test.relay: a buffer split across two zero-copy sends goes back only after both notifications, in either order...OK
+116/191 tcp.test.relay: a zero-copy send refused with ENOMEM is resent copying, and zero-copy resumes once nothing is owed...OK
+117/191 tcp.test.relay: a receive past recv_high is cancelled, and re-armed once the backlog drains to half...OK
+118/191 tcp.test.relay: closing cancels each operation by its user_data, closes both sockets, and frees after the last completion...OK
+119/191 tcp.test.relay: closing cancels a zero-copy send by its slot, and frees only after its notification...OK
+120/191 tcp.test.relay: a completion for a connection already freed only gives back the buffer it carries...OK
+121/191 tcp.test.relay: an end of stream half-closes the other side, and the relay closes once both sides have ended...OK
+122/191 tcp.test.relay: without half_close, the first end of stream closes the relay...OK
+123/191 tcp.test.relay: a refused connect retries the other backend, then closes the client...OK
+124/191 send_pipeline.test.a backlog below the zero-copy threshold goes out as one copying send, released when it completes...OK
+125/191 send_pipeline.test.every record of a send carries its connection and the references it held at that step...SKIP
+126/191 send_pipeline.test.a zero-copy send holds its bytes and its reference until its notification...OK
+127/191 send_pipeline.test.a slot stays busy until its notification, even when its send parked nothing...OK
+128/191 send_pipeline.test.with every slot owed, an eligible send goes out copying and counts as zc_no_slot...OK
+129/191 send_pipeline.test.a partial zero-copy send pins its buffer, which a later send drains but only the notification releases...OK
+130/191 send_pipeline.test.a send coalesces at most 16 buffers, in one SENDMSG with a borrowed context...OK
+131/191 send_pipeline.test.with every scatter/gather context borrowed, a send carries the head buffer alone...OK
+132/191 send_pipeline.test.a send adds no buffer once it carries 1 MiB...OK
+133/191 send_pipeline.test.ENOMEM backs a direction off to copying until the notification of a send that pinned pages...OK
+134/191 send_pipeline.test.with no notification owed, the next send lifts an ENOMEM backoff itself...OK
+135/191 send_pipeline.test.EINVAL on a send that asked for usage reports stops the worker asking, and the send is retried...OK
+136/191 send_pipeline.test.teardown cancels the send in flight by the aux word its submission carried...OK
+137/191 send_pipeline.test.an interrupted send is retried, and a peer's reset or a copying send's ENOMEM fails it...OK
+138/191 send_pipeline.test.freeing the connection gives back every buffer the pipeline still holds...OK
+139/191 udp.test.session record stays compact...OK
+140/191 udp.test.recvmsg layout matches the kernel ABI...OK
+141/191 udp.test.a UDP listener out of buffers waits for headroom instead of re-arming into an empty ring...OK
+142/191 udp.test.a few returned buffers relay a parked listener's datagram past an idle waiter, with no tick...OK
+143/191 udp.test.a UDP session's return receive is armed again by the flush that returns buffers, idle_timeout 0 too...OK
+144/191 udp.test.a reply longer than its buffer is dropped whole and counted, and the replies around it arrive whole...OK
+145/191 udp.test.an empty reply reaches the client as an empty datagram, and the reply after it follows...OK
+146/191 udp.test.a request is relayed whole up to the buffer's room, empty ones included, and dropped whole beyond it...OK
+147/191 udp.test.a drain closes UDP sessions with their listener instead of holding them until drain_timeout...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+148/191 udp.test.a reply already queued when the stop arrives is sent before its listener closes...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+OK
+149/191 sys.test.an address is read from kernel form at any offset, aligned or not...OK
+150/191 sys.test.the wildcard address is recognised in both families, and nothing else is...OK
+151/191 sys.test.IORING_REGISTER_NAPI takes microseconds, or the kernel predates it...OK
+152/191 sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back...SKIP
+153/191 test_worker.test.a test worker releases its own eventfd as well as the worker's descriptors...OK
+154/191 test_worker.test.a test worker's queued entries and released buffers are the ones the kernel uses...OK
+155/191 kernel.test.a configuration needs the optional kernel features its knobs turn on, and no others...OK
+156/191 kernel.test.kernel releases parse to major.minor and compare against the floor...OK
+157/191 kernel.test.a probe lacks the zero-copy opcodes only when zerocopy_min needs them...OK
+158/191 kernel.test.a refused io_uring_register or io_uring_enter keeps its cause...OK
+159/191 kernel.test.the test kernel has every core kernel feature, and zero-copy...OK
+160/191 kernel.test.recv_bundle is decided by the bundle bit a worker ring reports...[error] recv_bundle is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it
+OK
+161/191 kernel.test.napi_busy_poll is refused before any worker starts where the kernel refuses to register it...[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+OK
+162/191 kernel.test.a static NAPI diagnostic retry preserves its refusal's errno and cause...[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with ACCES (errno 13) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) was refused on kernel 6.12.115+deb13.1-cloud-arm64 with NOSYS (errno 38) where IORING_REGISTER_PROBE was allowed: a seccomp profile or an io_uring restriction blocks NAPI registration. Allow it, or turn napi_busy_poll off; see "Deployment" in the README
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.12.115+deb13.1-cloud-arm64: NOMEM (errno 12)
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IORING_REGISTER_NAPI (Linux 6.9; it answered INVAL): turn napi_busy_poll off, or run a kernel that has it
+[error] napi_busy_poll is on, but kernel 6.12.115+deb13.1-cloud-arm64 is built without CONFIG_NET_RX_BUSY_POLL (IORING_REGISTER_NAPI answered EOPNOTSUPP): turn napi_busy_poll off, or run a kernel built with it
+OK
+163/191 kernel.test.napi_busy_poll and napi_tracking are refused where a worker ring's own registration is, and only there...[error] napi_tracking static is on, but kernel 6.12.115+deb13.1-cloud-arm64 lacks IO_URING_NAPI_TRACKING_STATIC (Linux 6.13; IORING_REGISTER_NAPI answered INVAL): set napi_tracking dynamic, or run a kernel that has it
+OK
+164/191 kernel.test.a seccomp filter on io_uring_setup is refused as blocked...[error] io_uring_setup was refused on kernel 6.12.115+deb13.1-cloud-arm64 although kernel.io_uring_disabled allows it, so a seccomp profile or a security module is blocking io_uring. Docker 25+, containerd 2.0+, CRI-O and Podman block it by default: run zl4 with a profile that allows io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+165/191 kernel.test.a seccomp filter on io_uring_register is refused as blocked, not as an old kernel...[error] io_uring_register was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+166/191 kernel.test.a seccomp filter on io_uring_enter is refused before any worker starts...[error] io_uring_enter was refused on kernel 6.12.115+deb13.1-cloud-arm64 with PERM (errno 1) after io_uring_setup was allowed: a seccomp profile or a security module blocks part of io_uring. Allow io_uring_setup, io_uring_enter and io_uring_register; see "Deployment" in the README
+OK
+167/191 evidence.test.raw creator evidence roundtrips and EPERM never proves initial namespace membership...OK
+168/191 evidence.test.memlock observations roundtrip infinity and independent read failures without invented zero...OK
+169/191 evidence.test.disabled recording is inert while bounded recording reports every lost event...OK
+170/191 evidence.test.clock regressions invalidate evidence without rewriting observed timestamps...OK
+171/191 evidence.test.cancel completions correlate repeated targets by submission sequence...OK
+172/191 evidence.test.uncorrelated cancellations retain their raw result and invalidate evidence...OK
+173/191 evidence.test.ownership tracking reconciles overlapping claims and records peaks...OK
+174/191 evidence.test.buffer count peak survives a lower payload byte total...OK
+175/191 evidence.test.after-pause observations cannot overwrite or resurrect ownership...OK
+176/191 evidence.test.ownership cannot be released by another connection or generation...OK
+177/191 evidence.test.ownership rejects conflicting overlaps and free with live buffers...OK
+178/191 evidence.test.intake accounting counts buffers a batch holds before dispatch retires them...OK
+179/191 evidence.test.a batch holding buffers in both directions reports each direction separately and the union once...OK
+180/191 evidence.test.directional maximum advances at a smaller combined census...OK
+181/191 evidence.test.directional budgets retain distinct first maxima rather than combined peak composition...OK
+182/191 evidence.test.an unpublished remainder bounds occupancy without attributing a direction...OK
+183/191 evidence.test.a batch naming an already-owned buffer keeps the combined bound ring-authoritative...OK
+184/191 evidence.test.an unattributed census clears the split even when an earlier census is the peak...OK
+185/191 evidence.test.slack at the peak census widens the combined bound instead of retracting it...OK
+186/191 evidence.test.a smaller census carrying slack can be the run's bound peak...OK
+187/191 evidence.test.ownership tracking marks incomplete ownership records invalid...OK
+188/191 evidence.test.JSONL serialization preserves records and ends with explicit evidence health...OK
+189/191 evidence.test.serialization failure is returned rather than silently truncating evidence...OK
+190/191 evidence.test.a missing clock reading is explicit and cannot make loss-free evidence...OK
+191/191 evidence.test.recorded events retain exact identities and nanoseconds in worker order...OK
+167 passed; 24 skipped; 0 failed.

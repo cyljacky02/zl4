@@ -1,0 +1,8 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+75d070ec7035801bef055b6f1d4a1a599c6676389d6139c57c61fb9a103430a8  /home/bread.guest/z167-lab/171-own-red5-oRag2WAK/zig-out/bin/zl4
+14ae63f8d543f32c01d0b78c4dfc2036fd0e05dd3d89ca0b750f3874bd484e84  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/listener_withdrawal.py
+e5dacc4053dc25598dc346d38bf5a9abcc77d4e04fbde87fcbf473a92eeb19a7  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/listener_withdrawal.sh
+d3a40c680c205ef2dcc699818673cb92dc9fcda0b78e58254e0c195118a8f62b  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/control_retirement.py
+zl4 1.0.0-beta.1 (80f1eb6) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

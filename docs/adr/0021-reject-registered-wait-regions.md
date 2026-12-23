@@ -18,18 +18,24 @@ tags, is in
    path**: one 24-byte `struct io_uring_getevents_arg` uaccess plus one
    16-byte `get_timespec64` copy-and-validate per enter. zl4 never takes
    that path. The blocking wait is `submit_and_wait(1)` in
-   `waitForCompletions` (`src/worker.zig:872-879`), which enters with
+   `waitForCompletions` (`src/worker.zig:1077-1082`), which enters with
    `argp = NULL` and no
    `EXT_ARG`; the kernel's non-EXT_ARG argument handling is, in its
    entirety, `ext_arg->sig = argp; return 0;`, and a NULL sig skips the
    sigmask work in `io_cqring_wait` too. The timeout that would live in a
    region entry is zl4's permanently armed `IORING_OP_TIMEOUT` tick
    (ADR-0019's retained design), not an enter argument. There is nothing
-   to remove. *(Line reference corrected 2026-11-01: `src/worker.zig:641`
+   to remove. *(Narrowed 2026-12-22, #183: this is the serving wait. A
+   draining worker, and one that is asking again for what the ring refused,
+   wait through `submitAndWaitUntil` with `EXT_ARG`; neither is a steady
+   state, and the two facts here still decide.)* *(Line reference corrected 2026-11-01: `src/worker.zig:641`
    had drifted onto the evidence branch of `Worker.cancelByUserData`,
    pushed down mostly by the Issue 77 evidence instrumentation
    (2026-09-07/08); the loop's `submit_and_wait(1)` in `Worker.run` is at
-   `:786`, unchanged.)*
+   `:786`, unchanged.)* *(Line reference corrected 2026-12-21: `src/worker.zig:872-879`
+   had drifted into `closeFor`'s doc comment and body; `waitForCompletions`,
+   with its `submit_and_wait(1)` at `:1027`, is at `1024-1028`. Re-verified
+   at the new lines.)*
 2. **Even the enter category the copy belongs to is already measured
    free.** ADR-0019 cut 95% of zl4's wait enters — the whole syscall, not
    40 bytes of its argument handling — and CPU per request moved less

@@ -126,7 +126,8 @@ pub const Error = error{
 /// Before any worker ring exists, checks that this kernel's io_uring has every
 /// core kernel feature, and every optional one `needs` turns on, and that the
 /// process may use it. It sets up a ring with the flags every worker ring
-/// uses, requires the single mmap, lists the opcodes, and submits a NOP and
+/// uses, requires the single mmap and the enter's extended argument
+/// (IORING_FEAT_EXT_ARG), lists the opcodes, and submits a NOP and
 /// waits for its completion, so a policy that allows setup but refuses
 /// `io_uring_enter` or `io_uring_register` is caught here too, not after the
 /// workers report running. Then it checks what `needs` turns on: the zero-copy
@@ -247,7 +248,8 @@ const Probe = struct {
         return probe;
     }
 
-    /// Checks that the kernel lists every core opcode, and has what `needs`
+    /// Checks that the kernel lists every core opcode and has the enter's
+    /// extended argument, and has what `needs`
     /// turns on: the zero-copy pair in its opcode list, the bundle bit in the
     /// setup's features, which this kernel answers the same for every ring,
     /// and NAPI busy polling, registered on this ring as on a worker's.
@@ -259,6 +261,13 @@ const Probe = struct {
             }
             sys.err("zerocopy_min is on, but kernel {s} lacks the io_uring opcode {s} (SEND_ZC is Linux 6.0, SENDMSG_ZC 6.1): turn zerocopy_min off, or run a kernel that has both", .{ self.release, @tagName(op) });
             return error.FeatureUnavailable;
+        }
+        // A draining worker bounds its wait with a timeout passed to the
+        // enter (`Worker.submitAndWaitUntil`). Like the bundle bit, the
+        // kernel answers it the same for every ring.
+        if (self.ring.features & linux.IORING_FEAT_EXT_ARG == 0) {
+            sys.err("kernel {s} lacks IORING_FEAT_EXT_ARG (Linux 5.11), which zl4 always uses; the supported floor is {d}.{d}", .{ self.release, floor.major, floor.minor });
+            return error.KernelTooOld;
         }
         if (needs.recv_bundle and self.ring.features & sys.IORING_FEAT_RECVSEND_BUNDLE == 0) {
             sys.err("recv_bundle is on, but kernel {s} lacks IORING_FEAT_RECVSEND_BUNDLE (Linux 6.10): turn recv_bundle off, or run a kernel that has it", .{self.release});
@@ -598,6 +607,15 @@ test "recv_bundle is decided by the bundle bit a worker ring reports" {
     // Nothing else is refused on that ring.
     outcome = try (Child{ .without_features = sys.IORING_FEAT_RECVSEND_BUNDLE }).run(&log);
     try std.testing.expectEqual(@as(?Error, null), outcome.refused);
+}
+
+test "a kernel whose rings lack IORING_FEAT_EXT_ARG is refused as below the floor, whatever the configuration" {
+    // A draining worker bounds its wait with a timeout passed to
+    // io_uring_enter (IORING_ENTER_EXT_ARG, Linux 5.11), unconditionally.
+    var log: [4096]u8 = undefined;
+    const outcome = try (Child{ .without_features = linux.IORING_FEAT_EXT_ARG }).run(&log);
+    try std.testing.expectEqual(@as(?Error, error.KernelTooOld), outcome.refused);
+    try std.testing.expect(std.mem.find(u8, outcome.log, "IORING_FEAT_EXT_ARG") != null);
 }
 
 test "napi_busy_poll is refused before any worker starts where the kernel refuses to register it" {

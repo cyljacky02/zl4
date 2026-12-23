@@ -1,0 +1,12 @@
+r1 PASS late:fwd:BQ
+r1 PASS paused:fwd:BQ
+r1 PASS cutoff:fwd:BQ
+r1 PASS greeting:fwd:BQ
+r2 PASS late:fwd:BQ
+r2 PASS paused:fwd:BQ
+r2 PASS cutoff:fwd:BQ
+r2 PASS greeting:fwd:BQ
+r3 PASS late:fwd:BQ
+r3 PASS paused:fwd:BQ
+r3 PASS cutoff:fwd:BQ
+r3 PASS greeting:fwd:BQ

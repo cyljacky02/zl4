@@ -1,0 +1,14 @@
+2026-12-20T15:02:32Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+0.17.0
+/dev/vda1        19G   13G  6.3G  66% /
+Mem:            2892         614        1501           2        1020        2277
+32768	60999
+fecb5337a2eea32e87514781c2cbb172571f612e29481a4e4adc6c89fc07e654  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/final1/src.tgz
+d5f327e27ecd03926bf3579530c6082abbb26bff8da470771c12dfa71aea9abe  zl4-fdca29e
+2fe2a364e7820b317191b360a39a116f1a4b35612766451b97f44c6193d25ace  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/final1/src/test/wire/cell_budget.py
+d76e48fc9678c0c93630d06834e4edc81110d64e1593cc808d976dc5eacf24a4  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/final1/src/test/wire/cell_budget.sh
+f0b3fa9da52023b35b8e7df592dd741af4a3af0a14468536e1689f4d1b52ef59  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/final1/src/test/wire/cell_budget_lane.sh
+zl4 1.0.0-beta.1 (fdca29e) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

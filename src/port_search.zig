@@ -1,0 +1,261 @@
+//! What one worker may spend looking for source ports for new UDP flows.
+//!
+//! An unbound datagram socket gets its port inside connect(2), and the kernel
+//! finds it by walking its table of bound UDP sockets: under a microsecond
+//! with most of the range free, tens of them with one port in a hundred left,
+//! milliseconds to find that there is none. The worker makes that call itself,
+//! so every flow it already has waits for it. With the range full, 400 new
+//! flows a second took an established flow from thousands of exchanges a
+//! second to ten.
+//!
+//! So a search is rested for: for some times as long as it took, new flows of
+//! that family are refused without asking the kernel.
+//!
+//! - A search that found no port is rested for `REST_REFUSED` times its
+//!   length: refusals take a ninth of the worker's time at most. The rest
+//!   also says when to ask again: a port another program or another worker
+//!   frees goes to the first flow that comes after it, `CAP_NS` times that
+//!   (64 ms) at the longest.
+//! - A search that found one, but took over `FREE_NS`, is rested for
+//!   `REST_FOUND` times its length, a quarter of the worker's time at most,
+//!   if the kernel found none within the last `SHORT_NS`. Ports that come
+//!   back one by one would otherwise each cost nearly a whole search.
+//!
+//! Until the kernel itself has found no port, no flow is refused here: the
+//! last free ports are searched for at whatever they cost, as each is had.
+//!
+//! Ports of the worker's own flows need no signal of their own. Were each
+//! close to end a rest, a worker whose flows end as fast as new ones come
+//! would search all the time; and as the rest goes on, freed ports collect
+//! and the next searches are short.
+//!
+//! Per worker, like the time it bounds, and nothing is shared (ADR-0002). Per
+//! address family, because with `net.ipv6.bindv6only` 1 a range that is full
+//! for IPv4 is not for IPv6, and IPv6 sockets never fill it for IPv4. Not per
+//! backend or local address: the kernel binds before it looks at either, so
+//! a port held on any address is taken for all of them.
+//!
+//! TCP has the same search and the same harm: 1.7 ms to find no port on a
+//! range of 28,232 (Linux 6.12), and 400 refused connects a second took an
+//! established relay to a seventh of its rate. (Long before the end it is slow
+//! for another reason, which `sys.searchEveryPort` removes.) But its ports are
+//! taken per destination, and the ring makes the connect, where it cannot be
+//! timed. So what is kept is, for each backend the last connect found no port
+//! for, when it may be asked for again. Those times are given out
+//! `CONNECT_REST_MS` apart, in the order the backends were asked, so however
+//! many there are they cost one question every `CONNECT_REST_MS`, the time the
+//! searches take not counted, and the turn
+//! that comes up belongs to the one asked longest ago. It keeps that turn until
+//! a connect to it comes: were the turn whoever's came first, a busy backend
+//! that stays without ports would take every one, and a quiet one whose ports
+//! are back would never be asked. The price is that quiet ones may each ask
+//! once at the same moment. A backend with ports left is never held for
+//! another's, and one that a port is found for is asked freely again.
+
+const std = @import("std");
+
+/// Rest for this many times what a search took that found no port, or one.
+pub const REST_REFUSED = 8;
+pub const REST_FOUND = 3;
+/// A search this short is not one: the port was found at once.
+pub const FREE_NS = 20 * std.time.ns_per_us;
+/// No search is taken to have been longer: beyond it the worker was not
+/// running. Longer than any measured (3.3 ms, Linux 6.12, 28,232 ports).
+pub const CAP_NS = 8 * std.time.ns_per_ms;
+/// Ports count as short this long after the kernel last found none.
+pub const SHORT_NS = std.time.ns_per_s;
+
+/// One address family's searches. Times are monotonic nanoseconds.
+pub const Searches = struct {
+    /// When the kernel may be asked again.
+    ask_at: u64 = 0,
+    /// Until when ports count as short.
+    short_until: u64 = 0,
+
+    /// Whether the kernel may be asked for a port now.
+    pub fn mayAsk(self: *const Searches, now: u64) bool {
+        return self.ask_at <= now;
+    }
+
+    /// The kernel was asked from `began` to `ended`, and `found` a port.
+    pub fn asked(self: *Searches, began: u64, ended: u64, found: bool) void {
+        const took: u64 = @min(ended -| began, CAP_NS); // u64: @min's own type is CAP_NS's
+        if (!found) {
+            self.short_until = ended +| SHORT_NS;
+            self.ask_at = ended +| took * REST_REFUSED;
+        } else if (took > FREE_NS and ended < self.short_until) {
+            self.ask_at = @min(ended +| took * REST_FOUND, self.short_until);
+        }
+    }
+};
+
+/// How often a TCP connect may ask for a port where the last one found none.
+/// Eight times and more what such a search was measured to take.
+pub const CONNECT_REST_MS = 25;
+
+/// A worker's TCP connects to the backends without a port, together.
+///
+/// Turns are times on a clock that stands still while the kernel searches in
+/// vain. On the worker's own, a machine that takes half a rest for a search
+/// would search for half the time, and one that takes a whole one always.
+pub const Connects = struct {
+    /// The last turn given out.
+    last_turn: u64 = 0,
+    /// How long searches that found no port have taken in all, and until when
+    /// on the worker's clock that is counted.
+    searched: u64 = 0,
+    counted_to: u64 = 0,
+
+    /// Whether a connect may ask for a port towards the backend whose next
+    /// turn is `ask_at`; one with ports has 0.
+    pub fn mayAsk(self: *const Connects, ask_at: u64, now_ms: u64) bool {
+        return now_ms -| self.searched >= ask_at;
+    }
+
+    /// A connect found no port, `took_ms` after it was given to the ring.
+    pub fn refused(self: *Connects, ask_at: *u64, took_ms: u64, now_ms: u64) void {
+        // Of searches in one enter each took the others' time too.
+        self.searched += @min(took_ms, now_ms -| self.counted_to);
+        self.counted_to = now_ms;
+        self.rest(ask_at, now_ms);
+    }
+
+    /// Give a backend its next turn, in `ask_at`: a rest behind the last one
+    /// given out. When the ring has taken a connect to one without a port,
+    /// whatever that will find, and when a connect found none. One that has
+    /// its turn still to come keeps it. A connect the ring refused asked
+    /// nothing, and its backend's turn stands.
+    pub fn rest(self: *Connects, ask_at: *u64, now_ms: u64) void {
+        if (!self.mayAsk(ask_at.*, now_ms)) return;
+        self.last_turn = @max(self.last_turn, now_ms -| self.searched) + CONNECT_REST_MS;
+        ask_at.* = self.last_turn;
+    }
+};
+
+const ms = std.time.ns_per_ms;
+const us = std.time.ns_per_us;
+
+test "a refused search rests eight times as long as it took, and no longer" {
+    var s: Searches = .{};
+    const t = 1000 * ms;
+    try std.testing.expect(s.mayAsk(t));
+    s.asked(t, t + 3 * ms, false);
+    try std.testing.expect(!s.mayAsk(t + 3 * ms));
+    try std.testing.expect(!s.mayAsk(t + 27 * ms - 1));
+    try std.testing.expect(s.mayAsk(t + 27 * ms));
+    // A short one, as in a small range, rests as briefly.
+    s = .{};
+    s.asked(t, t + 50 * us, false);
+    try std.testing.expect(!s.mayAsk(t + 449 * us));
+    try std.testing.expect(s.mayAsk(t + 450 * us));
+}
+
+test "a worker stopped inside a search rests 64 ms, not eight times the stop" {
+    var s: Searches = .{};
+    s.asked(1000 * ms, 9000 * ms, false);
+    try std.testing.expect(!s.mayAsk(9063 * ms));
+    try std.testing.expect(s.mayAsk(9064 * ms));
+}
+
+test "until the kernel has found no port no flow is refused, however long the searches took" {
+    var s: Searches = .{};
+    var t: u64 = 1000 * ms;
+    for (0..1000) |_| {
+        try std.testing.expect(s.mayAsk(t));
+        s.asked(t, t + 3 * ms, true);
+        t += 3 * ms;
+    }
+    // And again once it has found some for a while.
+    s.asked(t, t + 3 * ms, false);
+    t += 3 * ms + std.time.ns_per_s;
+    try std.testing.expect(s.mayAsk(t));
+    s.asked(t, t + 3 * ms, true);
+    try std.testing.expect(s.mayAsk(t + 3 * ms));
+}
+
+test "a rest after a found port ends with the second after the last refusal" {
+    var s: Searches = .{};
+    s.asked(1000 * ms, 1001 * ms, false);
+    s.asked(1999 * ms, 2000 * ms, true);
+    try std.testing.expect(!s.mayAsk(2001 * ms - 1));
+    try std.testing.expect(s.mayAsk(2001 * ms));
+}
+
+test "while ports are short, finding one takes at most a quarter of the time, and ports found at once are free" {
+    var s: Searches = .{};
+    var t: u64 = 1000 * ms;
+    var searched: u64 = 0;
+    const began = t;
+    // A new flow every 100 us for ten seconds, each search 1 ms; every 50th
+    // finds none.
+    var n: u32 = 0;
+    while (t < began + 10_000 * ms) {
+        if (s.mayAsk(t)) {
+            n += 1;
+            s.asked(t, t + ms, n % 50 != 1);
+            searched += ms;
+            t += ms;
+        } else t += 100 * us;
+    }
+    try std.testing.expect(searched <= 10_000 * ms / 4);
+    try std.testing.expect(searched >= 10_000 * ms / 5);
+    t = s.ask_at;
+    for (0..1000) |_| {
+        try std.testing.expect(s.mayAsk(t));
+        s.asked(t, t + 20 * us, true);
+        t += 20 * us;
+    }
+}
+
+test "backends without a port are asked for in turn, a rest apart, and a busy one takes no other's turn" {
+    var c: Connects = .{};
+    var busy: u64 = 0;
+    var quiet: u64 = 0;
+    c.rest(&busy, 1000);
+    try std.testing.expectEqual(@as(u64, 1025), busy);
+    // Refused again before its turn: nothing changes.
+    c.rest(&busy, 1010);
+    try std.testing.expectEqual(@as(u64, 1025), busy);
+    c.rest(&quiet, 1010);
+    try std.testing.expectEqual(@as(u64, 1050), quiet);
+    // The busy one is asked for whenever it may be, for a second.
+    var asked: u32 = 0;
+    for (1010..2010) |now| {
+        if (now < busy) continue;
+        c.rest(&busy, now);
+        asked += 1;
+    }
+    try std.testing.expect(asked >= 38 and asked <= 40);
+    try std.testing.expectEqual(@as(u64, 1050), quiet);
+}
+
+test "the rest between two connects that find no port is a rest however long a search takes" {
+    for ([_]u64{ 1, 15, 40 }) |search| {
+        var c: Connects = .{};
+        // Two backends, and clients for both at any time.
+        var ask_at: [2]u64 = @splat(0);
+        var now: u64 = 1000;
+        for (&ask_at) |*at| c.refused(at, 0, now);
+        var searching: u64 = 0;
+        var asked: [2]u32 = @splat(0);
+        while (now < 11_000) : (now += 1) {
+            for (&ask_at, &asked) |*at, *n| {
+                if (!c.mayAsk(at.*, now)) continue;
+                c.rest(at, now);
+                now += search;
+                c.refused(at, search, now);
+                searching += search;
+                n.* += 1;
+            }
+        }
+        // One search, one rest, and the clock's own milliseconds.
+        const most = 10_000 * search / (search + CONNECT_REST_MS);
+        try std.testing.expect(searching <= most + search and searching >= most * 9 / 10);
+        try std.testing.expect(asked[0] -| asked[1] <= 1 and asked[1] -| asked[0] <= 1);
+    }
+    // Four refusals of one enter: its time counts once.
+    var c: Connects = .{};
+    var at: [4]u64 = @splat(0);
+    for (&at) |*a| c.refused(a, 60, 2000);
+    try std.testing.expectEqual(@as(u64, 60), c.searched);
+}

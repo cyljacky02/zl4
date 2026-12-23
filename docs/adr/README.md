@@ -19,7 +19,20 @@ commit, silently. They were re-checked again on 2026-11-01, after the Zig
 0.17.0 and kernel-policy work (#98, #99). 28 of the 65 live references had
 drifted, most of them pushed down by the Issue 77 evidence instrumentation of
 2026-09-07/08 and the rest by #98 and #99. One more (ADR-0025's `summary`) had
-never been exact. Each was corrected in place with a dated note. ADRs 0002 and
+never been exact. Each was corrected in place with a dated note. On
+2026-12-21, after the cell work (#167), only ADRs 0001, 0002, 0003, 0004,
+0006, 0008, 0012, 0019, 0021 and 0027 were re-checked. The other ADRs were
+not. In those ten, 39 live references had drifted. Three of them were primary
+anchors left behind by a correction note that named the new line. One note,
+ADR-0004's, had misnamed the line it described. Each was corrected in place
+with a dated note. ADR-0008's drain order and stop condition were restated at
+current lines, with the earlier wording marked as history. ADR-0001's
+"only `std.Io` mention in the tree" was narrowed to the ring and relay
+code. On 2026-12-22, with #171, #177, #183 and #191 merged (#167), every live
+line reference in every ADR was checked against the merged source. Two had
+drifted before those changes, ADR-0005's and one of ADR-0026's, and were
+corrected in place with a dated note; the rest moved with the code, as they
+did again with #173 and #187. ADRs 0002 and
 0016 carry a further section dated
 2026-08-30, recording the first measurements taken over a real NIC rather than
 loopback.

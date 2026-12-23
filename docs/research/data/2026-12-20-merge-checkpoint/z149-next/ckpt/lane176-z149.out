@@ -1,0 +1,28 @@
+run=/home/bread.guest/z167-lab/ckpt176-z149-1797769897-156674
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Sun Dec 20 20:31:38 CST 2026
+343b0ea87a22f810922c7f3531ebd289fe447165047542025c9c4810cabbac3a  /home/bread.guest/z167-lab/ckpt/tree-94a6f99.tgz
+lock acquired Sun Dec 20 20:36:09 CST 2026
+fmt exit=0
+build exit=0
+8096fcf0e54819e753b22af4cd4e352f00a56d4734834a38f50052e7e41d5a57  /home/bread.guest/z167-lab/ckpt176-z149-1797769897-156674/out/bin/zl4
+zl4 1.0.0-beta.1 (94a6f99) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+== #176 staged_start 20:37:04
+staged exit=0
+pass=6 rows=6
+== #190 listener_withdrawal 20:37:56
+w190 exit=0
+pass=21
+== endpoint_claim 20:38:01
+claim exit=0
+pass=16
+== plan_wire 20:38:21
+plan exit=0
+pass=28
+== #181 cell_wire 20:38:45
+cell exit=0
+pass=24
+leftover zl4 processes: 0
+done Sun Dec 20 20:39:02 CST 2026

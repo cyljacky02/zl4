@@ -1,0 +1,52 @@
+Sun Dec 20 14:57:50 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+3178011
+unit
+/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/red5
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   12G  6.9G  63% /
+Python 3.14.4
+0.17.0
+4d72b81c9644aba192447292492e58d58c9aa181991855c5210b3d4c017fc69b  src.tgz
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+error: 'worker.test.a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation' failed:
+failed command: /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local/o/df8b4eac071c71c078705bbd6462fc9a/test-zc-slots-4-slot-mask --cache-dir=/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --seed=0x4fff1eac --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+error: 'worker.test.a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation' failed:
+failed command: /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local/o/7b3dd4273561f630004c734c799ffbc1/test-zc-slots-8-slot-mask --cache-dir=/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --seed=0x4fff1eac --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+error: 'worker.test.a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation' failed:
+failed command: /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local/o/42db4e33684fcf3835c50255c3fa1405/test-zc-slots-4-evidence-0 --cache-dir=/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --seed=0x4fff1eac --listen=-
+[warn ] io_uring setup with modern flags failed (PermissionDenied), retrying
+[error] worker 0 failed to start: Sys
+[warn ] io_uring setup with modern flags failed (ProcessFdQuotaExceeded), retrying
+[error] mmap(4194304) failed: OutOfMemory
+[error] io_uring_register(IORING_REGISTER_NAPI) failed on kernel 6.18.68-061868-generic: NOMEM (errno 12)
+error: 'worker.test.a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation' failed:
+failed command: /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local/o/9ba9b411967ea992bc32bd7caf857725/test-zc-slots-8-evidence-0 --cache-dir=/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --seed=0x4fff1eac --listen=-
+bench/evidence.zig:1:1: error: unable to load "evidence.zig": FileNotFound
+error: 1 compilation errors
+failed command: /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig test -Odebug --dep evidence -Mroot=bench/evidence.zig -Odebug -Mevidence=src/evidence.zig --cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --global-cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/global --build-root . --name test-analyzer --zig-lib-dir /home/bread.guest/w/zig-aarch64-linux-0.17.0/lib/ --listen=-
+bench/request_evidence.zig:1:1: error: unable to load "request_evidence.zig": FileNotFound
+error: 1 compilation errors
+failed command: /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig test -Odebug -Mroot=bench/request_evidence.zig --cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --global-cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/global --build-root . --name test-request --zig-lib-dir /home/bread.guest/w/zig-aarch64-linux-0.17.0/lib/ --listen=-
+bench/validation_manifest.zig:1:1: error: unable to load "validation_manifest.zig": FileNotFound
+error: 1 compilation errors
+failed command: /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig test -Odebug -Mroot=bench/validation_manifest.zig --cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --global-cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/global --build-root . --name test-manifest --zig-lib-dir /home/bread.guest/w/zig-aarch64-linux-0.17.0/lib/ --listen=-
+bench/request_payload.zig:1:1: error: unable to load "request_payload.zig": FileNotFound
+error: 1 compilation errors
+failed command: /home/bread.guest/w/zig-aarch64-linux-0.17.0/zig test -Odebug -Mroot=bench/request_payload.zig --cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/local --global-cache-dir /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/global --build-root . --name test-payload --zig-lib-dir /home/bread.guest/w/zig-aarch64-linux-0.17.0/lib/ --listen=-
+Build Summary: 14/35 steps succeeded (12 failed); 1397/1495 tests passed (92 skipped, 6 failed)

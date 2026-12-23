@@ -1,0 +1,5 @@
+cells_capacity         error  AttributeError: 'Proxy' object has no attribute 'inner'
+cells_with_health      error  AttributeError: 'Proxy' object has no attribute 'inner'
+receipts_nofile        error  AttributeError: 'Proxy' object has no attribute 'inner'
+receipts_blind         error  AttributeError: 'Proxy' object has no attribute 'inner'
+receipts_aux           error  AttributeError: 'Proxy' object has no attribute 'inner'

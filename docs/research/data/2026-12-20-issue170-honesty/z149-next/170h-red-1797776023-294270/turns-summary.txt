@@ -1,0 +1,3 @@
+r1 FAIL greeting:fwd:BQ (exit 1)
+r1 PASS paused:fwd:BQ
+r1 PASS late:fwd:BQ

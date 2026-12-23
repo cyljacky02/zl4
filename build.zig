@@ -25,7 +25,16 @@ pub fn build(b: *std.Build) void {
         "Evidence-only: export the zero-copy slot-use mask on /metrics (Issue 77 NIC payoff)",
     ) orelse false;
 
+    // Test adapter only (#180): a worker keeps its policy borrow while a
+    // `<policy_socket>.hold` file exists. Never part of a release build.
+    const policy_hold_test = b.option(
+        bool,
+        "policy-hold-test",
+        "Test adapter only: hold a policy borrow while <policy_socket>.hold exists (#180)",
+    ) orelse false;
+
     const exe_options = b.addOptions();
+    exe_options.addOption(bool, "policy_hold_test", policy_hold_test);
     exe_options.addOption(u8, "experimental_zc_slots", experimental_zc_slots);
     exe_options.addOption(u24, "evidence_events", evidence_events);
     exe_options.addOption(bool, "zc_slot_used_mask", zc_slot_used_mask);
@@ -40,6 +49,7 @@ pub fn build(b: *std.Build) void {
     if (experimental_zc_slots != 4) version = b.fmt("{s} -Dexperimental-zc-slots={d}", .{ version, experimental_zc_slots });
     if (evidence_events != 0) version = b.fmt("{s} -Devidence-events={d}", .{ version, evidence_events });
     if (zc_slot_used_mask) version = b.fmt("{s} -Dzc-slot-used-mask", .{version});
+    if (policy_hold_test) version = b.fmt("{s} -Dpolicy-hold-test", .{version});
     // A preferred optimize mode leaves `-Drelease` as the only selector, so a
     // build is fast or, with `-Drelease=false`, debug.
     if (optimize == .debug) version = b.fmt("{s} -Drelease=false", .{version});
@@ -75,7 +85,7 @@ pub fn build(b: *std.Build) void {
 
     const test_compile_step = b.step("test-compile", "Compile unit tests for four- and eight-slot layouts");
     const test_step = b.step("test", "Run proxy, portable evidence, and benchmark tests");
-    const benchmark_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const benchmark_tests = b.addTest(.{ .name = "test-bench", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/bench.zig"),
         .target = target,
         .optimize = optimize,
@@ -85,14 +95,14 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(benchmark_test_step);
     test_compile_step.dependOn(&benchmark_tests.step);
     // Issue 77 A7 store durability fixtures: Linux-only, skipped elsewhere.
-    const validation_store_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const validation_store_tests = b.addTest(.{ .name = "test-store", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_store.zig"),
         .target = target,
         .optimize = optimize,
     }) });
     benchmark_test_step.dependOn(&b.addRunArtifact(validation_store_tests).step);
     test_compile_step.dependOn(&validation_store_tests.step);
-    const evidence_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const evidence_tests = b.addTest(.{ .name = "test-recorder", .root_module = b.createModule(.{
         .root_source_file = b.path("src/evidence.zig"),
         .target = b.graph.host,
         .optimize = optimize,
@@ -100,20 +110,20 @@ pub fn build(b: *std.Build) void {
     const evidence_test_step = b.step("test-evidence", "Run portable recorder, request evidence, and analyzer tests");
     test_step.dependOn(evidence_test_step);
     evidence_test_step.dependOn(&b.addRunArtifact(evidence_tests).step);
-    const request_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const request_tests = b.addTest(.{ .name = "test-request", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/request_evidence.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(request_tests).step);
-    const payload_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const payload_tests = b.addTest(.{ .name = "test-payload", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/request_payload.zig"),
         .target = b.graph.host,
         .optimize = optimize,
     }) });
     evidence_test_step.dependOn(&b.addRunArtifact(payload_tests).step);
     // Issue 77 A7 foundation: identity, schemas, reason registry, classifier (portable).
-    const validation_manifest_tests = b.addTest(.{ .root_module = b.createModule(.{
+    const validation_manifest_tests = b.addTest(.{ .name = "test-manifest", .root_module = b.createModule(.{
         .root_source_file = b.path("bench/validation_manifest.zig"),
         .target = b.graph.host,
         .optimize = optimize,
@@ -125,7 +135,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     analyzer_module.addImport("evidence", evidence_tests.root_module);
-    const analyzer_tests = b.addTest(.{ .root_module = analyzer_module });
+    const analyzer_tests = b.addTest(.{ .name = "test-analyzer", .root_module = analyzer_module });
     evidence_test_step.dependOn(&b.addRunArtifact(analyzer_tests).step);
 
     inline for ([_]u8{ experimental_zc_slots, if (experimental_zc_slots == 4) 8 else 4 }) |zc_slots| {

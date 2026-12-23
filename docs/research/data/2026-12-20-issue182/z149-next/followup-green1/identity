@@ -1,0 +1,15 @@
+Sun Dec 20 14:46:41 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+8698335
+first
+/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/green1
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   12G  6.9G  63% /
+Python 3.14.4
+0.17.0
+0436030c5cbd1b553c169a391d4a161a289edd7b5736e4855ec42da69d4ef026  src.tgz
+cf5ce1b3731a91e0c82baa3ce7fc86658a83a577da10821c59d658d72fc1d951  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/green1/zl4-8698335
+11810da3e32bd400d6bd5b9a02b8dd7f513490af4df8b46cc0a84855eaad5743  src/udp.zig
+c1a608f963dd9eae560792201475ebc1ca2bf774d4f26c7ebad00d4bc104903c  test/wire/cell_budget.py

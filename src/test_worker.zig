@@ -43,18 +43,20 @@ const wrk = @import("worker.zig");
 
 const linux = sys.linux;
 
+/// From here on the kernel has every entry queued so far, as after an enter
+/// that took them all: the worker asks the ring (`Worker.noteUntaken`). Only
+/// for a ring that nothing submits; the entries stay where a test reads them.
+pub fn kernelHas(w: *wrk.Worker) void {
+    @atomicStore(u32, w.ring.sq.head, w.ring.sq.sqe_tail, .release);
+}
+
 pub const TestWorker = struct {
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
     /// Two backends, so that a retry has one to move to.
     servers: [2]config.Server,
     listeners: [1]config.Listener,
-    states: [2]upstream.ServerState = .{ .{}, .{} },
-    groups: [1]upstream.Group,
-    addresses: [2]sys.posix.sockaddr.storage = undefined,
-    address_lengths: [2]linux.socklen_t = undefined,
-    deadlines: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
-    stats: [1]metrics.Stats = .{.{}},
+    /// Built by the plan from `cfg`, as main builds it.
     shared: wrk.Shared,
     listener_fds: [1]sys.fd_t = .{-1},
     /// An evidence build's `init` writes its artifact here.
@@ -94,7 +96,6 @@ pub const TestWorker = struct {
                 .{ .addr = try sys.Addr.parse("127.0.0.1:10"), .gid = 1 },
             },
             .listeners = .{listener},
-            .groups = undefined,
             .shared = undefined,
             .w = undefined,
         };
@@ -103,17 +104,8 @@ pub const TestWorker = struct {
         self.listeners[0].servers = &self.servers;
         self.cfg.listeners = &self.listeners;
         self.cfg.servers = &self.servers;
-        self.groups[0] = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
-        for (self.servers, 0..) |server, i| self.address_lengths[i] = server.addr.toSockaddr(&self.addresses[i]);
-        self.shared = .{
-            .cfg = &self.cfg,
-            .groups = &self.groups,
-            .backend_sa = &self.addresses,
-            .backend_salen = &self.address_lengths,
-            .connect_ts = &self.deadlines,
-            .stop = &self.stop,
-            .stats = &self.stats,
-        };
+        const run_plan = try @import("plan.zig").compile(&self.cfg, .{ .cpus = 1 });
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
         if (wrk.evidence_enabled) {
             const path = try std.mem.printSentinel(&self.evidence_path, "/tmp/zl4-test-worker-{d}-{d}", .{ linux.getpid(), evidence_linux.nowNs().? }, 0);
             if (linux.errno(linux.mkdir(path, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
@@ -122,7 +114,7 @@ pub const TestWorker = struct {
         }
         errdefer self.removeEvidence();
 
-        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats[0] };
+        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.shared.stats[0] };
         try self.w.prepare(&self.listener_fds);
         self.w.init() catch |e| {
             // Match `workerMain`: release even a partial init on the ring's

@@ -1,0 +1,10 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
+Python 3.13.5
+strace -- version 6.13
+fd8969bde1fa9f19996b0c502f7b609fc4f7c46715cf909e758998bc5691696e  /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/zl4-a8febb1
+587a1661c5888bc5dd9d2b4212cf82d50e0ca6975cebbd3d1ff584dc102485eb  /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/src/test/wire/cell_wire.py
+454e3016b98e44b2063dacd5b3703befce0baa06dd3f81d842b411014f9b8f9a  /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/src/test/wire/cell_wire.sh
+e547ebaf4161befdee1a8605cff61f5114c5210e385aff370e43d4c96355e64e  /home/bread.guest/z167-lab/182-1797772200-22730/merged-a8febb1/src/test/wire/plan_wire.py
+zl4 1.0.0-beta.1 (a8febb1) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
+32768	60999

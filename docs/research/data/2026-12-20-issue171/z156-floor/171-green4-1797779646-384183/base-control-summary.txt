@@ -1,0 +1,12 @@
+base FAIL saturate:AB:small:funded (exit 1)
+base PASS saturate:AB:small:unfunded
+base FAIL shortfall:AB:small:funded (exit 1)
+base FAIL saturate:BA:small:funded (exit 1)
+base PASS saturate:BA:small:unfunded
+base FAIL shortfall:BA:small:funded (exit 1)
+base FAIL saturate:AB:actual:funded (exit 1)
+base PASS saturate:AB:actual:unfunded
+base FAIL shortfall:AB:actual:funded (exit 1)
+base FAIL saturate:BA:actual:funded (exit 1)
+base PASS saturate:BA:actual:unfunded
+base FAIL shortfall:BA:actual:funded (exit 1)

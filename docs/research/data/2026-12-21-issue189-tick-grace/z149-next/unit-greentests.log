@@ -1,0 +1,65 @@
+1/25 rearm.test.an accept out of descriptors waits for the tick and warns once an episode...OK
+2/25 worker.test.dispatch retains a drained buffer until both partial-prefix notifications release it...SKIP
+3/25 worker.test.a receive the ring refuses is armed at the next tick...[warn ] worker 0: submission queue exhausted
+OK
+4/25 worker.test.a send the ring refuses is made at the next tick, and the connection stays open...[warn ] worker 0: submission queue exhausted
+OK
+5/25 worker.test.a full-ring deferred kick lifts uncharged ENOMEM backoff before refusal and recovers at the tick...[warn ] worker 0: submission queue exhausted
+OK
+6/25 worker.test.a connect the ring refuses is made at the next tick, to the backend and on the socket it chose...[warn ] worker 0: submission queue exhausted
+OK
+7/25 worker.test.a pause whose cancel the ring refuses is cancelled at the next tick...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+8/25 worker.test.a teardown the ring refuses keeps its sockets until the next tick closes them...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+9/25 worker.test.a session's return receive the ring refuses is armed at the next tick...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+10/25 worker.test.a session teardown the ring refuses keeps its socket until the next tick closes it...[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+OK
+11/25 worker.test.a tick the ring refuses is armed again before the worker waits, and only then...[warn ] worker 0: submission queue exhausted
+OK
+12/25 worker.test.a timeout-zero UDP turn refused by the ring queues one return receive at the next tick...[warn ] worker 0: submission queue exhausted
+OK
+13/25 worker.test.a listener and wake cancel refused during drain are asked for again at the tick, and only their own final completions retire them...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[warn ] worker 0: submission queue exhausted
+[warn ] worker 0: submission queue exhausted
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+OK
+14/25 worker.test.a tick refused while it is being retired is waited out, not asked for again...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 0 connections still draining
+[warn ] worker 0: submission queue exhausted
+OK
+15/25 worker.test.a final completion withheld past the drain bound is given up on, not released...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[error] worker 0: operations still in flight 2000 ms past drain_timeout (connections 0, sessions 0, cancels, deadlines and credit turns 0, wake reads 0, ticks 1); retaining worker memory and failing the stop
+OK
+16/25 worker.test.a held relay is closed on the lap that reaches the drain deadline, not at a later tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+[info ] worker 0: listeners withdrawn: 1 owned descriptors closed, 0 borrowed references closed with the sockets left listening; 1 connections still draining
+[warn ] worker 0: drain deadline reached, closing 1 connections
+OK
+17/25 worker.test.a draining worker's wait ends at its drain deadline, not at a longer tick...[info ] worker 0: draining 1 connections, closing 0 udp sessions
+FAIL (WorkerSubmissionTimedOut)
+18/25 worker.test.a drain closes a borrowed listener's reference and leaves its holder's socket listening...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+19/25 worker.test.a drain still takes an owned listener out of service whoever else holds it (ADR-0008)...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+20/25 worker.test.a connection a borrowed listener accepts during the drain is relayed, an owned listener's is closed...[info ] worker 0: draining 0 connections, closing 0 udp sessions
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+OK
+21/25 workers.test.a worker out of descriptors retries accept on its tick, then accepts the connection that waited...[info ] 1/1 workers running
+[warn ] worker 0: accept: out of descriptors (EMFILE: the process is at RLIMIT_NOFILE); retrying every tick (10 ms) while connections wait in the listen backlog
+[info ] worker 0: accept: accepting again, 223 ms after running out
+[info ] worker 0: draining 0 connections, closing 0 udp sessions
+FAIL (WorkerLifecycleTimedOut)
+22/25 tcp.test.relay: a receive past recv_high is cancelled, and re-armed once the backlog drains to half...OK
+23/25 send_pipeline.test.a partial zero-copy send pins its buffer, which a later send drains but only the notification releases...OK
+24/25 udp.test.a few returned buffers relay a parked listener's datagram past an idle waiter, with no tick...OK
+25/25 udp.test.a drain closes UDP sessions with their listener instead of holding them until drain_timeout...[info ] worker 0: draining 0 connections, closing 1 udp sessions
+FAIL (UdpRearmTimedOut)
+21 passed; 1 skipped; 3 failed.
+error: the following test command failed with exit code 1:
+.zig-cache/o/24d7c7091938a710bcfda8c14429cdcd/root --seed=0x401973b

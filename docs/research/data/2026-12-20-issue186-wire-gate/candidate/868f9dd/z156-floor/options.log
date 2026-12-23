@@ -1,0 +1,16 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+               total        used        free      shared  buff/cache   available
+Mem:            2916         420        1233           1        1467        2496
+Swap:              0           0           0
+boot=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b commit=868f9dd stage=options
+zig-out/bin/zl4: OK
+15377c3cd645135172e4457c28d380e4e0f38e2412a39661b0dee1c4b6edddad  test/wire/udp_pktinfo_required.py
+Traceback (most recent call last):
+  File "/home/bread.guest/z167-lab/186-faecd9d1-868f9dd/test/wire/udp_pktinfo_required.py", line 56, in <module>
+    main()
+    ~~~~^^
+  File "/home/bread.guest/z167-lab/186-faecd9d1-868f9dd/test/wire/udp_pktinfo_required.py", line 31, in main
+    if not os.geteuid() or os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
+                                                               ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+PermissionError: [Errno 13] Permission denied: '/proc/1/ns/net'

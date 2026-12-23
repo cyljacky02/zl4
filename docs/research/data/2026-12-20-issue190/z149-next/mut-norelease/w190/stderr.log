@@ -1,0 +1,4 @@
+/home/bread.guest/z167-lab/190-mut-norelease-1797766472-98256/src/test/wire/listener_withdrawal.py:375: DeprecationWarning: This process (pid=101896) is multi-threaded, use of fork() may lead to deadlocks in the child.
+  pid = os.fork()
+/home/bread.guest/z167-lab/190-mut-norelease-1797766472-98256/src/test/wire/listener_withdrawal.py:375: DeprecationWarning: This process (pid=101935) is multi-threaded, use of fork() may lead to deadlocks in the child.
+  pid = os.fork()

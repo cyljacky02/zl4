@@ -200,6 +200,10 @@ pub const SendPipeline = struct {
     /// buffers parked on a slot until its notification (ADR-0017, #20).
     /// `recv_high` bounds it. Read-only outside this module.
     queued: u32 = 0,
+    /// Buffers this direction holds for them. The other half of the bound: a
+    /// message that arrives alone takes a whole buffer, however short it is.
+    /// Read-only outside this module.
+    held: u16 = 0,
     /// The in-flight send's aux word — the zero-copy slot, or `COPYING` for
     /// a plain send. `user_data` carries it, so teardown must echo it exactly
     /// for a cancel to match; guessing 0xFFFF left every zero-copy send
@@ -235,6 +239,7 @@ pub const SendPipeline = struct {
         if (self.tail == NILB) self.head = bid else env.br.next[self.tail] = bid;
         self.tail = bid;
         self.queued += len;
+        self.held += 1;
         self.recordBuffer(env, .buffer_owned, bid, len, .queued, null, null);
     }
 
@@ -542,7 +547,11 @@ pub const SendPipeline = struct {
             // else re-kicks a direction whose send just vanished — without
             // this the relay stalls until an unrelated completion or the
             // idle reap (#30).
-            .INTR => return .retry,
+            //
+            // EAGAIN is the same (#185): io_uring polls a full socket for a
+            // request 128 times at most, and then lets a kernel worker try
+            // once, whose EAGAIN is final. Sent again, it is polled for anew.
+            .INTR, .AGAIN => return .retry,
             .INVAL => {
                 // Unreachable at the 6.12 floor (ADR-0027). Removing it is #100:
                 // payoff-contract gate E3 reads zc_unreported.
@@ -685,9 +694,10 @@ pub const SendPipeline = struct {
     /// Give buffer `b`, holding `len` payload bytes, back to the ring; or,
     /// while a partial send's prefix still pins it, leave that to the last
     /// unpin. Records which, and returns whether the release was deferred.
-    fn releaseBuffer(self: *const SendPipeline, env: Env, b: u16, len: u32, slot: ?u16) bool {
+    fn releaseBuffer(self: *SendPipeline, env: Env, b: u16, len: u32, slot: ?u16) bool {
         const deferred = env.br.pins[b] != 0;
         env.br.release(b);
+        self.held -= 1;
         self.recordBuffer(env, if (deferred) .buffer_release_deferred else .buffer_released, b, len, if (deferred) .partial_prefix else .ring, if (deferred) self.partialPrefixBytes(b) else null, slot);
         return deferred;
     }

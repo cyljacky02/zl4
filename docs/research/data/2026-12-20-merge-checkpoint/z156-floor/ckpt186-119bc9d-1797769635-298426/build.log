@@ -1,0 +1,35 @@
+Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+               total        used        free      shared  buff/cache   available
+Mem:            2916         470        1028           1        1598        2446
+Swap:              0           0           0
+boot=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b commit=119bc9d stage=build
+0.17.0
+56c7ec59ef3f7c47909c10ea7739742aef7c52f810554eaa9c0f66b3aa29b28a  build.zig
+a708dc63db3208d221cc9491fc753173bfdc4dcfd6b12169e969f246828c72f2  build.zig.zon
+8b0810976342067d418f91453e006496b538d999a622c99d530e08181265c8fb  src/bufring.zig
+4cdeeb47bbf88000e1e5d496e6ccbc226b10cd45467657ee73a634f2408aab0b  src/claim.zig
+ca7ad2f2af00b5fa64d37043bd5a1387cc2ab36bbe4bc2ccebfc806fdf12b610  src/config.zig
+48924d90f59401332f69ee485d6374d4299288def0f4f874698d7445b6ad8eda  src/evidence.zig
+f53f546aae4ba943cf8f94c57c17d9bd9bd61ebde46f67e1e3019bafe9625b08  src/evidence_linux.zig
+e3b3b923c7304260ca60139f2f3e1e03e4ca56018c138a1ed8698723c42103e9  src/health.zig
+5221151d25ef5a789841605ceff311d7a020e3f3297c566298dca8e95da62330  src/inherit.zig
+5b43a51363f0a74e4e29e598eba6c8f31a64d85bbee2391953b9d788b04534d5  src/kernel.zig
+9b295c71cbf31ee2c4b1eb21ddef4b283c5840d66f58f441d9ce311e81292a03  src/main.zig
+ca54d5205928677583bbbb882349c008f1b77e98a72424ccecee2f5612b02b3c  src/metrics.zig
+8aa20ed867d2ec0402720e3f71a22fdf02875a6e496a033ef626b45e26181564  src/pktinfo.zig
+42a5adb3514db9181719e0c4b5a9b583af0b40e858fa4a964d5f88c72353aad2  src/plan.zig
+f01bc21350a411e5cea6efc9f36b5f26857988557a896e33d02467207588a5e8  src/pool.zig
+1a555489bd8f3361d931e8400d2863c004609c83a2e5f166f957f843b3b580cf  src/proxyproto.zig
+9ca03e60472b146a0d66087f3156e3667f22e35c0056866e860ff8cb93ee6d12  src/rearm.zig
+47a1eb7914df204ad72643de1505548e0667e07ecffcab39b623a6f9450a3d72  src/send_pipeline.zig
+e82a4872bde30744974f41f35a0a2373ec7b6af4a21fdf0dccf58407f790c87f  src/sys.zig
+6e8216359ffb458fbd3b2c938a766f2f865d999d7bc00d1682739fe9ca394451  src/tcp.zig
+0ac12a798f540b7956673506429fa6a3f1cf7df943977fbacb1db05e17e9c766  src/test_worker.zig
+30d907372af0fefd304be3db5323ada2713586a6a5a6ef58b9b12ecf0e48208a  src/udp.zig
+b622eefa2b8029c8b17b0ed86bf4ac2cce811b5a32e2a23c0aabba2b820d88ac  src/upstream.zig
+c71324ea4ed7d79465cdacafaee39a3567969540060c7054fcd0549dc2485691  src/worker.zig
+54bd7d7443ae5258b0debad0b640b6d22346f395a40e073e4cc44dc721ef126f  src/workers.zig
+f2bd5077d6a615371e90ff9bd5bd47ae4d3877c66a6b1f27a3c75cc6466ee9a6  test/wire/udp_reply_identity.py
+d583d17da3656090beb87249c599de64fe217c958f9ae21161d31777ffdc0aa7  test/wire/udp_reply_identity.sh
+41aaf687041f9dab1068da4266258c66e4e48b5610d950e12dd6344063a2927e  zig-out/bin/zl4

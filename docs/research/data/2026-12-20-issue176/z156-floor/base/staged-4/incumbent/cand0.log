@@ -1,0 +1,15 @@
+[info ] fd table presized to 8320 descriptors
+[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
+[info ] listen tcp 127.0.0.1:21000  balance=p2c servers=1
+[info ]     server 127.0.0.1:22001 weight=1
+[info ] listen udp 127.0.0.1:21000  balance=p2c servers=1
+[info ]     datagrams are relayed whole up to 4052 bytes from clients and 4096 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
+[info ]     server 127.0.0.1:22002 weight=1
+[info ] zl4 1.0.0-beta.1 (c254decb) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3: 2 workers, 256 x 4096B buffers per worker, max 4096 conns, nofile=524288
+[warn ] could not pin thread to cpu 0
+[warn ] could not pin thread to cpu 1
+[info ] 2/2 workers running
+[error] reuseport_steer cpu: worker 0 is not pinned to cpu 0, so steering would send its share of the traffic to whichever worker is
+[info ] worker 0: draining 0 connections, closing 67 udp sessions
+[info ] worker 1: draining 69 connections, closing 75 udp sessions
+[error] fatal: SteerPreconditions

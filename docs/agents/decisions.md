@@ -3,6 +3,117 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-22: the reuse distance is the lifetime contract for UDP source ports (#187)
+
+- **Decision.** No (local address, port) serves a second UDP flow until no
+  datagram has been seen on it in either direction for `udp_reuse_after`.
+  Default: the longest UDP `idle_timeout`, at least 5 s, 60 s if none; 1 s to
+  24 h; 0 is refused. A port that has not rested is never given out early: the
+  flow is refused and counted.
+- **Scope.** This is the approved lifetime and resource contract that the
+  2026-12-21 entry on UDP asks for, for zl4's own ports, across its runs. It
+  does not cover a reply later than the distance, other programs, or address
+  translation behind zl4, and is not to be described as a guarantee beyond
+  that. It approves no movement of flows. Taken under the owner's delegation
+  for #167.
+- **Reopen when** backends can identify the flow their datagram is for, or a
+  deployment's replies are measured to come later than its distance.
+
+## 2026-12-22: the product refuses `min_moves` (#173)
+
+- **Decision.** Capacity held for UDP binding replacements ships in the source,
+  but the product's plan refuses `min_moves` with its reason: this build moves no
+  flow. Only #172's labelled movement test adapter accepts it, and that build is
+  the one judged at Process / Wire.
+- **Scope.** `min_moves` and what it holds. `protect recovery` stays a request
+  that funds nothing, and `recovery move` stays refused.
+- **Reopen when** a movement policy for a replaceable service is approved
+  (2026-12-21 below), which would give the reservations a use.
+
+## 2026-12-22: `stop_timeout` and `start_wait` defaults (#191)
+
+- **Decision.** `stop_timeout` defaults to `drain_timeout` + 5 s, and
+  `start_wait` to 1 s.
+- **Scope.** The two defaults and what #191 builds on them: main cuts an
+  unsettled stop 250 ms before `stop_timeout` with status 3, the kernel ends
+  the process at it, and a start waits only for sockets whose claim is free.
+  It settles the process deadline that the 2026-12-21 entry left open. The
+  workers' 2 s grace after the drain (#189) is not part of it.
+- **Reopen when** a deployment needs a stop longer or shorter than the setting
+  can give, or a predecessor's sockets are measured to outlive 1 s.
+
+## 2026-12-22: the UDP `SO_REUSEADDR` fix ships with #167
+
+- **Decision.** The change that stops zl4's UDP listeners from setting
+  `SO_REUSEADDR` ships with #167. There is no separate hotfix or advisory.
+- **Scope.** That one change, for the versions already released too.
+- **Reopen when** #167 is delayed or split so that the fix would wait for it,
+  or zl4 goes into production use before it ships.
+
+## 2026-12-22: no backward compatibility before the first production use
+
+- **Decision.** zl4 is in development, not in production, and backward
+  compatibility is not a constraint. Do not add compatibility shims.
+- **Scope.** Configuration, metrics, log lines, exit statuses and command line,
+  until the first production use. It licenses no redesign and relaxes no
+  acceptance criterion.
+- **Reopen when** zl4 is first used in production.
+
+## 2026-12-22: two more local guests for #167 testing
+
+- **Decision.** The two idle local virtual machines of earlier zl4 work, one
+  on 6.12.115 and one on 6.18.68, may be used beside the two already in use.
+- **Scope.** Verification and experiments for #167, in scratch directories of
+  their own. Existing files and settings on them stay as they are, and they
+  are not stopped or restarted.
+- **Reopen when** #167's verification ends, or those machines are needed
+  elsewhere.
+
+## 2026-12-22: first-principles architecture investigation for #167
+
+- **Decision.** Investigate #191, #185, #187, #173 and their effect on #193
+  from first principles, against the source and operating history of Quilkin,
+  NGINX, Envoy, Pingora, HAProxy, Linux networking and systemd socket
+  activation. For this investigation every ADR is a hypothesis; only
+  constraints justified by product requirements, physical limits, security
+  guarantees or measurements are kept. Local experiments comparing candidate
+  architectures, the present product and those proxies are authorized.
+- **Limits.** Release-critical fixes keep moving independently. A speculative
+  rewrite is not a prerequisite for #193 without evidence. Acceptance criteria
+  are not relaxed, and failed experiments are reported. It selects no option
+  for #191, #185 or #187 and does not authorize a merge to `main`, a release,
+  a release workflow run or spending.
+- **Reopen when** the investigation reports, or the owner narrows it.
+
+## 2026-12-21: service contracts and comparison scope for #167
+
+These are requirements for the candidate, not claims about what a build
+already supports.
+
+- **UDP (#162, #173, #187).** Never deliver to a different recipient. Refuse
+  service when ownership cannot be established. Keep existing opaque flows
+  pinned; a DOWN observation alone does not authorize movement. Only an
+  explicit policy for a replaceable service may allow a move. Do not replay
+  work of uncertain execution. Reopen the supported envelope only with a
+  separately approved end-to-end lifetime and resource contract or a
+  verifiable identity supplied by cooperating peers.
+- **Startup and stop (#151, #166, #177–180, #191).** Configured health and
+  stats, signal handling and required socket semantics must work before
+  serving. Only named best-effort tuning may degrade, with a diagnostic.
+  Require full membership for plans relying on fixed capacity; retain
+  explicit partial-start reporting for other eligible plans. Keep the
+  cooperative endpoint claim. Keep the serving group stable for supported
+  policy updates. Bound unsuccessful stop independently of worker grace;
+  the process deadline is not set here. Reopen for an explicit degraded
+  mode, a stronger deployment fence or a different availability contract.
+- **Evidence (#184–185, #193).** Authorize one new predeclared local
+  comparison on existing lab resources: direct retention, socket tuning
+  and bounded detachment, plus a separate matched comparison of one and
+  two processes using the existing binary. Preserve the previous verdict.
+  No new engine, supervisor framework or shipping default is selected.
+  Reopen selection on matched peer and total-cost evidence. A release
+  workflow run still needs separate authorization on a frozen candidate.
+
 ## 2026-12-18: `proxy_protocol` is refused on a UDP listener
 
 - **Decision.** zl4 does not start when a `listen udp` block sets

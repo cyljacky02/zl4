@@ -1,0 +1,16 @@
+Sun Dec 20 14:53:32 UTC 2026
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+2b915db
+bytes
+/home/bread.guest/z167-lab/182f-06ea28-7VkqB8/red4
+uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        19G   12G  6.9G  63% /
+Python 3.14.4
+0.17.0
+6a35b81132a310670e5537109cf63e2917beee2c6a0b13a09c9bbd130c23fffb  src.tgz
+13d3e4d9168cfb21e5cafaf31494529f19693c3792de12cb349049eb58a798ee  /home/bread.guest/z167-lab/182f-06ea28-7VkqB8/red4/zl4-2b915db
+ff9504d04e717fb196dd95842123df9b5d4962c8c49f6240600ebd21b990d127  src/udp.zig
+40e0e265ccb8684ab92961fd381b669271dffc4fb636d77725f05d84caf48382  test/wire/cell_budget.py
+None ['zl4 -t refused the configuration (rc 2)'] None

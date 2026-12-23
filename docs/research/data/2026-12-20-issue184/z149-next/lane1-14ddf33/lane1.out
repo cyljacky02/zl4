@@ -1,0 +1,66 @@
+patching file src/udp.zig
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product B burst --label B-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T0 burst --label T0-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product D burst --label D-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Dd burst --label Dd-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T burst --label T-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Td burst --label Td-burst-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-detach X burst --label X-burst-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product B stream --label B-stream-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T0 stream --label T0-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product D stream --label D-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Dd stream --label Dd-stream-1
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T stream --label T-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Td stream --label Td-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-detach X stream --label X-stream-1
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-detach X burst --label X-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Td burst --label Td-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T burst --label T-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Dd burst --label Dd-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product D burst --label D-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T0 burst --label T0-burst-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product B burst --label B-burst-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-detach X stream --label X-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Td stream --label Td-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T stream --label T-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product Dd stream --label Dd-stream-2
+rc=0 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product D stream --label D-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product T0 stream --label T0-stream-2
+rc=1 /home/bread.guest/z167-lab/184-1797782080-38489/lane1/zl4-product B stream --label B-stream-2
+label          verdict  useful  late absent    uIPB lastIPB  pUDPms  pTCPms     mem cpu_us notes
+B-burst-1      FAIL        153   177     30  201707         464.121   1.312  688128  83.33 protected udp: 1 late, 0 missing, 0 stray (max 464.121 ms)
+T0-burst-1     FAIL        129   201     30  161378         1382.111   0.958  524288  83.33 protected udp: 1 late, 0 missing, 0 stray (max 1382.111 ms)
+D-burst-1      PASS        139     7    214  152744           1.333   2.685  533504  83.33 
+Dd-burst-1     PASS        109     0    251  103220           1.682   1.352  533504  55.56 
+T-burst-1      PASS        142     0    218  154455           1.825   1.215  524288  55.56 
+Td-burst-1     FAIL         81     0    279   67273           1.649   1.527  360448  27.78 useful-by-deadline 67273 IP bytes < 76800
+X-burst-1      PASS        130   127    103  158151           1.473   1.335  533504 111.11 
+B-stream-1     FAIL        281   269     50  368962   61928  853.36   1.636  688128  66.67 protected udp: 1 late, 0 missing, 0 stray (max 853.36 ms); useful-by-deadline 61928 IP bytes < 76800
+T0-stream-1    FAIL        278   272     50  361246   61640 1343.579   1.634  524288  83.33 protected udp: 1 late, 0 missing, 0 stray (max 1343.579 ms); useful-by-deadline 61640 IP bytes < 76800
+D-stream-1     PASS        287   106    207  332768  172338   1.622   1.659  533504  83.33 
+Dd-stream-1    PASS        337    68    195  336628  160406    1.41   1.933  533504  83.33 
+T-stream-1     FAIL        291   111    198  360840   57110    1.25   1.361  524288  66.67 useful-by-deadline 57110 IP bytes < 76800
+Td-stream-1    PASS        340    20    240  364629  159658   1.384   1.331  360448  66.67 
+X-stream-1     PASS        257   247     96  356160  194781    1.31   1.148  533504  83.33 
+X-burst-2      PASS        126   131    103  157323           1.565   1.525  533504 111.11 
+Td-burst-2     FAIL         81     0    279   67273           1.438   1.218  360448  55.56 useful-by-deadline 67273 IP bytes < 76800
+T-burst-2      PASS        142     0    218  154455           1.435   1.775  524288  55.56 
+Dd-burst-2     PASS        109     0    251  102984           1.476   1.274  533504  55.56 
+D-burst-2      PASS        139     7    214  152744           1.408   1.183  533504  83.33 
+T0-burst-2     FAIL        132   198     30  163686         1361.873   1.316  524288  55.56 protected udp: 1 late, 0 missing, 0 stray (max 1361.873 ms)
+B-burst-2      FAIL        155   175     30  202963         407.711    1.39  688128 111.11 protected udp: 1 late, 0 missing, 0 stray (max 407.711 ms)
+X-stream-2     PASS        239   247    114  347957  194007   1.468   1.778  533504  100.0 
+Td-stream-2    PASS        347    13    240  371908  139986   2.068   1.268  360448   50.0 
+T-stream-2     FAIL        293    99    208  359748   52714   1.716   1.479  524288  83.33 useful-by-deadline 52714 IP bytes < 76800
+Dd-stream-2    PASS        336    79    185  332102  171692   1.554   1.734  533504  83.33 
+D-stream-2     PASS        288   102    210  329887  157070   1.822   1.193  533504  83.33 
+T0-stream-2    FAIL        276   274     50  359350   59744 1309.887   1.615  524288  83.33 protected udp: 1 late, 0 missing, 0 stray (max 1309.887 ms); useful-by-deadline 59744 IP bytes < 76800
+B-stream-2     FAIL        279   271     50  368202   61168 854.612   1.249  688128  83.33 protected udp: 1 late, 0 missing, 0 stray (max 854.612 ms); useful-by-deadline 61168 IP bytes < 76800
+
+arm B: 0/4 rows pass -> does not qualify
+arm T0: 0/4 rows pass -> does not qualify
+arm D: 4/4 rows pass -> qualifies
+arm Dd: 4/4 rows pass -> qualifies
+arm T: 2/4 rows pass -> does not qualify
+arm Td: 2/4 rows pass -> does not qualify
+arm X: 4/4 rows pass -> qualifies

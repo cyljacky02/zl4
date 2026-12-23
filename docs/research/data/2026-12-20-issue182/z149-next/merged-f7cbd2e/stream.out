@@ -1,0 +1,8 @@
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e isolate --busy 2 --stream 1000 --budget on --label stream-isolate2-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e reserve --busy 2 --bulk-cell implicit --stream 1000 --budget on --label stream-reserve-on
+rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e up --busy 1 --stream 1000 --budget on --label stream-up-on
+rc=1 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e isolate --busy 2 --flows 8 --offer 160 --workers 2 --stream 1000 --budget on --label stream-isolate2-w2-on
+stream-isolate2-on       requirement     PASS
+stream-reserve-on        requirement     PASS
+stream-up-on             requirement     PASS
+stream-isolate2-w2-on    requirement     FAIL bufs_held 72 != the budget 80 under pressure

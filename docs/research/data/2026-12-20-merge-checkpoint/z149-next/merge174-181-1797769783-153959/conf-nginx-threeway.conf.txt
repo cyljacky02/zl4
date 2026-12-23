@@ -1,0 +1,2 @@
+[error] unknown directive 'load_module' near line 28
+[error] configuration error: BadSyntax

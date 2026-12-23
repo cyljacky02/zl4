@@ -1,0 +1,531 @@
+#!/usr/bin/env python3
+"""Offline self-test of the verdict on #193's candidate (qualify.py): a whole
+synthetic set of evidence must give GO, so that a verdict that refuses
+everything is caught, and the same with one thing changed must give NO-GO and
+name that thing. No proxy runs here.
+
+Suites that this tree does not have yet are left out of what is required
+here, and only here; the last cases show that the real list still misses them.
+"""
+import json
+import re
+import shlex
+import shutil
+import subprocess as sp
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.dont_write_bytecode = True
+import process_wire as pw  # noqa: E402
+import process_wire_test as pwt  # noqa: E402
+import qualify as q  # noqa: E402
+sys.path.insert(0, str(q.ROOT / q.RECORD / 'harness'))
+import analyse  # noqa: E402
+
+COMMIT = pwt.REV
+TRIPLE = ' -Dtarget=aarch64-linux.5.10...7.2-musl -Dcpu=generic+lse'
+REQUIRED = q.PRODUCT, q.LAB
+KEPT = [n for n in q.PRODUCT if n in pw.SUITES], {k: [n for n in s if n in pw.SUITES] for k, s in q.LAB.items()}
+ABSENT = sorted({*q.PRODUCT, *sum(q.LAB.values(), [])} - set(pw.SUITES))
+
+
+def write(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(value if isinstance(value, str) else json.dumps(value) + '\n')
+
+
+def attempt(rid, ident, **kw):
+    """One attempt of a cell_sustain row as cell_budget.sh keeps it, as good as its case can be."""
+    fault = pw.SUSTAIN_FAULTS.get(rid)
+    counter = '-off#' in rid
+    # The adapter's own checks are listed for a row that must fail; its attempt has the rules of any other.
+    checks = {n: True for n in pwt.names('cell_sustain', 'constrained-one#0' if fault or counter else rid, ident)}
+    why = [f'{fault}: planted'] if fault else ['protected_udp_on_time: late'] if counter else []
+    checks |= {w.split(':')[0]: False for w in why}
+    return dict(scenario='sustain', case=rid, label=rid, role='counterexample' if counter else 'requirement', kernel=ident['kernel'], boot_id=ident['boot_id'],
+                sha256=ident['sha256'], version=ident['version'], checks=checks, violations=why, exit=0, plant=fault and rid.split('-')[2][:-2],
+                verdict='fail' if why else 'pass', driver_rc=1 if why else 0) | kw
+
+
+def lane(root, kernel, sha, arch, names, suffix='', only=''):
+    """One lane's evidence, as process_wire_test makes it, for this machine."""
+    pwt.KERNEL, pwt.SHA, pwt.BOOT = f'{kernel}-generic', sha, f'boot-{arch}-{kernel}'
+    d = root / kernel
+    ident = pwt.IDENT | dict(sha256=sha, arch=arch, binary_arch=arch, kernel=pwt.KERNEL, boot_id=pwt.BOOT,
+                             version=pwt.IDENT['version'] + suffix, lab=[only, suffix] if only or suffix else None)
+    write(d / 'identity.json', ident)
+    status = ''
+    for name in names:
+        s = pw.SUITES[name]
+        status += json.dumps(dict(suite=name, seconds=1.0, steps=len(s.steps), want_steps=len(s.steps), problems=[],
+                                  rcs={i or name: attempt(i, ident)['driver_rc'] if s.again else int(s.fails) for i, _, _ in s.steps})) + '\n'
+        if s.again:
+            write(d / name / 'judged.jsonl', ''.join(json.dumps(attempt(r, ident)) + '\n' for r in s.rows))
+            rows = pw.adapt_sustain([], d / name)
+        else:
+            rows = [pwt.row(name, r, ident) for r in s.rows]
+        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(r) + '\n' for r in rows))
+    write(d / 'status.jsonl', status)
+    write(d / 'complete.json', dict(suites=names))
+
+
+def table(name):
+    return [ln.split('\t') for ln in (HERE / name).read_text().splitlines() if ln and ln[0] != '#']
+
+
+def unit(d, kernel, mode):
+    """The logs of one unit job, and what the job made of them, by the lists of this tree."""
+    head = f'# lane kernel: {"7.0.0 (runner)" if kernel == "runner" else kernel + "-generic (virtme-ng guest, 4 CPUs)"}\n'
+    skips, summary, direct, results = table('expected-skips.tsv'), '', '', []
+    for suite, needed in table('zig-suites.tsv'):
+        tests = [(needed, 'OK')] + [(s[1], 'SKIP') for s in skips if s[0] == suite]
+        if suite.startswith('test-zc-'):
+            tests += [(s[1], 'SKIP' if kernel.startswith(s[2]) else 'OK') for s in skips if s[0] == '*']
+        n, skip = len(tests), sum(r == 'SKIP' for _, r in tests)
+        summary += f'+- run test {suite} {n - skip} pass{f", {skip} skip" if skip else ""} ({n} total)\n   +- compile test {suite} {mode} native success 1s\n'
+        direct += f'== /cache/o/1/{suite}\n' + ''.join(f'{i}/{n} {t}...{r}\n' for i, (t, r) in enumerate(tests, 1))
+        direct += f'{n - skip} passed; {skip} skipped; 0 failed.\n' if skip else f'All {n} tests passed.\n'
+        results += [(suite, *r) for r in tests]
+    skipped = [r for r in results if r[2] == 'SKIP']
+    write(d / 'environment.log', COMMIT + '\n0.17.0\n')
+    write(d / 'all-suites.log', f'{head}Build Summary: 35/35 steps succeeded; {len(results) - len(skipped)}/{len(results)} tests passed ({len(skipped)} skipped)\n{summary}')
+    write(d / 'direct-lane.log', head + direct)
+    write(d / 'results.tsv', ''.join('\t'.join(r) + '\n' for r in results))
+    write(d / 'skips-expected.tsv', ''.join(f'{s}\t{t}\n' for s, t, _ in skipped))
+    for log, names in {'worker-4': ['worker.test.a'], 'worker-8': ['worker.test.a'], 'slot-mask-4': q.MASK[1:], 'slot-mask-8': q.MASK[1:],
+                       'benchmark': ['bench.test.a'], 'attempt-store': [f'validation_store.test.{i}' for i in range(21)]}.items():
+        write(d / f'{log}.log', head + ''.join(f'{i}/{len(names)} {n}...OK\n' for i, n in enumerate(names, 1)) + f'All {len(names)} tests passed.\n')
+
+
+def account(**kw):
+    return dict(dict.fromkeys(('missing', 'late', 'dup', 'corrupt', 'foreign', 'stale'), 0), offered=100, ontime=90, up=dict(missing=0), down=dict(missing=0)) | kw
+
+
+def control(case, name):
+    """A row that meets its control's rule (harness/controls.py)."""
+    lost = lambda up, down, ku=0: {'rejected': {'8102': dict(up=dict(kernel=ku, not_forwarded=up - ku), down=dict(kernel=0, not_forwarded=down))}}
+    up, down = dict(up=dict(missing=2)), dict(down=dict(missing=2))
+    return {
+        'clean': lambda: dict(account=account()), 'loss-up': lambda: dict(account=account(missing=2, **up)),
+        'loss-down': lambda: dict(account=account(missing=2, **down)), 'dup': lambda: dict(account=account(dup=2)),
+        'corrupt': lambda: dict(account=account(corrupt=2, missing=2), failures=['g: 2 corrupt messages']), 'late': lambda: dict(account=account(late=2)),
+        'tcp-corrupt': lambda: dict(account=account(corrupt=2), failures=['g: 2 corrupt messages']), 'tcp-loss-down': lambda: dict(account=account(missing=2, foreign=1), failures=['g: 1 foreign messages']),
+        'dead': lambda: dict(account=account(ontime=0), failures=['the contender died: 1 of its 1 processes are gone']), 'weak-generator': lambda: dict(invalid=['late']),
+        'foreign': lambda: dict(account=account(foreign=2), failures=['g: 2 foreign messages']),
+        'not-forwarded': lambda: dict(account=account(missing=2, **up), **lost(2, 0)),
+        'kernel-drop': lambda: dict(account=account(missing=2, **up), **lost(2, 0, 2)),
+        'quiet-loss': lambda: dict(services={n: dict(missing=1) for n in ('quiet-tcp', 'quiet-udp')}),
+        'send-queue': lambda: dict(memory=dict(peak=201_000, at_peak=dict(memory=1000))),
+        'changed-binary': lambda: dict(status='failed', error='not the binary identities.json names'),
+    }[case.removeprefix('C-').removesuffix(f'-{name}')]()
+
+
+# What each cell of the plan offers, service by service: numbers as the harness's own rows had them, not computed from the plan.
+QUIET = {'quiet-tcp': 3500, 'quiet-udp': 3500}
+OFFERED = {'W1-udp64': {'g': 1742250}, 'W1-udp1400': {'g': 1742250}, 'W1-rr64': {'g': 1242000}, 'W1-up64k': {'g': 271750}, 'W1-down64k': {'g': 632250},
+           'W1-churn': {'g': 246250}, 'W2-base': QUIET, 'W2-o1': QUIET | {'over1': 1500000}, 'W2-o2': QUIET | {'over1': 900000, 'over2': 900000},
+           'W2-oc': QUIET | {'churn': 240000}, 'W2-st': QUIET | {'slow-tcp': 96}, 'W2-sx': QUIET | {'slow-udp': 48000},
+           'W2-all': QUIET | {'over1': 300000, 'over2': 600000, 'slow-tcp': 96, 'slow-udp': 48000},
+           'W3-udp': {'quiet-tcp': 7500, 'quiet-udp': 7500, 'over1': 1022000}, 'W3-churn': {'quiet-tcp': 7500, 'quiet-udp': 7500, 'churn': 165500}}
+LISTENS = {'quiet-tcp': '8001', 'quiet-udp': '8101', 'over1': '8102', 'over2': '8103', 'slow-udp': '8102', 'slow-tcp': '8002', 'churn': '8003'}
+SIZES = {'W1-udp1400': [1400], 'W1-up64k': [65536]}
+
+
+def service(offered, share, sizes):
+    """One service's account as steady.directions makes it, with this share on time and the rest missing."""
+    n, on = offered // len(sizes), round(offered // len(sizes) * share)
+    by = [dict(size=s, offered=n, ontime=on, late=0, missing=n - on, rtt_us=dict(p50_all=1.0, p99_all=None, p999_all=None)) for s in sizes]
+    whole, lost = len(sizes) * on, len(sizes) * (n - on)
+    way = lambda of, got: dict(offered=of, arrived=got, missing=of - got, dup=0)
+    return dict(offered=offered, ontime=whole, late=0, missing=lost, dup=0, corrupt=0, foreign=0, stale=0, by_size=by,
+                up=way(offered, whole), down=way(whole, whole))
+
+
+def cell(case, share):
+    """What a whole row of this cell holds beside its identity."""
+    w, g, name = case.split('-', 2)
+    plan, memory = analyse.PLAN[w], dict(median=1, peak=2, at_peak=dict(memory=1, udp_send_queues=1))
+    udp = dict.fromkeys(('up', 'down'), dict(sent=1, arrived=1, kernel=0, not_forwarded=0))
+    got = {n: service(x, share if n.startswith('quiet') else 0.5, [64, 1400] if n.startswith('quiet') else SIZES.get(f'{w}-{g}', [64]))
+           for n, x in OFFERED[f'{w}-{g}'].items()}
+    params = dict(contender=name, plant=[], layout=dict(workers=1, proxy=[0]))
+    if w == 'W1':
+        port = '8102' if g.startswith('udp') else '8001'
+        step = dict(ontime_ratio=0.5, ontime=1, late=0, missing=1, p50_us=1, p99_iv_median_us=1, busy_s=0.1, util=0.1, memory=None if name == 'direct' else memory)
+        row = dict(params=params | dict(kind=g, grid=plan['grid'][g], step_s=2.0, dead=False, frozen=False), account=got['g'], invalid_steps=[],
+                   steps=[step | dict(rate=r) for r in plan['grid'][g]])
+    else:
+        row = dict(params=params | dict(condition=g) | (dict(secs=6.0) if w == 'W2' else {}), services=got, cpu=dict(busy_s=1.0, util=0.5))
+    if w == 'W3':
+        row |= dict(during_overload={n: dict(offered=2, ontime=1, late=0, missing=1) for n in got}, recovery={n: dict(recovery_s=None) for n in got},
+                    memory_by_phase=dict.fromkeys(('before', 'during', 'after'), memory))
+    if name != 'direct':
+        ports = {port} if w == 'W1' else {LISTENS[n] for n in got}
+        row |= dict(memory=memory, rejected={x: udp if x[1] == '1' else dict(told=dict(refused=0, reset=0, eof=0), untold={}) for x in ports})
+    return row
+
+
+def comparison(root, sha):
+    ids = {'zl4': dict(sha256=sha, version=[f'zl4 1 ({COMMIT}){TRIPLE}']), 'nginx': dict(sha256='ee' * 32)}
+    env = dict(kernel='6.18.68-generic', boot='b', harness_sha256={f.name: q.sha256(f.read_bytes()) for f in analyse.HERE.iterdir() if f.is_file()})
+    rows = []
+
+    def add(case, name, **kw):
+        n = sum(r['case'] == case for r in rows)
+        rows.append(dict(id=f'{case}.{n}', case=case, status='ok', invalid=[], failures=[], params=dict(contender=name), env=env, mem_events=dict(oom_kill=0),
+                         identity=dict(binary_sha256=None if name == 'direct' else ids['nginx' if name == 'nginx' else 'zl4']['sha256'])) | kw)
+    for case, (_, args, _) in analyse.controls.CASES.items():
+        add(case, args['name'], **control(case, args['name']))
+    for w, cond, name in analyse.order():
+        case = f'{w}-{cond}-{name}'
+        rep = sum(r['case'] == case for r in rows)
+        add(case, name, **cell(case, 1.0 if name in ('zl4', 'zl4-aa') or cond == 'base' else 0.6 + rep / 100))
+    save(root, rows)
+    write(root / 'SESSION.json', dict(window='a test', commit=COMMIT, plan_sha256=q.sha256(analyse.PLAN_FILE.read_bytes()), identities=ids, env=env))
+
+
+def save(root, rows):
+    import gzip
+    root.mkdir(exist_ok=True)
+    (root / 'rows.jsonl.gz').write_bytes(gzip.compress(''.join(json.dumps(r) + '\n' for r in rows).encode(), 1))
+
+
+def edit_comparison(e, f):
+    rows = analyse.read(e / 'comparison/rows.jsonl.gz')
+    save(e / 'comparison', f(rows))
+
+
+def without(case, *path):
+    """The first repetition of a cell without the figure at `path`."""
+    def cut(rows):
+        r = json.loads(json.dumps(rows[0]))
+        at = r
+        for k in path[:-1]:
+            at = at[k]
+        del at[path[-1]]
+        return [r] + rows[1:]
+    return of_case(case, cut)
+
+
+def of_case(case, f):
+    """`f` on the rows of one cell, in their places."""
+    def edit(rows):
+        new = iter(f([r for r in rows if r['case'] == case]))
+        return [next(new) if r['case'] == case else r for r in rows]
+    return lambda e: edit_comparison(e, edit)
+
+
+def replaced(**kw):
+    """The last repetition of the plan, changed so, and one more attempt that is as good as any."""
+    return lambda e: edit_comparison(e, lambda r: r[:-1] + [r[-1] | kw, r[-1] | dict(id=r[-1]['case'] + '.5')])
+
+
+def shares(others):
+    """Every quiet service on time throughout with cells, and in this share without."""
+    def edit(rows):
+        return [r | dict(services=cell(r['case'], 1.0 if r['params']['contender'] in ('zl4', 'zl4-aa') else others)['services'])
+                if r['case'].startswith('W2') else r for r in rows]
+    return lambda e: edit_comparison(e, edit)
+
+
+def edit_log(name, *pairs):
+    def edit(e):
+        path = e / 'ci/correctness-6.12.115-fast-1' / name
+        text = path.read_text()
+        for old, new in pairs:
+            assert old in text, old
+            text = text.replace(old, new, 1)
+        path.write_text(text)
+    return edit
+
+
+def excuse_a_skip(e):
+    """A test that must run skips, and the job's own list says that it may."""
+    suite, test = 'test-zc-slots-8-evidence-256', 'config.test.parse a full config'
+    d = e / 'ci/correctness-6.12.115-fast-1'
+    edit_log('results.tsv', (f'{suite}\t{test}\tOK', f'{suite}\t{test}\tSKIP'))(e)
+    write(d / 'skips-expected.tsv', (d / 'skips-expected.tsv').read_text() + f'{suite}\t{test}\n')
+    log = (d / 'direct-lane.log').read_text()
+    at = log.index(f'/{suite}\n')
+    write(d / 'direct-lane.log', log[:at] + log[at:].replace(f'{test}...OK', f'{test}...SKIP', 1).replace('1 passed; 2 skipped', '0 passed; 3 skipped', 1))
+    ran, all_ = re.search(r'; (\d+)/(\d+) tests', (d / 'all-suites.log').read_text()).groups()
+    edit_log('all-suites.log', (f'{ran}/{all_} tests passed ({int(all_) - int(ran)} skipped)', f'{int(ran) - 1}/{all_} tests passed ({int(all_) - int(ran) + 1} skipped)'),
+             (f'run test {suite} 1 pass, 2 skip', f'run test {suite} 0 pass, 3 skip'))(e)
+
+
+LATE = {'precondition.probe_sent_on_time': False}
+
+
+def tried(rid, *changes):
+    """The attempts of one row: an invalid one for each change, late as its driver was, then a valid one. A change is what
+    else the attempt shows: checks that failed, and fields."""
+    def edit(e):
+        d = e / 'arm64/6.12.115/timed/6.12.115'
+        ident, path = json.loads((d / 'identity.json').read_text()), d / 'cell_sustain/judged.jsonl'
+        rows = [json.loads(ln) for ln in path.read_text().splitlines()]
+        good, rcs = attempt(rid, ident), {}
+        for n, change in enumerate([*changes, None], 1):
+            label = rid + (f'@{n}' if n > 1 else '')
+            r = good if change is None else good | dict(verdict='error', driver_rc=2, invalid='probe_sent_on_time: the prober fell behind its clock',
+                                                        checks=good['checks'] | LATE | {k: False for k in change.get('broken', ())},
+                                                        violations=good['violations'] + [f'{k}: seen' for k in change.get('broken', ())]) | {
+                                                            k: v for k, v in change.items() if k != 'broken'}
+            r, rcs[label] = r | dict(label=label, case=label), r['driver_rc']
+            rows = [r if x['label'] == rid else x for x in rows] if n == 1 else [*rows, r]
+        path.write_text(''.join(json.dumps(r) + '\n' for r in rows))
+        write(d / 'cell_sustain/run/rows.jsonl', ''.join(json.dumps(r) + '\n' for r in pw.adapt_sustain([], d / 'cell_sustain')))
+        st = json.loads((d / 'status.jsonl').read_text())
+        pwt.status(d, 'cell_sustain', rcs=st['rcs'] | rcs)
+    return edit
+
+
+def without_attempt(label):
+    def edit(e):
+        tried(label.split('@')[0], {}, {})(e)
+        path = e / 'arm64/6.12.115/timed/6.12.115/cell_sustain/judged.jsonl'
+        path.write_text(''.join(ln + '\n' for ln in path.read_text().splitlines() if json.loads(ln)['label'] != label))
+    return edit
+
+
+def pack(d, lane_dir):
+    import tarfile
+    d.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(d / 'process-wire-evidence.tar.gz', 'w:gz', compresslevel=1) as t:
+        t.add(lane_dir, 'process-wire')
+
+
+def evidence(e):
+    """Everything the contract asks for."""
+    binary = {}
+    for name, path in dict(x86='ci/process-wire-binary-1/zl4', product='bin/aarch64/zl4', adapter='bin/aarch64/zl4-adapter').items():
+        data = b'\x7fELF' + name.encode() + COMMIT.encode()
+        (e / path).parent.mkdir(parents=True, exist_ok=True)
+        (e / path).write_bytes(data)
+        binary[name] = q.sha256(data)
+    write(e / 'ci/run.json', dict(headSha=COMMIT, conclusion='failure'))  # a conclusion is not evidence, either way
+    for kernel in ('runner', *q.X86_KERNELS):
+        for mode in ('debug', 'fast'):
+            unit(e / f'ci/correctness-{kernel}-{mode}-1', kernel, mode)
+    names = pw.chosen('')
+    for kernel in q.X86_KERNELS:
+        lane(e / 'x86' / kernel, kernel, binary['x86'], 'x86_64', names)
+    for kernel in q.ARM_KERNELS:
+        d = e / 'arm64' / kernel
+        lane(d / 'product', kernel, binary['product'], 'aarch64', names, TRIPLE)
+        for kind in ('timed', 'adapter'):
+            if q.only(kind):
+                lane(d / kind, kernel, binary['adapter' if kind == 'adapter' else 'product'], 'aarch64', q.only(kind).split(','),
+                     (' TEST-ADAPTER-172-movement' if kind == 'adapter' else '') + TRIPLE, q.only(kind))
+    comparison(e / 'comparison', binary['product'])
+
+
+def rows_of(e, suite, f, where='arm64/6.12.115/product'):
+    pwt.edit_rows(e / where / '6.12.115', suite, f)
+
+
+def flip(path):
+    data = path.read_bytes()
+    path.write_bytes(data[:-41] + b'!' + data[-40:])
+
+
+# name: (what is changed, what the verdict must say of it: (state, words), or if it is GO the words on the comparison, or None)
+CASES = {
+    'complete': (lambda e: None, None),
+    'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/6.12.115/product/6.12.115/stop_deadline'),
+                                     pwt.drop_status(e / 'arm64/6.12.115/product/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
+    'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/6.18.60/6.18.60/together'),
+                                              pwt.drop_status(e / 'x86/6.18.60/6.18.60', 'together')), ('missing', 'together')),
+    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/adapter/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/adapter/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
+    'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
+    'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
+                       ('failed', 'credit-stop: fail')),
+    'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.shed_in_its_cell': {'ok': False}})),
+                                       ('failed', 'together: error')),
+    'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
+                             ('failed', 'port_left: fail')),
+    'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/6.18.68'), ('missing', 'no evidence of this environment')),
+    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/adapter/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/adapter/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', '2 boots')),
+    'a run of another commit': (lambda e: write(e / 'ci/run.json', dict(headSha='f' * 40, conclusion='success')), ('failed', 'the run is of ' + 'f' * 40)),
+    'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 6.12.115: ')),
+    'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
+    # #167's final review, 7: what is not in the job's own summaries.
+    'a required test that leaked': (edit_log('worker-4.log', ('...OK', '...LEAK')), ('failed', 'worker-4: failed in worker-4.log: worker.test.a')),
+    'a skip that only the artifact allows': (excuse_a_skip, ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
+    'a required test by another name': (edit_log('attempt-store.log', ('validation_store.test.7.', 'other.test.7.')), ('failed', 'ran 20 tests named')),
+    'a required log of another kernel': (edit_log('worker-8.log', ('6.12.115', '6.18.60')), ('failed', 'worker-8: wrong kernel')),
+    'the debug logs in the place of the fast ones': (lambda e: shutil.copytree(
+        e / 'ci/correctness-6.12.115-debug-1', e / 'ci/correctness-6.12.115-fast-1', dirs_exist_ok=True), ('failed', "built ['debug'], not fast")),
+    'a build summary that is not its suites\'': (edit_log('all-suites.log', (' skipped)', '9 skipped)')), ('failed', 'the build summary is not the sum of its suites')),
+    'a build step that failed': (edit_log('all-suites.log', ('35/35 steps', '34/35 steps')), ('failed', 'not one build whose every step succeeded')),
+    # 6: a suite's rows without what they are there to show.
+    'rows that checked only that they relayed': (lambda e: rows_of(e, 'udp_source_exhaustion', lambda rows: [
+        r | dict(checks={'relayed': True}) for r in rows]), ('failed', 'not the checks process-wire-checks.json requires')),
+    # #185: five attempts at a row that is invalid, and what an invalid one still shows.
+    'a row that took five attempts': (tried('constrained-tcp#2', {}, {}, {}, {}), None),
+    'a row that took six': (tried('constrained-tcp#2', {}, {}, {}, {}, {}), ('failed', 'want each once, in order, 5 at most')),
+    'an attempt that is not kept': (without_attempt('constrained-tcp#2@2'), ('failed', 'constrained-tcp#2@2: the attempt that exited 2 is not kept')),
+    'a damaged message in an invalid attempt': (tried('constrained-one#1', dict(broken=['protected_udp_whole_and_once'])),
+                                                ('failed', 'constrained-one#1: fail: in an invalid attempt: protected_udp_whole_and_once')),
+    'the same in a fourth attempt': (tried('constrained-one#1', {}, {}, {}, dict(broken=['busy_whole_and_once'])), ('failed', 'in an invalid attempt: busy_whole')),
+    'lost TCP bytes in an invalid attempt': (tried('default-tcp#0', dict(broken=['stuck_tcp_exact_both_ways'])), ('failed', 'in an invalid attempt: stuck_tcp')),
+    'a counter that moved in an invalid attempt': (tried('default-two-off#4', dict(broken=['no_unexpected_counters'])),
+                                                   ('failed', 'default-two-off#4: fail: in an invalid attempt: no_unexpected')),
+    'a zl4 that ended in an invalid attempt': (tried('default-one#0', dict(exit=-11, ended=-11)), ('failed', 'zl4 ended by itself with status -11')),
+    'a relay that was cut, and with it its driver': (tried('default-one#0', dict(checks={}, exit=3, invalid='assertion: AssertionError("prober crashed: '
+                                                                                'ConnectionResetError: [Errno 104] Connection reset by peer\\n")')),
+                                                     ('failed', 'a connection or a message was cut: ConnectionResetError')),
+    'a driver that failed by itself': (tried('default-one#0', dict(checks={}, exit=3, invalid="assertion: AssertionError('prober said nothing in 15 s')")), None),
+    'an invalid attempt that does not say': (tried('default-one#0', dict(checks=LATE)), ('failed', 'it does not say whether protected_udp_whole_and_once')),
+    'an invalid attempt for another reason': (tried('default-one#0', dict(checks={'proxy_exit_0': True}, invalid='it was slow')), ('failed', 'for no reason of the contract')),
+    'late quiet messages in an invalid attempt': (tried('default-one#0', dict(broken=['protected_udp_on_time', 'recovered_tcp_within_1s'])), None),
+    'an invalid attempt of a planted cut': (tried('constrained-one-cut#0', {}), None),
+    'a reply twice beside a planted cut': (tried('constrained-one-cut#0', dict(ledger=dict(twice=1))), ('failed', 'busy replies: 1 twice')),
+    'a repetition missing': (lambda e: edit_comparison(e, lambda r: r[:-1]), ('failed', '4 valid repetitions, want 5')),
+    'a comparison control missed': (lambda e: edit_comparison(e, lambda r: [x | dict(account=account()) if x['case'] == 'C-dup-nginx' else x for x in r]),
+                                    ('failed', 'control C-dup-nginx was not detected')),
+    'an excluded repetition, replaced': (replaced(invalid=['steal 0.030']), None),
+    # 9: a repetition that is not one, and a failure called noise.
+    'one attempt five times': (of_case('W2-o1-zl4', lambda r: r[:1] * 5), ('failed', 'W2-o1-zl4.0: 5 rows of one attempt')),
+    'a repetition without its workload': (of_case('W3-udp-zl4', lambda r: r[:4] + [r[4] | dict(services={})]), ('failed', "services [], not ['over1'")),
+    'a repetition that offered less': (of_case('W2-o1-nginx', lambda r: [r[0] | dict(services=r[0]['services'] | {'over1': service(1000, 1, [64])})] + r[1:]),
+                                       ('failed', 'over1: 1000 messages offered, not 1500000')),
+    'a repetition with other parameters': (of_case('W2-o1-zl4', lambda r: [r[0] | dict(params=r[0]['params'] | dict(secs=2.0))] + r[1:]), ('failed', 'secs is 2.0, not 6.0')),
+    'a repetition without its cost': (of_case('W2-o1-zl4', lambda r: [r[0] | dict(cpu=None)] + r[1:]), ('failed', 'no CPU: busy_s, util')),
+    # What the contract has reported of every cell, one figure of each kind gone.
+    'no count of what the kernel dropped': (without('W2-o1-zl4', 'rejected', '8102', 'up', 'kernel'), ('failed', 'no rejected work of 8102 up: kernel')),
+    'no count of what TCP clients were told': (without('W2-oc-nginx', 'rejected', '8003', 'told', 'reset'), ('failed', 'no rejected work of 8003: reset')),
+    'no count of duplicates': (without('W3-udp-zl4-2p', 'services', 'quiet-udp', 'dup'), ('failed', 'no quiet-udp: dup')),
+    'memory without the kernel\'s queues': (without('W2-o1-zl4', 'memory', 'at_peak', 'udp_send_queues'), ('failed', 'no memory at its peak: udp_send_queues')),
+    'a phase without its memory': (without('W3-churn-zl4', 'memory_by_phase', 'during'), ('failed', 'no memory during the overload: median, peak')),
+    'no tail': (without('W1-up64k-zl4', 'account', 'by_size', 0, 'rtt_us', 'p999_all'), ('failed', 'no latency with missing messages at infinity')),
+    'no late messages by size': (without('W2-base-zl4', 'services', 'quiet-tcp', 'by_size', 1, 'late'), ('failed', 'no quiet-tcp by size: late')),
+    'no account by direction': (without('W2-o2-zl4', 'services', 'over2', 'down'), ('failed', 'no over2 down: offered, arrived, missing, dup')),
+    'a load step left out': (of_case('W1-rr64-zl4', lambda r: [r[0] | dict(steps=r[0]['steps'][:-1])] + r[1:]), ('failed', "not the plan's")),
+    'another order than the seed\'s': (lambda e: edit_comparison(e, lambda r: r[:-2] + [r[-1], r[-2]]), ('failed', 'where the plan has')),
+    'an attempt beyond the plan': (lambda e: edit_comparison(e, lambda r: r + [r[-1] | dict(id=r[-1]['case'] + '.5')]), ('failed', 'an attempt beyond the plan')),
+    'a wrong recipient, replaced': (replaced(invalid=['quiet-udp: 1 foreign messages']), ('failed', '1 foreign messages; a failure is not replaced')),
+    'a contender that died before it was ready, replaced': (replaced(status='failed', error="RuntimeError('nginx exited 1 before ready')"),
+                                                            ('failed', "before ready'); a failure is not replaced")),
+    'a contender that died halfway, replaced': (replaced(failures=['the contender died: 1 of its 1 processes are gone'], invalid=['steal 0.030']),
+                                                ('failed', 'processes are gone; a failure is not replaced')),
+    'an exclusion for no reason of the contract': (replaced(invalid=['it was slow']), ('failed', 'it was slow; a failure is not replaced')),
+    # 10: the rule's 5 %.
+    'one per cent more on time': (shares(0.99), 'are not shown to earn their place'),
+    'six per cent more on time': (shares(0.94), 'cells earn their place'),
+}
+
+
+def matched_cost_cases(tmp):
+    """#184's own verifier and synthetic lanes, whose manifests lie in a repository of their own: (name, ok, detail)."""
+    sys.path.insert(0, str(q.ROOT / 'test/wire'))
+    import udp_matched_cost_verify_v4_selftest as lanes
+    fixture, was = lanes.V4Checks(), q.MATCHED
+    fixture.setUp()
+    for kernel in q.ARM_KERNELS:
+        for name, broken in (('whole', ()), ('no-d', ('D',)), ('no-dd', ('D', 'Dd'))):
+            run = fixture.lane(f'{kernel}-{name}', *lanes.LANES[kernel])
+            rows = fixture.rows(run)
+            for r in rows:
+                if r['arm'] in broken:
+                    r.update(exit={'p0': 1}, gate_failures=['exit'], violations=["proxy exit {'p0': 1}"])
+            fixture.write(run, rows)
+            lanes.V4.export(run, tmp / f'{kernel}-{name}.tar.gz')
+
+    def judged(kernels, name='whole'):
+        """The verdict on lanes of these kernels, given as those of the two required, each with its manifest under that name."""
+        root = tmp / f'cost-{len(list(tmp.glob("cost-*")))}'
+        q.MATCHED = str(fixture.root / root.name)
+        (fixture.root / root.name).mkdir()
+        (root / 'matched-cost').mkdir(parents=True)
+        for asked, kernel in zip(q.ARM_KERNELS, kernels):
+            fixture.commit(lanes.manifest(*lanes.LANES[kernel]), f'{root.name}/manifest-{asked}.txt')
+            shutil.copy(tmp / f'{kernel}-{name}.tar.gz', root / f'matched-cost/{asked}.tar.gz')
+        v = q.Verdict()
+        q.matched_cost(v, root, lanes.REV)
+        return v
+    floor, newer = q.ARM_KERNELS
+    v = judged((floor, newer))
+    yield "#184's lane of each kernel", v.go and len(v.pieces) == 2, v.pieces
+    v = judged((floor, floor))  # 8
+    yield "one kernel's lane given for both", [p[2] for p in v.pieces] == ['present', 'failed'] and floor in v.pieces[1][3][0], v.pieces
+    v = judged((floor, newer), 'no-d')
+    yield 'the fallback Dd is reported, and is no pass of D', [p[2] for p in v.pieces] == ['failed'] * 3 and 'Dd qualifies on both' in v.pieces[2][3][0], v.pieces
+    v = judged((floor, newer), 'no-dd')
+    yield 'without D and Dd #184 is not complete', [p[2] for p in v.pieces] == ['failed'] * 3 and 'not complete' in v.pieces[2][3][0], v.pieces
+    q.MATCHED = was
+    fixture.doCleanups()
+
+
+def main():
+    failed = []
+
+    def say(name, ok, detail=''):
+        print('ok  ' if ok else 'FAIL', name)
+        if not ok:
+            failed.append(name)
+            print('    ', detail)
+    q.PRODUCT, q.LAB = KEPT
+    real = q.candidate, q.matched_cost
+    q.candidate = lambda v, commit: v.add('candidate', 'stand-in')
+    q.matched_cost = lambda v, root, commit: v.add('matched cost', 'stand-in')
+    real_accounted, known = q.accounted, {}
+
+    def accounted(kernel, *argv):
+        """The same logs give the same answer: asked once, for all the cases that leave them as they are."""
+        logs = [argv[1]] if argv[0] == 'required' else [argv[1] / n for n in ('all-suites.log', 'direct-lane.log')]
+        key = (kernel, argv[0], argv[2:], *((p.name, p.read_text()) for p in logs))
+        if key not in known:
+            known[key] = real_accounted(kernel, *argv)
+        return known[key]
+    q.accounted = accounted
+    with tempfile.TemporaryDirectory() as tmp:
+        whole = Path(tmp, 'whole')
+        evidence(whole)
+        for name, (change, want) in CASES.items():
+            e = Path(tmp, 'e')
+            shutil.copytree(whole, e)
+            change(e)
+            for kernel in q.X86_KERNELS:
+                pack(e / f'ci/process-wire-{kernel}-1', e / 'x86' / kernel)
+            v, said = q.verdict(COMMIT, e)
+            bad = [p for p in v.pieces if p[2] != 'present']
+            words = want if isinstance(want, str) else 'cells earn their place'
+            hit = isinstance(want, tuple) and any(state == want[0] and (want[1] in what or any(want[1] in r for r in reasons)) for _, what, state, reasons in bad)
+            say(name, not v.go and hit if isinstance(want, tuple) else v.go and len(said) == 3 and words in said[0], bad[:4] or said)
+            shutil.rmtree(e)
+        # What the stand-ins hid.
+        q.candidate, q.matched_cost = real
+        v = q.Verdict()
+        q.candidate(v, 'f' * 40)
+        q.matched_cost(v, whole, COMMIT)
+        say('an unknown commit fails, and #184\'s lanes are asked for', [p[2] for p in v.pieces] == ['failed', 'missing', 'missing'], v.pieces)
+        for name, ok, detail in matched_cost_cases(Path(tmp)):
+            say(name, ok, detail)
+        q.PRODUCT, q.LAB = REQUIRED
+        v, _ = q.verdict(COMMIT, whole)
+        lost = {p[1] for p in v.pieces if p[2] == 'missing' and 'no such suite in this tree' in p[3]}
+        say(f'every suite not merged yet is missing: {", ".join(ABSENT) or "none"}', lost == set(ABSENT) and not v.go, sorted(lost))
+    text = (q.ROOT / q.CONTRACT).read_text()
+    lost = [n for n in dict.fromkeys(q.PRODUCT + sum(q.LAB.values(), [])) if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
+    say('the contract names every suite required', not lost, lost)
+    asked = [tuple(shlex.split(x.replace('\\\n', ' ').replace('$expected', '21'))) for x in re.findall(
+        r'account-lane\.sh required "\$log"((?:[^;\\]|\\\n)*); then', (HERE / 'workflows/test.yml').read_text())]
+    say("the verdict asks of the Required logs what test.yml's steps ask", asked == [q.UNIT_LOGS[n] for n in ('worker-4', 'slot-mask-4', 'benchmark', 'attempt-store')]
+        and 'expected=21\n' in (HERE / 'workflows/test.yml').read_text(), asked)
+    for tool, argv in (('qualify', ['verdict', '--commit', COMMIT, '--evidence', '/nowhere']), ('process_wire', ['checks', '/nowhere'])):
+        p = sp.run([sys.executable, '-Bc', f'import sys; sys.path.insert(0, {str(HERE)!r}); import {tool} as t; sys.version_info = (3, 9, 6); '
+                    f'sys.argv = {[tool + ".py", *argv]!r}; sys.exit(t.main())'], capture_output=True, text=True)
+        say(f'{tool}.py refuses an old Python at once', p.returncode == 1 and not p.stdout and p.stderr == f'{tool}.py needs Python 3.12 or later, and this is 3.9.6\n',
+            p.stderr[-300:])
+    if failed:
+        print(f'::error::qualify_test.py: {len(failed)} failed: {", ".join(failed)}')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

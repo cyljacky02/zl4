@@ -1,0 +1,14 @@
+2026-12-20T14:08:52Z
+Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
+ee87f85e-cbb3-4693-b763-9cfcd5366afc
+Python 3.14.4
+0.17.0
+/dev/vda1        19G   12G  7.4G  61% /
+Mem:            2892         621        1535           1         942        2271
+32768	60999
+cf87d49fe0fc26bb9194dc5c6e9db834a7edfe4097286b1fa63c303b110fdfd1  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/src-ac4757f.tar.gz
+d789f1854a529dc95150b2b49d5d4d1adcd79a448f3d049b6e7f0f85b3393c6c  zl4-ac4757f
+2a938687f7629830d52ce5d973af2a7301a4e6b695433dda7f92a2ba3e0cdbcc  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget.py
+d76e48fc9678c0c93630d06834e4edc81110d64e1593cc808d976dc5eacf24a4  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget.sh
+0a73a941ab1e545ecc9f1034478ccd058244261a7175a4ee1ca2a8fde6540ac5  /home/bread.guest/z167-lab/182-1797772200-22730/inputs/drv-de08aec/cell_budget_lane.sh
+zl4 1.0.0-beta.1 (ac4757f) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
