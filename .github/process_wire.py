@@ -627,12 +627,14 @@ def adapt_sustain(steps, out):
         said, fault = r.get('violations') or [], SUSTAIN_FAULTS.get(r['label'])
         if '-off#' not in r['label'] and not fault:
             continue
-        checks = dict(valid=not r.get('invalid'), violated=r.get('driver_rc') == 1 and r.get('verdict') == 'fail')
+        # What it was to show is asked of an attempt that is valid; of another, that it is not says it all.
+        unasked = bool(r.get('invalid'))
+        checks = dict(valid=not unasked, violated=unasked or r.get('driver_rc') == 1 and r.get('verdict') == 'fail')
         if fault:
-            checks['for_the_planted_reason'] = bool(r.get('plant')) and any(v.startswith(fault + ':') for v in said)
+            checks['for_the_planted_reason'] = unasked or bool(r.get('plant')) and any(v.startswith(fault + ':') for v in said)
         else:
             checks |= dict(counterexample=r.get('role') == 'counterexample',
-                           only_the_quiet_bound=bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
+                           only_the_quiet_bound=unasked or bool(said) and all(re.match('protected_(udp|tcp)_(on_time|all_answered):|protected_sockets_dropped_nothing:', v) for v in said))
         rows[n] = judged(dict({k: r.get(k) for k in ('scenario', 'kernel', 'boot_id', 'sha256', 'version', 'attempts')}, case=r['label'],
                               checks=checks), {'case': r['label'], 'scenario': 'sustain'}, 0 if all(checks.values()) else 1, declared('cell_budget.sh'))
         rows[n]['label'] = r['label']
@@ -835,34 +837,51 @@ def checks(paths, compare):
 # ---------------------------------------------------------------------------
 
 TIME = Path(__file__).resolve().parent / 'process-wire-time.tsv'
-# What a driver without an account of its checks may say of zl4.
+# What shows by itself that zl4 ended or cut a connection, whatever else is red.
 ENDED = re.compile(rf'exited -(?!9\b)\d+|signal (?!9\b)\d+|SIG(?:SEGV|ABRT|BUS|ILL|FPE)|panic|{CUT_OFF}')
+TIMED_OUT = re.compile(r'\bTimeout(?:Error|Expired)\b|\btimed out\b')
+ELSEWHERE = 'the stream is not a pass: rows not a pass: '
 
 
 @functools.cache
 def of_time():
-    """(suite, a pattern of check names) of every line of TIME."""
+    """(suite, why, a pattern of what it says) of every line of TIME. Only a
+    reason to give up may leave something open: a * is what was read."""
     rows = [ln.split('\t') for ln in TIME.read_text().splitlines() if ln and ln[0] != '#']
-    return [(suite, why, re.compile('.*'.join(map(re.escape, check.split('*'))), re.S)) for suite, why, check in rows]
+    return [(suite, why, re.compile('.*'.join(map(re.escape, what.split('*'))) if why == 'gave up' else re.escape(what), re.S)) for suite, why, what in rows]
 
 
 def about_time(suite, check):
-    return any(name in ('*', suite) and rx.fullmatch(check) for name, _, rx in of_time())
+    return any(name == suite and why != 'gave up' and rx.fullmatch(check) for name, why, rx in of_time())
+
+
+def gave_up_late(suite, said):
+    """Whether a driver's reason to give up is one that a busy host alone makes."""
+    said = re.sub(r"^(?:precondition: |Precondition: |Precondition\([\"'])", '', said)
+    return bool(TIMED_OUT.search(said)) or any(name == suite and why == 'gave up' and rx.match(said) for name, why, rx in of_time())
 
 
 def shown(name, s, row):
     """(what this red row shows that a busy host alone can do, what it cannot
-    do). A row whose driver gave up has no account: it is read for a zl4 that
-    ended and for a connection that broke."""
+    do). What the driver said and how zl4 ended are read beside its red checks
+    too. A row whose driver gave up has no account: only the reasons in TIME
+    are the host's, and any other may be zl4's."""
     checks = row.get('checks') or {}
     each = checks.items() if isinstance(checks, dict) else [(c.get('check'), c) if isinstance(c, dict) else ('?', c) for c in checks]
     red = check_names(s, dict(checks={str(k): 0 for k, c in each if not (c is True or isinstance(c, dict) and c.get('ok') is True)}))
     late, wrong = [k for k in red if about_time(name, k)], [k for k in red if not about_time(name, k)]
-    ended = [k for k in ('exit', 'exit_code', 'proxy_status', 'ended') if type(row.get(k)) is int and row[k] < 0 and row[k] != -signal.SIGKILL]
-    wrong += [f'zl4 ended with status {row[k]}' for k in ended]
-    if not red:
-        said = '; '.join(str(row[k]) for k in ('error', 'invalid', 'precondition', 'violations') if row.get(k)) or rejudged(s, row)[1] or 'it does not say why'
-        (wrong if ENDED.search(said) else late).append(f'no account: {said[:300]}')
+    for k in ('exit', 'exit_code', 'proxy_status', 'ended'):
+        x = row.get(k)
+        if type(x) is int and x < 0 and x != -signal.SIGKILL or isinstance(x, str) and ENDED.search(x):
+            wrong.append(f'zl4 ended with status {x}')
+    said = [str(row[k]) for k in ('precondition', 'invalid', 'error', 'violations') if row.get(k)]
+    if any(x.startswith(ELSEWHERE) for x in said):
+        return late or ['no account: another row of its stream failed'], wrong
+    broke = [x for x in said if ENDED.search(x)]
+    if red:
+        return late, wrong + [f'beside them: {x[:300]}' for x in broke]
+    why = (said or [rejudged(s, row)[1] or 'it does not say why'])[0]
+    (late if gave_up_late(name, why) and not broke else wrong).append(f'no account: {(broke or [why])[0][:300]}')
     return late, wrong
 
 
@@ -940,8 +959,14 @@ def tree_problems():
     bad += [f'{CHECKS.name} has no checks for {n}: {c}: make it again from a lane that ran it' for n, c in sorted(wanted - listed)]
     bad += [f'{CHECKS.name} has checks for {n}: {c}, which no suite requires' for n, c in sorted(listed - wanted)]
     named = {(n, c) for n, entries in json.loads(CHECKS.read_text())['suites'].items() for e in entries for c in e['checks']}
-    bad += [f'{TIME.name}: {suite}: no listed check is {rx.pattern}' for suite, why, rx in of_time()
-            if why not in ('time', 'setup') or not any(suite in ('*', n) and rx.fullmatch(c) for n, c in named)]
+    said = ''.join(f.read_text() for d in (WIRE, CREDIT) for f in sorted(d.glob('*.py'))).replace("\\'", "'")
+    for ln in TIME.read_text().splitlines():
+        suite, why, what = ln.split('\t') if ln and ln[0] != '#' else (None, None, None)
+        if why == 'gave up':
+            if suite not in SUITES or not all(x in said for x in what.removeprefix('assertion: ').split('*')):
+                bad.append(f'{TIME.name}: {suite}: no driver gives up for: {what}')
+        elif suite and (why not in ('time', 'setup') or (suite, what) not in named):
+            bad.append(f'{TIME.name}: {suite}: no listed check is {what}')
     # The adapter suites' binary is this source with this patch.
     got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
     if got.returncode != 0:

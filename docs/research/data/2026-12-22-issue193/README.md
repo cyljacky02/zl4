@@ -27,7 +27,9 @@ its own, `1` and then `2` if that was void, and there a log:
 1. `hostload.sh PLACE/hostload.log &`, and wait until that file is there: the
    host has then been quiet for ten minutes;
 2. the set;
-3. after one more sample, `SIGTERM` to `hostload.sh`;
+3. when the set has ended, and after one more sample, `SIGTERM` to
+   `hostload.sh`, which seals the log. If the set was stopped halfway,
+   `hostload.sh PLACE/hostload.log last` before the next attempt;
 4. `.github/qualify.py load PLACE/hostload.log`: exit 3 means void, and only
    then does the set run again.
 
