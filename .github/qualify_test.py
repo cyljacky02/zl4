@@ -7,6 +7,7 @@ name that thing. No proxy runs here.
 Suites that this tree does not have yet are left out of what is required
 here, and only here; the last cases show that the real list still misses them.
 """
+import hashlib
 import json
 import re
 import shlex
@@ -51,6 +52,12 @@ def load_log(begin, end, busy=(), lead=600, step=10, idle=1.5):
     return ''.join(out)
 
 
+def keep_log(path, text, how='complete'):
+    """A log as hostload.sh leaves it: with its seal, which says how it ended and holds its digest."""
+    write(path, text)
+    write(path.with_name('hostload.log.seal'), f'{hashlib.sha256(text.encode()).hexdigest()} {how}\n')
+
+
 def attempt(rid, ident, **kw):
     """One attempt of a cell_sustain row as cell_budget.sh keeps it, as good as its case can be."""
     fault = pw.SUSTAIN_FAULTS.get(rid)
@@ -86,7 +93,7 @@ def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
     if arch == 'aarch64':
-        write(root / 'hostload.log', load_log(at, at + long * len(names)))
+        keep_log(root / 'hostload.log', load_log(at, at + long * len(names)))
 
 
 def table(name):
@@ -202,7 +209,7 @@ def comparison(root, sha):
         rep = sum(r['case'] == case for r in rows)
         add(case, name, **cell(case, 1.0 if name in ('zl4', 'zl4-aa') or cond == 'base' else 0.6 + rep / 100))
     save(root, rows)
-    write(root / 'hostload.log', load_log(T0, T0 + 10 * len(rows)))
+    keep_log(root / 'hostload.log', load_log(T0, T0 + 10 * len(rows)))
     write(root / 'SESSION.json', dict(window='a test', commit=COMMIT, plan_sha256=q.sha256(analyse.PLAN_FILE.read_bytes()), identities=ids, env=env))
 
 
@@ -359,15 +366,15 @@ def relog(place, n=1, **kw):
     def edit(e):
         path = e / place / str(n) / 'hostload.log'
         t = [int(ln.split()[0]) for ln in path.read_text().splitlines()]
-        write(path, load_log(t[0] + 610, t[-1] - 20, **kw))
+        keep_log(path, load_log(t[0] + 610, t[-1] - 20, **kw))
     return edit
 
 
-def lines(place, f, n=1):
-    """The log of attempt `n`, as `f` leaves its lines."""
+def lines(place, f, n=1, how='complete'):
+    """The log of attempt `n`, as `f` leaves its lines, and sealed so."""
     def edit(e):
         path = e / place / str(n) / 'hostload.log'
-        path.write_text(''.join(f(path.read_text().splitlines(keepends=True))))
+        keep_log(path, ''.join(f(path.read_text().splitlines(keepends=True))), how)
     return edit
 
 
@@ -391,6 +398,32 @@ def red(suite, rid, *names, place=SET, **kw):
             return rows
         rows_of(e, suite, f, f'{place}/1')
     return edit
+
+
+def later(seconds):
+    """One more sample this long after the last."""
+    return lambda x: x + [f'{int(x[-1].split()[0]) + seconds} {{ 1.50 2.00 2.00 }}\n']
+
+
+def broke_off(place, n=1):
+    """Attempt `n` ended halfway: its last suites have no rows, and it has no complete.json."""
+    def edit(e):
+        d = e / place / str(n) / '6.12.115'
+        st = (d / 'status.jsonl').read_text().splitlines(keepends=True)
+        for ln in st[20:]:
+            shutil.rmtree(d / json.loads(ln)['suite'])
+        (d / 'status.jsonl').write_text(''.join(st[:20]))
+        (d / 'complete.json').unlink()
+        lines(place, lambda x: x[:62 + 20 * 6 + 3] + later(400)(x[:62 + 20 * 6 + 3])[-1:], n, 'interrupted')(e)
+    return edit
+
+
+def both_ways(name, side):
+    """A message twice in one direction of a quiet service, which its client's own account does not show."""
+    def f(r):
+        a = r[0]['services']['quiet-udp']
+        return [r[0] | dict(services=r[0]['services'] | {'quiet-udp': a | {side: a[side] | dict(dup=1)}})] + r[1:]
+    return of_case(f'W2-o1-{name}', f)
 
 
 BUSY = dict(busy=[(30, 7, 6.01)])
@@ -436,11 +469,42 @@ CASES = {
     'two comparisons that are not void': (again('comparison'), ('failed', '2 sets that are not void')),
     'a void set after the one that counts': (all_of(again(SET), relog(SET, 2, **BUSY)), ('failed', 'after the one that counts')),
     'a void set that is not kept': (lambda e: (e / SET / '1').rename(e / SET / '2'), ('failed', 'attempt 1 is not kept')),
+    # #167's review of 2026-12-23, 7: a finished set's log is closed, and the log is asked whether it covers the set before what it voids.
+    'a finished red set, and a gap made after it': (all_of(again(SET), red('udp_admission_pressure', 'churn_block_actual', *SHARES), lines(SET, later(400), how='interrupted')),
+                                                    ('failed', 'it was interrupted, and its set was complete')),
+    'a sealed log that grew': (all_of(again(SET), lambda e: (e / SET / '1/hostload.log').open('a').write('1900000000 { 1.50 2.00 2.00 }\n')),
+                               ('failed', 'not as it was sealed')),
+    'a log that nobody sealed': (lambda e: (e / SET / '1/hostload.log.seal').unlink(), ('failed', 'not sealed')),
+    'a set that was interrupted, and another': (all_of(again(SET), broke_off(SET)), None, 'no sample for 400 s'),
+    'an interrupted set that nobody ran again': (broke_off(SET), ('missing', 'every attempt is void')),
+    'a log on a busy host, cut short': (all_of(again(SET), relog(SET, **BUSY), lines(SET, lambda x: x[:-9])), ('failed', 'the log ends ')),
+    'a busy log of a set begun on a host that was not quiet': (all_of(again(SET), relog(SET, **BUSY), lines(
+        SET, lambda x: x[:40] + [x[40].replace('{ 1.50', '{ 3.00')] + x[41:])), ('failed', 'under 3.0 for ten minutes')),
+    'an attempt 0': (lambda e: shutil.copytree(e / SET / '1', e / SET / '0'), ('failed', '0 is no attempt')),
+    'an attempt 01': (lambda e: shutil.copytree(e / SET / '1', e / SET / '01'), ('failed', '01 is no attempt')),
+    'a set laid aside': (lambda e: shutil.copytree(e / SET / '1', e / SET / 'old'), ('failed', 'old is no attempt')),
+    'a start that never came to a set': (lambda e: write(e / SET / 'not-started-1800000000/hostload.log', 'x'), None),
+    'a set called a start that never came to one': (lambda e: shutil.copytree(e / SET / '1', e / SET / 'not-started-1800000000'), ('failed', 'has a set in it')),
     # A busy host may slow zl4. It may not make it wrong.
     'late work in a void set': (all_of(again(SET), relog(SET, **BUSY), red('udp_admission_pressure', 'churn_block_actual', *SHARES)), None,
                                 'udp_admission_pressure: churn_block_actual: the established UDP flow keeps its share'),
-    'a setup missed in a void set': (all_of(again(SET), relog(SET, **BUSY), red('aux_startup', 'signals_wait_fault', 'probe_untouched')), None,
-                                     'aux_startup: signals_wait_fault: probe_untouched'),
+    'a setup missed in a void set': (all_of(again(SET), relog(SET, **BUSY), red('aux_startup', 'signal_staged', 'signalled_while_staged')), None,
+                                     'aux_startup: signal_staged: signalled_while_staged'),
+    # The same review, 6, 8 and 9.
+    'a wrong payload before the pressure of a void set': (all_of(again(SET), relog(SET, **BUSY), red(
+        'udp_reply_identity', 'udp_reply_identity', 'precondition pressure bound.pressure session-0-opened')), ('failed', 'session-0-opened')),
+    'a wrong UDP echo before the stop, in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'control_retirement', lambda rows: [
+        {k: v for k, v in r.items() if k not in ('ok', 'checks')} | dict(verdict='error', driver_rc=1, echo_ok=False, precondition='echo through proxy failed')
+        if r['id'] == 'traffic#0' else r for r in rows])), ('failed', 'traffic#0: no account: echo through proxy failed')),
+    'a reason to give up that nobody listed, in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'udp_accounting', pwt.first(
+        verdict='error', driver_rc=1, checks=None, error='Precondition: wrong filler backend'))), ('failed', 'wrong filler backend')),
+    'a driver that missed its moment, in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'control_retirement', lambda rows: [
+        {k: v for k, v in r.items() if k not in ('ok', 'checks')} | dict(verdict='error', driver_rc=1, precondition='setup overran the phase by 0.021 s')
+        if r['id'] == 'held#0' else r for r in rows])), None, 'held#0: no account: setup overran the phase by 0.021 s'),
+    'a relay cut beside a late one, in a void set': (all_of(again(SET), relog(SET, **BUSY), red(
+        'udp_admission_pressure', 'churn_block_actual', *SHARES, error="ConnectionResetError(104, 'Connection reset by peer')")), ('failed', 'ConnectionResetError')),
+    'a request twice on its way up, in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), both_ways('zl4', 'up')),
+                                                            ('failed', 'W2-o1-zl4.0: quiet-udp up: 1 dup')),
     'a lost echo and a refusal uncounted in a void set': (all_of(again(SET), relog(SET, **BUSY), red('udp_admission_pressure', 'churn_block_actual', *SHARES, *TODAY)),
                                                           ('failed', 'churn_block_actual: ' + TODAY[1]), 'churn_block_actual: ' + SHARES[1]),
     'a check that nobody called one of time, in a void set': (all_of(again(SET), relog(SET, **BUSY), red('credit', 'credit-stop', 'a new check')),
@@ -542,6 +606,86 @@ CASES = {
 }
 
 
+# #167's review of 2026-12-23, 6: checks that could fail for more than time, which the list of time checks had. Each is now either off
+# that list, or beside a check of its own for the rest, which is not on it: suite, a case, the check, that other check.
+MORE_THAN_TIME = [ln.split('|') for ln in '''
+endpoint_claim|*|precondition_ready|
+cell_wire|*|bounded_start|
+aux_startup|signals_wait_fault|probe_untouched|
+aux_startup|decision_poll_eintr|decision_poll_injected_and_retried|
+stop_deadline|stop_while_waiting|it is waiting|
+lifecycle_receipts|overflow_pipe|overflowed|
+lifecycle_receipts|upstream_refused|injected_as_planned|
+policy_update|health_delay|health_delay.s1_up_again|
+together|together|health.outage_seen|
+together|together|isolation.shed_in_its_cell|
+health_turns|*|age: every responsive backend's last-result age matches its peer's last probe (+-60 ms)|
+control_capacity|saturate-AB-small-funded|saturated: both fresh passes, nothing unissued in the window|
+credit|strand-reuse|strand.pool_was_full|
+adapter_moves|*|[peer] A: wrong probe sequence or pressure not between probes|
+negative_policy_faults|vip_spoof|for_the_planted_reason|
+plan_wire|deadline|deadline_window|no_earlier_than_its_deadline
+aux_startup|valid|stop_within_4_5s|stop_status_0
+stats_endpoint|silent_stop|control_stop_within_1s|control_stop_status_0
+stop_deadline|forced_close|both peers see the relay end at drain_timeout, not before|both peers see the end of the relay, and not before drain_timeout
+stop_deadline|worker_stopped|ended at its deadline|not cut before its deadline
+stop_deadline|main_stopped|ended at its deadline|not cut before its deadline
+stop_deadline|foreign_socket|after start_wait and not much later|not before start_wait
+stop_deadline|stop_while_waiting|it ends at once|the stop ends it
+policy_update|client_bounded|client_bounded.queue_full_exit_2_promptly|client_bounded.queue_full_exit_2
+policy_update|health_delay|health_delay.old_check_settled_after_publication|health_delay.s1_marked_down
+policy_update|rollback_late|late_check.settled_after_rollback|late_check.s2_marked_down
+together|together|shutdown.listeners_withdrawn|shutdown.both_listeners_withdrawn
+health_evidence|evidence-ABC|stale: A (still issued) is never stale in the same scrapes|stale: A is called stale exactly when its age is past the bound
+health_evidence|evidence-ABC|stale: C (not issued) is stale past 600 ms and not before, by the age and by C's last receipt|stale: C is called stale exactly when its age is past the bound, and its age is the backend's
+health_evidence|sendres-AB|stale: B (not issued) is stale past 600 ms and not before|stale: B is called stale exactly when its age is past the bound, and its age is the backend's
+health_evidence|sendres-AB|stale: the log says A went stale once, just past the bound|stale: the log says A went stale once, and past the bound
+health_turns|*|turns: every responsive backend past position 256 probed at least twice|turns: every responsive backend is probed, the quiet listener's too (peer witness)
+health_turns|*|metrics: the busy listener reports its longest turn wait, within the bound|metrics: both listeners report their longest turn wait
+health_turns|*|rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)|rotation: every backend is probed during scarcity (its own witness)
+control_capacity|saturate-AB-small-funded|saturated: each peer accepted at least 6 checks in 2 s (peer witness)|saturated: each peer is checked (peer witness)
+control_capacity|saturate-AB-small-funded|outage: A kept its checks during it (peer witness)|outage: A is checked during it (peer witness)
+control_capacity|saturate-AB-small-funded|outage: B DOWN within fall x interval + timeout + slack, a fresh fail|outage: B is DOWN by a fresh fail
+control_capacity|saturate-AB-small-funded|recovery: B UP after 2 answered checks under the pressure (peer witness)|recovery: B is UP by 2 answered checks, no fewer (peer witness)
+control_capacity|shortfall-AB-small-funded|partial: both peers received checks through the one slot (peer witness)|partial: each peer is checked through the one slot (peer witness)
+control_ownership|mixed-FU|62101 at least 7, no gap over 240ms|each funded peer is checked under the pressure
+control_ownership|stats-emfile|queued scrape answered within 1 s of release|queued scrape answered
+udp_admission_pressure|held_actual|the first new flow opens within the bound once ports return|a new flow opens once ports return
+udp_admission_pressure|held_actual|the returned ports are used, and used again|every flow opened on a returned port reached the backend
+udp_admission_pressure|churn_actual|admission goes on while ports return|some flow opens at every rate while ports return
+udp_admission_pressure|tcp_held_actual|connections reach the backend again once ports return|a connection reaches the backend once ports return
+udp_admission_pressure|workers2_actual|no established flow is left behind|every established flow goes on
+udp_port_reuse|restart|the successor serves new clients at once|the successor serves every new client, each its own reply once
+udp_port_reuse|beside|the other run serves new clients at once|the other run serves every new client, each its own reply once
+udp_local_refusals|udp_local_refusals|active checks kept reaching both backends|active checks reach both backends
+cell_budget|isolate1-on|quiet_whole_before_relief|quiet_whole_in_the_end
+cell_budget|isolate1-on|tcp_done_before_relief|tcp_exact_in_the_end
+credit|strand-refuse_long|strand.connections_served_within_bound|strand.connections_all_served
+credit|outlast|outlast.idle_tcp_ends_on_time|outlast.idle_tcp_ends_no_earlier
+credit|outlast|outlast.idle_udp_ends_on_time|outlast.idle_udp_ends_no_earlier
+credit|outlast|outlast.waiters_idle_out_on_time_afterwards|outlast.waiters_idle_out_no_earlier
+credit|stuck|stuck.ends_on_time|stuck.ends_no_earlier
+cell_sustain|constrained-one|precondition.cell_at_its_cap|cell_within_its_cap
+adapter_recovery|move-AB-small-1-probe|probes.go_on|probes.none_stops'''.strip().splitlines()]
+
+
+def why_of(suite, rx):
+    return next(why for s, why, r in pw.of_time() if s == suite and r is rx)
+
+
+def more_than_time():
+    """(what is wrong with the list of time checks for each of MORE_THAN_TIME)"""
+    listed = pw.required_checks()
+    for suite, case, check, other in MORE_THAN_TIME:
+        names = [n for (s, c), entries in listed.items() if s == suite and case in (c, '*') for _, checks in entries for n in checks]
+        if check not in names:
+            yield f'{suite}: {case} has no {check}'
+        elif not other and pw.about_time(suite, check):
+            yield f'{suite}: {check} is called a check of time'
+        elif other and (other not in names or pw.about_time(suite, other)):
+            yield f'{suite}: {case}: beside {check} there is no check of its own for the rest: {other}'
+
+
 def matched_cost_cases(tmp):
     """#184's own verifier and synthetic lanes, whose manifests lie in a repository of their own: (name, ok, detail)."""
     sys.path.insert(0, str(q.ROOT / 'test/wire'))
@@ -549,14 +693,17 @@ def matched_cost_cases(tmp):
     fixture, was, START = lanes.V4Checks(), q.MATCHED, lanes.START
     fixture.setUp()
     for kernel in q.ARM_KERNELS:
-        for name, broken in (('whole', ()), ('no-d', ('D',)), ('no-dd', ('D', 'Dd')), ('late-d', ('D',)), ('wrong-d', ('D',))):
+        for name, broken in (('whole', ()), ('no-d', ('D',)), ('no-dd', ('D', 'Dd')), ('late-d', ('D',)), ('wrong-d', ('D',)),
+                             ('lost-d', ('D',)), ('hung-p1', ('P1',))):
             run = fixture.lane(f'{kernel}-{name}', *lanes.LANES[kernel])
             rows = fixture.rows(run)
             for r in rows:
                 if r['arm'] in broken:
-                    gate = {'late-d': 'useful', 'wrong-d': 'integrity'}.get(name)
+                    gate = {'late-d': 'useful', 'wrong-d': 'integrity', 'lost-d': 'recovery'}.get(name)
                     r.update(dict(gate_failures=[gate], violations=[f'{gate}: seen']) if gate else
-                             dict(exit={'p0': 1}, gate_failures=['exit'], violations=["proxy exit {'p0': 1}"]))
+                             dict(exit={'p0': 'killed' if name == 'hung-p1' else 1}, gate_failures=['exit'], violations=["proxy exit {'p0': 1}"]))
+                    if name == 'lost-d':
+                        r['recovery'] = dict(offered=12, useful=11, late=0, absent=1)
             fixture.write(run, rows)
             at = lambda t: time.strftime('%T', time.gmtime(t))
             write(run / 'blocks.log', ''.join(f'{at(START + 66 * i + 66)} {r["label"]} rc=0\n' for i, r in enumerate(rows)) + f'lane complete {at(START + 66 * len(rows))}\n')
@@ -572,7 +719,7 @@ def matched_cost_cases(tmp):
             fixture.commit(lanes.manifest(*lanes.LANES[kernel]), f'{root.name}/manifest-{asked}.txt')
             for n, (what, load) in enumerate([(first, BUSY['busy'])] * bool(first) + [(name, busy)], 1):
                 d = root / f'matched-cost/{asked}/{n}'
-                write(d / 'hostload.log', load_log(START, START + 66 * 40, busy=load))
+                keep_log(d / 'hostload.log', load_log(START, START + 66 * 40, busy=load))
                 shutil.copy(tmp / f'{kernel}-{what}.tar.gz', d / 'lane.tar.gz')
         v = q.Verdict()
         q.matched_cost(v, root, lanes.REV)
@@ -597,6 +744,10 @@ def matched_cost_cases(tmp):
     yield "a void lane whose D delivered wrongly", states(v) == ['void', 'failed', 'present'] * 2 and 'D-b1: integrity' in v.pieces[1][3][0], v.pieces
     v = judged((floor, newer), first='no-d')
     yield "a void lane whose zl4 ended with a failure", states(v) == ['void', 'failed', 'present'] * 2 and 'D-b1: exit' in v.pieces[1][3][0], v.pieces
+    v = judged((floor, newer), first='lost-d')
+    yield 'a void lane whose D lost a message after the relief', states(v) == ['void', 'failed', 'present'] * 2 and 'D-b1: recovery: 1 absent' in v.pieces[1][3][0], v.pieces
+    v = judged((floor, newer), first='hung-p1')
+    yield 'a void lane with a zl4 that had to be killed', states(v) == ['void', 'failed', 'present'] * 2 and "P1-b1: exit {'p0': 'killed'}" in v.pieces[1][3][0], v.pieces
     q.MATCHED = was
     fixture.doCleanups()
 
@@ -652,6 +803,10 @@ def main():
         v, _ = q.verdict(COMMIT, whole)
         lost = {p[1] for p in v.pieces if p[2] == 'missing' and 'no such suite in this tree' in p[3]}
         say(f'every suite not merged yet is missing: {", ".join(ABSENT) or "none"}', lost == set(ABSENT) and not v.go, sorted(lost))
+    bad = list(more_than_time())
+    say('no check that could fail for more than time is excused for it', not bad, '\n     '.join(bad))
+    bad = [f'{s}: {rx.pattern}' for s, _, rx in pw.of_time() if '.*' in rx.pattern.replace('\\.', '') and why_of(s, rx) != 'gave up' or s == '*']
+    say('every check of the list of time checks is there by its own name', not bad, bad)
     text = (q.ROOT / q.CONTRACT).read_text()
     lost = [n for n in dict.fromkeys(q.PRODUCT + sum(q.LAB.values(), [])) if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
     say('the contract names every suite required', not lost, lost)
