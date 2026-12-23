@@ -1690,16 +1690,18 @@ fn waitsPastIdle(r: *Relay, waiting: Waiting) !void {
 
 // #185. As for TCP: the tick's completion can be ahead of the datagram's.
 test "a UDP session does not idle out while a datagram of either peer is behind the tick in the completions" {
-    inline for (.{ .{ Waiting.request, 8 }, .{ Waiting.request, 1 }, .{ Waiting.reply, 8 }, .{ Waiting.reply, 1 } }) |c| {
-        try Relay.inChild(200, struct {
+    // Of the 40 other datagrams the kernel hands over 33, and the rest when it
+    // is next entered.
+    inline for (.{ .{ Waiting.request, 8, 0 }, .{ Waiting.request, 1, 0 }, .{ Waiting.reply, 8, 0 }, .{ Waiting.reply, 1, 0 }, .{ Waiting.request, 256, 40 } }) |c| {
+        try Relay.inChildWith(200, @import("kernel.zig").ring_flags, struct {
             fn scenario(r: *Relay) !void {
-                try datagramBehindTick(r, c[0], c[1]);
+                try datagramBehindTick(r, c[0], c[1], c[2]);
             }
         }.scenario);
     }
 }
 
-fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize) !void {
+fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize, ahead: u32) !void {
     const w = &r.w;
     const peer = try r.open();
     sys.sleepMs(300);
@@ -1707,13 +1709,18 @@ fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize) !void 
     tick.prep_nop();
     tick.user_data = (UD{ .op = .tick }).pack();
     _ = try w.ring.submit();
+    const other = try sys.makeUpstreamSocket(sys.Addr.AF_INET, false, .{});
+    defer sys.closeFd(other);
+    try sys.connectDatagram(other, r.lc.addr);
+    for (0..ahead) |_| try std.testing.expectEqual(@as(usize, 5), linux.write(other, "other", 5));
     if (waiting == .request) {
         try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "waiting", 7));
     } else try r.answer(&peer, "waiting");
     var cqes: [batch]linux.io_uring_cqe = undefined;
     w.dispatchReady(&cqes);
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 1) + @intFromBool(ahead > 0), w.sessions.live);
     try std.testing.expectEqual(@as(u64, 0), r.stats.timeouts.get());
+    if (ahead > 0) return;
     _ = try r.run(50);
     var into: [64]u8 = undefined;
     if (waiting == .reply) {

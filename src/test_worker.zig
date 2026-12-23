@@ -195,9 +195,14 @@ pub const TestWorker = struct {
     /// would: written into the next provided buffer, which the completion
     /// names. `more` keeps the receive armed. Returns the buffer.
     pub fn arrive(self: *TestWorker, user_data: u64, payload: []const u8, more: bool) u16 {
+        return self.arriveWith(user_data, payload, more, 0);
+    }
+
+    /// The same, and the completion says `also` too.
+    pub fn arriveWith(self: *TestWorker, user_data: u64, payload: []const u8, more: bool, also: u32) u16 {
         const bid = self.nextFill();
         @memcpy(self.w.br.data(bid)[0..payload.len], payload);
-        var flags: u32 = linux.IORING_CQE_F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT);
+        var flags: u32 = also | linux.IORING_CQE_F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT);
         if (more) flags |= linux.IORING_CQE_F_MORE;
         self.complete(user_data, @intCast(payload.len), flags);
         return bid;

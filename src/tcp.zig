@@ -1828,6 +1828,42 @@ test "relay: a relay whose send fails, or whose bytes came without a buffer, res
     };
 }
 
+/// `client` connects to a peer, which resets it.
+fn resetByPeer(client: sys.fd_t) !void {
+    const l = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(l);
+    try sys.bind(l, try sys.Addr.parse("127.0.0.1:0"));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(l, 1)));
+    var ss: std.posix.sockaddr.storage = undefined;
+    const len = (try sys.localAddr(l)).toSockaddr(&ss);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&ss), len)));
+    const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    sys.resetOnClose(@intCast(rc));
+    sys.closeFd(@intCast(rc));
+}
+
+// io_uring runs a multishot receive again after every 33rd completion that
+// says more is waiting. A reset that came before that run is not reported if
+// the run finds the socket's last bytes: the relay stood, its other peer
+// waiting for what would never come.
+test "relay: a reset the kernel keeps to itself behind the last bytes of a long run ends the relay" {
+    for ([_]struct { u32, bool, State }{ .{ 33, true, .closing }, .{ 32, true, .active }, .{ 33, false, .active }, .{ 50, true, .closing }, .{ 0, true, .active } }) |c| {
+        const run, const reset, const then = c;
+        var t: TestWorker = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        const r = try openRelay(&t);
+        if (reset) try resetByPeer(r.client);
+        for (0..run) |_| _ = t.arriveWith(r.recv(0), "more", true, linux.IORING_CQE_F_SOCK_NONEMPTY);
+        try std.testing.expectEqual(State.active, r.state(&t));
+        _ = t.arrive(r.recv(0), "last", true);
+        try std.testing.expectEqual(then, r.state(&t));
+        try std.testing.expectEqual(@as(u64, @intFromBool(then == .closing)), t.shared.stats[0].peer_resets.get());
+        try expectResetOnClose(r, then == .closing);
+    }
+}
+
 test "relay: a relay whose PROXY header cannot be written resets both sockets" {
     var t: TestWorker = undefined;
     try t.init(.{ .proxy_protocol = .v1 });

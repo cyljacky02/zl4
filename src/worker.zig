@@ -5858,10 +5858,11 @@ fn postTick(w: *Worker, after: u32) !void {
 
 // #185. The worker was held up. The tick was due first, so its completion is
 // ahead of what a peer sent before the deadline, in the same batch, in a later
-// one, or in one that the queue had no room for.
+// one, or in one that the queue had no room for. On the ring zl4 uses, the
+// kernel does not even post it before it is entered again.
 test "idle_timeout is judged after the bytes that have arrived, whichever batch brings them" {
     inline for (.{ .{ 0, 8 }, .{ 0, 1 }, .{ 5, 2 }, .{ 60, 64 } }) |c| {
-        try Fixture.inChild(.{}, struct {
+        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
             fn scenario(fx: *Fixture) !void {
                 try bytesBehindTick(fx, c[0], c[1]);
             }
@@ -5898,7 +5899,7 @@ fn bytesBehindTick(fx: *Fixture, between: u32, comptime batch: usize) !void {
 // Nothing of the relay's is behind the tick, only more completions than a lap
 // can be asked to look through first.
 test "a flood of completions does not put idle_timeout off" {
-    try Fixture.inChild(.{}, floodBehindTick);
+    try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, floodBehindTick);
 }
 
 fn floodBehindTick(fx: *Fixture) !void {
@@ -5933,7 +5934,7 @@ const AtDeadline = enum {
 // must not pass for the whole. With nothing left to pass on it ends normally.
 test "the drain deadline resets a relay that has bytes to pass on, but no peer that has had its whole stream" {
     inline for (comptime std.enums.values(AtDeadline)) |has| {
-        try Fixture.inChild(.{}, struct {
+        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
             fn scenario(fx: *Fixture) !void {
                 try endsAtDeadline(fx, has);
             }
