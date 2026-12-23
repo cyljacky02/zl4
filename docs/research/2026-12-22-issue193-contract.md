@@ -99,7 +99,9 @@ A **set** is what runs as one: `product`, `timed` or `adapter` on one kernel,
 
 A set that is interrupted, because its host slept or its script was stopped,
 leaves a log that stops with it. When the next attempt begins, that log gets one
-more sample. The gap then shows, and the set is void like any other.
+more sample. The gap then shows, and the set is void like any other. What ends before
+the set's first command in its guest, because a copy failed or a lock was not
+free, is no set: it has no rows, and it is kept outside the places.
 
 **A void set hides nothing.** The verdict prints each of its red rows by name.
 A busy host may slow zl4; it may not make it wrong. So a red check that is not
