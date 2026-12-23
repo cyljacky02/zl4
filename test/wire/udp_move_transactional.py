@@ -216,6 +216,16 @@ def stable_sockets(pid):
     raise Precondition('proxy sockets never settled')
 
 
+def lowest_lasting_fd(pid):
+    """The lowest descriptor that nothing holds for good: a health check's
+    brief socket is there at some of fifty looks over 0.1 s, not at all."""
+    low = lowest_free_fd(pid)
+    for _ in range(50):
+        time.sleep(.002)
+        low = min(low, lowest_free_fd(pid))
+    return low
+
+
 def lowest_free_fd(pid):
     used = {int(fd) for fd in os.listdir(f'/proc/{pid}/fd')}
     n = 0
@@ -660,8 +670,7 @@ listen udp {listener}:{VIP[1]} {{
         limit = resource.prlimit(p.pid, resource.RLIMIT_NOFILE)
 
         def lower():
-            # The minimum over samples skips a health check's brief socket.
-            free = min(lowest_free_fd(p.pid) for _ in range(50))
+            free = lowest_lasting_fd(p.pid)
             resource.prlimit(p.pid, resource.RLIMIT_NOFILE, (free, limit[1]))
             # Pressure precondition, independent of zl4's counters.
             require(lowest_free_fd(p.pid) >= free, 'proxy at its descriptor limit')

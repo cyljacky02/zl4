@@ -1026,6 +1026,8 @@ def case_signals_wait_fault(root):
             obs['during'] = dict(sup.counts)
             obs['log_during'] = [ln for ln in px.text().splitlines() if 'signalfd' in ln][-3:]
             sup.fault = False
+            time.sleep(0.01)  # one more may have failed since the count
+            obs['during']['faulted'] = sup.counts['faulted']
             time.sleep(0.6)
             obs['after'] = dict(sup.counts)
         t = time.monotonic()

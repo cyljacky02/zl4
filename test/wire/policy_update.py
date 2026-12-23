@@ -2930,7 +2930,7 @@ class Together:
             if self.fault == 'worked_twice' and i == 0:
                 f = self.client()
                 f.sendto(payload, (H, M2))
-                time.sleep(0.05)
+                until(lambda: any(d == payload for _, d in self.r.peers['m2'].receipts), 1)
             seen[-1] = [seen[-1], [sum(d == payload for _, d in self.r.peers[m].receipts) for m in ('m1', 'm2')]]
         m1 = metrics()
         moves = {k: m1.get(k, 0) - m0.get(k, 0) for k in ('zl4_udp_moves_attempted', 'zl4_udp_moves_deferred', 'zl4_udp_sessions_moved')}
@@ -2948,7 +2948,7 @@ class Together:
         # A worker that found no port may refuse a little longer without
         # asking again, and which worker a flow meets is the kernel's choice:
         # new flows for all of the bound, then until eight in a row serve.
-        m0, t0, since, row, tries, lost = metrics(), time.monotonic(), None, 0, 0, 0
+        m0, t0, since, row, tries, lost = metrics(), time.monotonic(), None, 0, 0, []
         while (row < 8 or time.monotonic() - t0 < RECOVER_S) and time.monotonic() - t0 < 5:
             tries, at = tries + 1, round(time.monotonic() - t0, 3)
             s = self.client()
@@ -2956,8 +2956,12 @@ class Together:
             if LEDGER.udp_recv(s, 0.1):
                 row, since = row + 1, at if since is None else since
             else:
-                row, since, lost = 0, None, lost + 1
+                row, since = 0, None
+                lost.append(s)
             time.sleep(0.03)
+        # An answer that took longer than the 0.1 s is late, not lost.
+        time.sleep(0.3 if lost else 0)
+        lost = sum(LEDGER.udp_recv(s, 0.001) is None for s in lost)
         why = changed('zl4_udp_flows_refused', m0, metrics())
         self.check('admission.recovered', row >= 8 and sum(why.values()) == lost, seen=why, count=lost, tries=tries)
         self.bound('admission.recovered_in_time', since, since <= RECOVER_S)

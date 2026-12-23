@@ -118,6 +118,16 @@ class HealthListener(threading.Thread):
             c.close()
 
 
+def lowest_lasting_fd(pid):
+    """The lowest descriptor that nothing holds for good: a health check's
+    brief socket is there at some of fifty looks over 0.1 s, not at all."""
+    low = lowest_free_fd(pid)
+    for _ in range(50):
+        time.sleep(.002)
+        low = min(low, lowest_free_fd(pid))
+    return low
+
+
 def lowest_free_fd(pid):
     used = {int(fd) for fd in os.listdir(f'/proc/{pid}/fd')}
     n = 0
@@ -293,9 +303,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
                 # descriptors: socket() for a new flow fails with EMFILE.
                 before = settled()
                 log_before = log.read_text().count('\n')
-                # A health probe's socket is open for a moment: not one of
-                # the descriptors in use.
-                free = min(lowest_free_fd(proc.pid) for _ in range(50))
+                free = lowest_lasting_fd(proc.pid)
                 resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (free, limit[1]))
                 result['descriptors_soft_limit'] = free
                 # Pressure precondition, independent of zl4's counters: the

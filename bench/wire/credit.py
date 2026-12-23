@@ -411,8 +411,17 @@ def press(dev, sock, dsts, target):
     global sent
     if dev:
         cmd(f'tc qdisc add dev {dev} root tbf rate 1kbit burst 1540 limit 262144')
-    for _ in range(8):
+    for turn in range(8):
         pending = metrics()['bufs_held']
+        # What the last turn sent may still be coming in: no more for it.
+        for _ in range(10 if turn else 0):
+            if pending == target:
+                break
+            was = pending
+            time.sleep(.03)
+            pending = metrics()['bufs_held']
+            if pending == was:
+                break
         if pending == target:
             break
         if not 0 <= pending < target:

@@ -243,7 +243,12 @@ def delayed(client, server):
         server.sendto(bytes([i]) * 1200, peer)
     # Two reads before significant credit returns. Refuse a run where the
     # intended pressure didn't happen, even if the final totals are right.
-    time.sleep(.03)
+    # All sixteen are taken in at once, but not at this instant.
+    end = time.monotonic() + .3
+    while True:
+        time.sleep(.03)
+        if scrape()['udp_packets_down'] == 16 or time.monotonic() > end:
+            break
     ROW['during'] = [scrape(), scrape()]
     for sample in ROW['during']:
         require(sample['bufs_held'] >= 8, 'delayed completion precondition')

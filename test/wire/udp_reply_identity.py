@@ -898,8 +898,14 @@ def pressure_case(g, args, lab, workdir, uid, gid, name, shaped):
         # A proxy that gives several destinations one session is judged by
         # where its replies come from, not excused here.
         g.info(case, 'upstreams', destinations=flows, upstreams=len(set(peers)))
-        time.sleep(0.03)
-        before = proxy.metrics()
+        # The last request's send may not have completed yet.
+        end = time.monotonic() + 1
+        while True:
+            time.sleep(0.03)
+            before = proxy.metrics()
+            idle = before.get('bufs_held') == 0 and before.get('udp_sessions_active') == len(set(peers))
+            if idle or time.monotonic() > end:
+                break
         if not g.pre(case, 'idle-before-burst', before.get('bufs_held') == 0 and
                      before.get('udp_sessions_active') == len(set(peers)), metrics=before):
             return

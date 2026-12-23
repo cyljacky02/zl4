@@ -298,7 +298,7 @@ def stranger_case(a, row, check):
         opened += d == b'q%d' % asked
         back.sendto(b'r' + d, up)
         due.add(f'r{d.decode()}')
-        # A port is out for a second, the flow's own 20 ms included.
+        # A port is out for a second, the flow's own idle time included.
         time.sleep(1.2 / STRANGER_PORTS)
         for g in drain(c, 0):
             strays += g == 'stray'
@@ -350,7 +350,9 @@ def run(a, row, check):
     strace = {'connected': ('connect', 'delay_exit')}.get(a.case, ('io_uring_enter', 'delay_enter')) if a.case in STRAYS else None
     with tempfile.TemporaryDirectory(prefix='zl4-early-') as td:
         cfg, log = Path(td) / 'c', Path(td) / 'log'
-        idle = {'stranger': '20ms', 'at_once': '100ms'}.get(a.case, '0')
+        # Long enough that a reply held up on a busy guest finds its flow. A
+        # port rests from the last datagram, so it costs none.
+        idle = {'stranger': '200ms', 'at_once': '300ms'}.get(a.case, '0')
         reuse = 'udp_reuse_after 1s\n' if a.case in ('stranger', 'at_once') else ''
         cfg.write_text(f'''workers {2 if a.case == 'at_once' else 1}
 affinity off

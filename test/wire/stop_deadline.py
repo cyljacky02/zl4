@@ -705,6 +705,11 @@ def with_health(r, workers, timeout_ms, silent_metrics=False, **kw):
     syn = [f for f in map(str.split, Path('/proc/net/tcp').read_text().splitlines()[1:])
            if f[2].endswith(f':{B_SILENT:04X}') and f[3] == '02' and int(f[1].rsplit(':', 1)[1], 16) not in mine]
     r.seen['probe_unanswered_at_stop'] = len(syn) > 0
+    # Right after a probe has come: the peers' thread dates one when it accepts
+    # it, and one sent just before the stop could be dated after it.
+    seen, end = len(r.peers.probes), time.monotonic() + 1
+    while len(r.peers.probes) == seen and time.monotonic() < end:
+        time.sleep(0.0005)
     r.term(z)
     ack = withdrawn(r, z, workers)
     r.ended(z, 'clean')
@@ -766,6 +771,10 @@ def mixed_flows(r):
     session cut off by the stop, new work refused."""
     r.config(drain=1500, stop=None)
     z = r.serving()
+    # The first replies' own relays have ended: the log counts those it drains.
+    end = time.monotonic() + 2
+    while scrape()['zl4_conns_live'] and time.monotonic() < end:
+        time.sleep(0.005)
     (c1, s1), (c2, s2) = r.relay(), r.relay()
     uc, upstream = r.session()
     r.term(z)

@@ -219,13 +219,32 @@ failed row is explained and repaired, and then the candidate is a new one:
 nothing is retried until it passes. Every attempt is kept.
 
 A setup is not an attempt. Some cases need what chance decides, as how the
-kernel spreads flows over two workers, or a worker that is not in its tick at
-one instant. Seven such setups of their drivers are looked at or made again,
-a bounded number of times, before anything is judged: in `held_borrow`,
-`heard-cut`, `simul:*`, `isolate2-w2-off`, `stranger`, `together` and
-`udp_local_refusals`. Where a setup is made again the row says how often
-(`tries`, `asked`). A setup that is never reached is a red row, and what a
-case judges is judged once.
+kernel spreads flows over two workers, or meet something that is there only for
+a moment: a health check's own socket, a worker in its tick, a relay that has
+not quite ended. Such a setup is looked at or made again, a bounded number of
+times, before anything is judged:
+
+- `held_borrow`, `heard-cut`: a worker that waits in its ring;
+- `simul:*`, `isolate2-w2-off`, `stranger`, `together`: a draw;
+- `saturate-*` of `control_capacity`: flows until one is refused and the
+  descriptor table stays full, not until it is full at one look, when one of
+  the descriptors can be a check's; and there and in `shortfall-*` the ports
+  zl4 holds, which a check that is ending can hide;
+- `udp_local_refusals`, `accept_retry`, and the moves without a descriptor: the
+  descriptors that stay, over 0.1 s;
+- `cutoff`, `scarce` and `stop` of `health_turns`, `signals_wait_fault`,
+  `mixed_flows` and the stops with health checks: what is under way when the
+  case acts;
+- `udp_source_exhaustion`: sockets that stay, not a check's;
+- `udp_reply_identity` under pressure, `delayed` of `udp_accounting`, the
+  pressure of `credit`, `mixed-bytes-on`, `cell_wire`'s receipts and
+  `plan_wire`'s deadlines: that zl4 has taken in what was sent, or serves,
+  where a fixed time stood for it.
+
+`stranger` and `at_once` give their flows a longer idle time, so that a reply
+held up on a busy guest is not one that zl4 lost. Where a setup is made again
+the row says how often (`tries`, `asked`, `offered`). A setup that is never
+reached is a red row, and what a case judges is judged once.
 
 `GO` is a recommendation about #167's acceptance. It is not a release, a merge
 or a deployment.

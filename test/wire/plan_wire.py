@@ -362,6 +362,12 @@ class Proxy:
     def text(self):
         return self.log.read_text()
 
+    def serving(self, limit=5):
+        """Waits for the serving line, `limit` seconds at most."""
+        end = time.monotonic() + limit
+        while '] serving:' not in self.text() and self.p.poll() is None and time.monotonic() < end:
+            time.sleep(0.01)
+
 
 def runner_audit():
     """(summary, problem or None) over every launch of this driver. A proxy
@@ -629,7 +635,7 @@ def run_deadline(exe, root, default):
     px = Proxy(exe, root, conf(listeners, 'workers 1\naffinity off\n'))
     t_rc, _ = px.check()
     px.launch()
-    time.sleep(0.3)
+    px.serving()
     results = [exchange('tcp', L4, P, f'dl-{k}', timeout=5) for k in range(4)]
     rc = px.stop()
     s_sock.close()

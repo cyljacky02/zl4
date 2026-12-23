@@ -799,9 +799,11 @@ with tempfile.TemporaryDirectory() as root:
                     msg = bytes([size % 251]) * size
                     old = scrape()
                     client[n][f].send(msg)
-                    ready = select.select([backend[n]], [], [], .1)[0]
+                    ready = select.select([backend[n]], [], [], 1 if size <= room else .1)[0]
                     observed = backend[n].recvfrom(65536) if ready else None
-                    now = scrape()
+                    now, end = scrape(), time.monotonic() + 1
+                    while size > room and now['zl4_cell_shed'] == old['zl4_cell_shed'] and time.monotonic() < end:
+                        now = scrape()    # refused, but not yet counted
                     delta = (val(now, 'zl4_cell_shed', cell='bulk', scope=scope, kind='bytes') -
                              val(old, 'zl4_cell_shed', cell='bulk', scope=scope, kind='bytes'))
                     row['probes'].append(dict(scope=scope, sent=size, got=len(observed[0]) if observed else None,

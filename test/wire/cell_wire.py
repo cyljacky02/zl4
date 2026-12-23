@@ -476,7 +476,7 @@ def run_receipts_slots(exe, root):
                block('tcp', f'{L4}:{P}', [a]))
     t_rc, t_out = px.check()
     px.launch()
-    time.sleep(0.3)
+    px.serving()
     served, clients, failure = hold_until_refused(P, 'slot', 80)
     rc = px.stop()
     for c in clients:
@@ -511,7 +511,7 @@ def run_receipts_nofile(exe, root):
                block('tcp', f'{L4}:{P}', [a]), nofile=128)
     t_rc, t_out = px.check()
     px.launch()
-    time.sleep(0.3)
+    px.serving()
     limits = ''
     if px.pid:
         try:
@@ -544,7 +544,7 @@ def run_receipts_blind(exe, root):
     """Deny directory reads in the proxy alone. The observer can still count fds."""
     px = Proxy(exe, root, BASE + one('tcp'), nofile=128, deny_fd_count=True)
     px.launch()
-    time.sleep(0.3)
+    px.serving()
     observed = len(os.listdir(f'/proc/{px.pid}/fd'))
     rc = px.stop()
     acq, line = fields(px.text(), 'resources acquired:')
@@ -590,7 +590,7 @@ def run_receipts_ports(exe, root):
                block('udp', f'{L4}:{P}', [a]))
     t_rc, t_out = px.check()
     px.launch()
-    time.sleep(0.3)
+    px.serving()
     answered, socks = 0, []
     for k in range(48):
         c = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)

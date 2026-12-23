@@ -94,6 +94,13 @@ def socket_inodes(pid):
     return out
 
 
+def lasting_inodes(pid):
+    """Without a health check's own socket, which is there for a moment."""
+    first = socket_inodes(pid)
+    time.sleep(.005)
+    return first & socket_inodes(pid)
+
+
 def scrape():
     with socket.create_connection(STATS, 2) as c:
         c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
@@ -355,7 +362,7 @@ listen tcp {TCP_VIP[0]}:{TCP_VIP[1]} {{
                 seen = backend_receipts(QUIET_MS)
                 at_full = settled()
                 d = delta(at_full, warm)
-                inodes_full = socket_inodes(proc.pid)
+                inodes_full = lasting_inodes(proc.pid)
                 result['full'] = dict(backends=seen, delta=d, sockets=len(inodes_full))
                 check('exhausted: neither backend receives the rejected request', seen == [], seen=seen)
                 check('exhausted: no opened, active or upstream success for it',
@@ -377,7 +384,7 @@ listen tcp {TCP_VIP[0]}:{TCP_VIP[1]} {{
                 seen = backend_receipts(QUIET_MS)
                 at_again = settled()
                 d = delta(at_again, at_full)
-                inodes_again = socket_inodes(proc.pid)
+                inodes_again = lasting_inodes(proc.pid)
                 result['repeated'] = dict(backends=seen, delta=d, sockets=len(inodes_again))
                 check('repeated refusals: nothing reaches a backend', seen == [], seen=seen)
                 check('repeated refusals: each counted once, no claim left',

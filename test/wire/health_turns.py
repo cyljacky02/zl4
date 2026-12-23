@@ -225,6 +225,14 @@ def _peer(s):
         return False
 
 
+def answered(s):
+    """Whether the connect of `s` is answered, within 20 ms."""
+    end = now() + .02
+    while not _peer(s) and now() < end:
+        time.sleep(.001)
+    return _peer(s)
+
+
 def step(t=.002):
     for key, _ in sel.select(t):
         key.data.ready(key.fileobj)
@@ -494,8 +502,12 @@ def scenario_scarce():
     lim = one_free_limit(fds)
     for i, k in enumerate(kinds):
         if k == 'S':
-            peers[i].close()
-            peers[i] = Silent(BASE + i)
+            # A check that comes first takes the filler's place in the queue.
+            for _ in range(5):
+                peers[i].close()
+                peers[i] = Silent(BASE + i)
+                if answered(peers[i].filler):
+                    break
     verify_silent(peers)
     hard = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)[1]
     resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (lim, hard))
@@ -729,17 +741,32 @@ def scenario_cutoff():
     # ends at the deadline. The stop lands in the middle of that last poll.
     # (With a 550 ms timeout eleven ticks can drift the last boundary past
     # the stop; the baseline passed that geometry once in two runs.)
+    # This driver held up for 15 ms misses it: then with another run, five at
+    # most. `latest`: from the last look that saw no probe, so that one seen
+    # late is not taken for a young one.
     p = Silent(BASE)
     verify_silent([p])
-    initial = listen_drops()
-    proc = launch(config([listener_block(BUSY, [BASE], 5000, 100, fall=1)]))
-    wait(lambda: listen_drops() > initial, 3, 'probe pending')
-    t0 = now()
-    run_for(.075)
-    proc.terminate()
-    wait(lambda: 'shutting down' in log(), .2, 'acknowledged stop')
-    ms = round((now() - t0) * 1000)
-    check('stop acknowledged inside the last poll, before the timeout', 70 <= ms < 95, ms)
+    for tries in range(1, 6):
+        initial = listen_drops()
+        proc = launch(config([listener_block(BUSY, [BASE], 5000, 100, fall=1)]))
+        none = [now()]
+
+        def pending():
+            at = now()
+            if listen_drops() > initial:
+                return True
+            none[0] = at
+            return False
+        wait(pending, 3, 'probe pending')
+        t0 = now()
+        run_for(.075)
+        proc.terminate()
+        wait(lambda: 'shutting down' in log(), .2, 'acknowledged stop')
+        ms, latest = round((now() - t0) * 1000), round((now() - none[0]) * 1000)
+        if latest < 95 or tries == 5:
+            break
+        proc.wait(1)
+    check('stop acknowledged inside the last poll, before the timeout', 70 <= ms < 95, {'ms': ms, 'latest': latest, 'tries': tries})
     proc.wait(1)
     check('stop abandons pending check without a DOWN',
           '1 checks in flight closed without a result' in log() and not lines('is DOWN'))
@@ -757,8 +784,8 @@ def scenario_stop():
     verify_silent(peers)
     blocks = {'B': listener_block(BUSY, [p.port for p in peers], 5000, 3000),
               'Q': listener_block(QUIET, [QPORT], 200, 100)}
-    proc = launch(config([blocks[k] for k in LISTENERS]))
     drops0 = listen_drops()
+    proc = launch(config([blocks[k] for k in LISTENERS]))
     t0 = started()
     run_for(1.0)
     drops = listen_drops() - drops0

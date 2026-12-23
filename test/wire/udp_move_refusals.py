@@ -61,7 +61,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import wire_verdict as wv
 from control_retirement import NR_IO_URING_ENTER, Child, Supervisor, launch
-from udp_move_transactional import (FLOW_REASONS, MOVE_REASONS, Precondition, listen_tcp, lowest_free_fd, require,
+from udp_move_transactional import (FLOW_REASONS, MOVE_REASONS, Precondition, listen_tcp, lowest_free_fd, lowest_lasting_fd, require,
                                     rings_for, stable_sockets)
 
 LABEL = 'TEST-ADAPTER-172-movement'
@@ -219,7 +219,7 @@ class Run:
             return {'socket_calls_denied': met}
         if self.case == 'descriptors':
             soft = resource.prlimit(self.pid, resource.RLIMIT_NOFILE)
-            free = min(lowest_free_fd(self.pid) for _ in range(50))
+            free = lowest_lasting_fd(self.pid)
             resource.prlimit(self.pid, resource.RLIMIT_NOFILE, (free, soft[1]))
             try:
                 # Before the attempt: one that evicts first frees a descriptor.

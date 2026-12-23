@@ -375,7 +375,11 @@ def case_accept_retry(root):
         return obs, dict(serves=False)
     obs['before'] = scraped_delta(ax.S, 'accept_retry-before')
     soft, hard = resource.prlimit(px.pid, resource.RLIMIT_NOFILE)
-    nfds = len(list(Path(f'/proc/{px.pid}/fd').iterdir()))
+    # What stays: the last relay's and the scrape's own may still be closing.
+    nfds = len(os.listdir(f'/proc/{px.pid}/fd'))
+    for _ in range(50):
+        time.sleep(0.002)
+        nfds = min(nfds, len(os.listdir(f'/proc/{px.pid}/fd')))
     obs.update(nofile=[soft, hard], open_fds=nfds)
     resource.prlimit(px.pid, resource.RLIMIT_NOFILE, (nfds - 1, hard))
     queued = socket.create_connection((L4, ax.S), timeout=1)
