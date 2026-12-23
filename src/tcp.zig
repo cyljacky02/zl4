@@ -1661,8 +1661,10 @@ fn holdFreeBuffers(t: *TestWorker, bids: *[TestWorker.buffers]u16) !usize {
     return n;
 }
 
-/// The worker's tick `ms` later, as its timeout completes.
+/// The worker's tick `ms` later, as its timeout completes: the kernel has had
+/// what the laps before it queued.
 fn tickAfter(t: *TestWorker, ms: u64) void {
+    @import("test_worker.zig").kernelHas(&t.w);
     t.w.now += ms;
     t.fail((UD{ .op = .tick }).pack(), .TIME, 0);
 }

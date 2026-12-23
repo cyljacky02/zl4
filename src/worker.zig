@@ -3215,6 +3215,12 @@ const Fixture = struct {
         fx.w.dispatch(posted(.{ .op = .tick }, negErrno(.TIME), 0));
     }
 
+    /// The same, once the kernel has had what the laps before it queued.
+    fn laterTick(fx: *Fixture) void {
+        @import("test_worker.zig").kernelHas(&fx.w);
+        fx.tick();
+    }
+
     /// The fixture is child-local and stays heap-resident through scenario
     /// success or error unwinding. Real submissions and forged completions
     /// do not prove quiescence; only process exit reclaims this backing.
@@ -3671,18 +3677,18 @@ fn shedIsNotIdle(fx: *Fixture) !void {
     w.now += 80;
     w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
     w.now += 80;
-    fx.tick();
+    fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 2, client, "more")), F_MORE | F_BUFFER | (2 << shift)));
     w.now += 80;
-    fx.tick();
+    fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
 
     // Silent since: it ends on time.
     w.now += 80;
-    fx.tick();
+    fx.laterTick();
     try std.testing.expectEqual(udp.State.closing, s.state);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
 }
@@ -3731,10 +3737,10 @@ fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
         .late_send => {},
     }
     w.now += 90;
-    fx.tick();
+    fx.laterTick();
     try std.testing.expectEqual(udp.State.open, w.sessions.at(0).state);
     w.now += 90;
-    fx.tick();
+    fx.laterTick();
     try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
     if (last == .late_send) {
@@ -4308,7 +4314,8 @@ fn refusedSendIsNotIdle(fx: *Fixture) !void {
     try fx.ringAccepts();
     w.finishLap();
     try std.testing.expect(queuedFor(w, .{ .op = .tcp_send, .idx = @intCast(ci), .dir = 0, .gen = 9, .aux = 0xFFFF }) != null);
-    // Taken by the ring, they wait for the peer that does not read them.
+    // With the kernel, they wait for the peer that does not read them.
+    _ = try w.waitForCompletions();
     w.now += 150;
     fx.tick();
     try std.testing.expectEqual(tcp.State.closing, c.state);
@@ -4379,6 +4386,7 @@ fn refusedSendStartsTheClock(fx: *Fixture) !void {
     try fx.ringAccepts();
     w.finishLap();
     try std.testing.expectEqual(send_pipeline.Status.busy, c.dirs[0].send.status());
+    _ = try w.waitForCompletions();
     w.now += 60;
     fx.tick();
     try std.testing.expectEqual(tcp.State.active, c.state);

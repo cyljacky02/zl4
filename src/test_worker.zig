@@ -43,6 +43,13 @@ const wrk = @import("worker.zig");
 
 const linux = sys.linux;
 
+/// From here on the kernel has every entry queued so far, as after an enter
+/// that took them all: the worker asks the ring (`Worker.noteUntaken`). Only
+/// for a ring that nothing submits; the entries stay where a test reads them.
+pub fn kernelHas(w: *wrk.Worker) void {
+    @atomicStore(u32, w.ring.sq.head, w.ring.sq.sqe_tail, .release);
+}
+
 pub const TestWorker = struct {
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
