@@ -3918,31 +3918,43 @@ fn guessesByFamily(fx: *Fixture) !void {
     try std.testing.expectEqual(g.at + 4, try g.flow());
 }
 
-test "a guessed port too young for a flow rests like any other, and the flow gets another" {
-    try Fixture.inChild(guessing, youngNeighbourRests);
+test "a port the table knows to be too young is not guessed, so it costs a flow neither a try nor the last resting place" {
+    try Fixture.inChild(guessing, youngNeighbourIsNotGuessed);
 }
 
-fn youngNeighbourRests(fx: *Fixture) !void {
+fn youngNeighbourIsNotGuessed(fx: *Fixture) !void {
     var g = try Guess.init(fx);
     const w = &fx.w;
     const table = try std.heap.page_allocator.create(reuse.Table);
     @memset(std.mem.asBytes(table), 0);
     const in_use = std.math.maxInt(u64);
-    // In use by a run that is gone.
-    table.ports[0][g.at + 1].store(in_use, .monotonic);
-    fx.shared.ports = .{ .after_ms = 60_000, .table = table };
+    // In use over IPv4 by a run that is gone.
+    for ([_]u16{ g.at + 1, g.at + 4 }) |p| table.ports[0][p].store(in_use, .monotonic);
+    // One more port may rest, and then no flow gets one.
+    fx.shared.ports = .{ .after_ms = 60_000, .limit = 1, .table = table };
     try w.ports.init(&fx.shared.ports);
     g.found(0, g.at);
     try g.kernels();
-    try std.testing.expectEqual(@as(u32, 1), w.ports.count());
-    try std.testing.expectEqual(g.at + 1, (try sys.localAddr(w.ports.resting.items[0].fd)).port);
-    // One that is not is marked before anything is sent, and rests in the end.
+    try std.testing.expectEqual(@as(u32, 0), w.ports.count());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_flows_refused.get(.reuse_distance));
+    const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try std.testing.expect(sys.bindPort(other, sys.Addr.AF_INET, g.at + 1));
+    sys.closeFd(other);
+    // One that is not too young is, and is marked as any other.
     g.found(0, g.at + 1);
     try std.testing.expectEqual(g.at + 2, try g.flow());
     try std.testing.expectEqual(@as(u64, in_use), table.ports[0][g.at + 2].load(.monotonic));
-    // While it rests it is taken, for a guess too.
-    const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
-    try std.testing.expect(!sys.bindPort(other, sys.Addr.AF_INET, g.at + 1));
+    // A mapped backend's datagrams are IPv4, and so is its port's last use;
+    // IPv6 has one of its own.
+    fx.servers[0].addr = try sys.Addr.parse("[::ffff:127.0.0.1]:9");
+    g.found(1, g.at + 3);
+    try g.kernels();
+    try std.testing.expectEqual(@as(u32, 0), w.ports.count());
+    const six = try sys.socket(sys.Addr.AF_INET6, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    sys.bind(six, try sys.Addr.parse("[::1]:0")) catch return; // no IPv6 here
+    fx.servers[0].addr = try sys.Addr.parse("[::1]:9");
+    g.found(1, g.at + 3);
+    try std.testing.expectEqual(g.at + 4, try g.flow());
 }
 
 // What is on a flow's upstream socket before its first request is no reply.

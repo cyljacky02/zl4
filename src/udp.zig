@@ -2715,6 +2715,100 @@ fn secondTryWithoutDescriptor(r: *Relay) !void {
     try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
 }
 
+// #171. A guess is no search: however long its bind takes, no rest is charged
+// for it. Neither where the kernel then has no port, nor where the one it gives
+// is too young and the next try finds no descriptor.
+test "a guess held up in its bind is charged to no search when the kernel then has no port" {
+    try Relay.inChild(60_000, heldUpGuessThenNoPort);
+}
+
+test "a guess held up in its bind is charged to no search when the next try finds no descriptor" {
+    try Relay.inChild(60_000, heldUpGuessThenNoDescriptor);
+}
+
+/// Half of what a search can be charged at most. The hold-up, charged, would
+/// come to all of it every time. A busy host can hold the real search up as
+/// well, but not five times in a row.
+const half_cap = port_search.CAP_NS / 2;
+
+/// A trapped `bind`: it takes 20 ms and does nothing. The result that the trap
+/// leaves is no error, so the port seems had.
+fn heldUp(_: linux.SIG, _: *const linux.siginfo_t, _: ?*anyopaque) callconv(.c) void {
+    sys.sleepMs(20);
+}
+
+/// From now on seccomp answers `action` to `call` on this thread.
+fn intercept(call: linux.SYS, action: u32) !void {
+    const filter = [_]sys.SockFilter{
+        .{ .code = 0x20, .jt = 0, .jf = 0, .k = @offsetOf(linux.SECCOMP.data, "nr") },
+        .{ .code = 0x15, .jt = 0, .jf = 1, .k = @intCast(@backingInt(call)) },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = action },
+        .{ .code = 0x06, .jt = 0, .jf = 0, .k = linux.SECCOMP.RET.ALLOW },
+    };
+    const program = sys.SockFprog{ .len = filter.len, .filter = &filter };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.prctl(@backingInt(linux.PR.SET_NO_NEW_PRIVS), 1, 0, 0, 0)));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.seccomp(linux.SECCOMP.SET_MODE_FILTER, 0, &program)));
+}
+
+/// Every bind is held up from now on, and only the port returned is guessed.
+fn holdGuessesUp(r: *Relay) !u16 {
+    const trap = linux.Sigaction{ .handler = .{ .sigaction = heldUp }, .mask = linux.sigemptyset(), .flags = linux.SA.SIGINFO };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.SYS, &trap, null)));
+    try intercept(.bind, linux.SECCOMP.RET.TRAP);
+    r.shared.automatic_ports = .{ .range = .{ .lo = 20_000, .hi = 20_000 } };
+    return 20_000;
+}
+
+fn heldUpGuessThenNoPort(r: *Relay) !void {
+    const guess = try holdGuessesUp(r);
+    try intercept(.connect, linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(linux.E.AGAIN)));
+    const key = try sys.localAddr(r.client);
+    const searches = &r.w.port_searches[0];
+    for (1..6) |tries| {
+        searches.* = .{};
+        r.w.port_neighbours[0] = .{ .port = guess, .left = 1 };
+        const got = admitSession(&r.w, 0, key, &.{}, null);
+        const ended = sys.nowNs();
+        try std.testing.expectError(error.Deferred, got);
+        try std.testing.expectEqual(@as(u64, tries), r.stats.udp_flows_refused.get(.source));
+        try std.testing.expectEqual(@as(u16, 0), r.w.port_neighbours[0].port); // it was tried
+        if (searches.ask_at < ended + half_cap * port_search.REST_REFUSED) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+fn heldUpGuessThenNoDescriptor(r: *Relay) !void {
+    const guess = try holdGuessesUp(r);
+    const table = try std.heap.page_allocator.create(reuse.Table);
+    @memset(std.mem.asBytes(table), 0);
+    // Every port but the guess's in use by a run that is gone.
+    for (&table.ports[0], 0..) |*p, n| {
+        if (n != guess) p.store(std.math.maxInt(u64), .monotonic);
+    }
+    r.shared.ports = .{ .after_ms = 60_000, .table = table };
+    try r.w.ports.init(&r.shared.ports);
+    const key = try sys.localAddr(r.client);
+    const searches = &r.w.port_searches[0];
+    var limit: linux.rlimit = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
+    for (1..6) |tries| {
+        // Ports are short, so a search that finds one is rested for as well.
+        searches.* = .{ .short_until = std.math.maxInt(u64) };
+        r.w.port_neighbours[0] = .{ .port = guess, .left = 1 };
+        // For the first socket, which then rests.
+        const tight: linux.rlimit = .{ .cur = @intCast(try lowestFreeFd() + 1), .max = limit.max };
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+        const got = admitSession(&r.w, 0, key, &.{}, null);
+        const ended = sys.nowNs();
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &limit)));
+        try std.testing.expectError(error.Deferred, got);
+        try std.testing.expectEqual(@as(u64, tries), r.stats.udp_flows_refused.get(.descriptors));
+        try std.testing.expectEqual(@as(u16, 0), r.w.port_neighbours[0].port); // it was tried
+        if (searches.ask_at < ended + half_cap * port_search.REST_FOUND) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
 // #187 meets #173. The worker's share of resting ports is full, of Data's
 // making. A reservation's port was taken before that and is paid for: a funded
 // move goes, and what it relays is delivered; an unfunded one is refused.
