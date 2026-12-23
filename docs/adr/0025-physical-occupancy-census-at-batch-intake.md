@@ -21,7 +21,7 @@ first three lines, ending at `buf_ring_advance` before `pending` is zeroed:
 `32d5211` (#99) added a line to the `Span` doc comment above it, and
 `ea1cf00` moved only the source check's copy. Re-verified at `:270-273`.)*
 
-**The decision.** `Worker.dispatchBatch` (`src/worker.zig:1399-1410`) samples one
+**The decision.** `Worker.dispatchBatch` (`src/worker.zig:1430-1441`) samples one
 `intake_copied` census per `copy_cqes` batch, *before* any completion in the
 batch is dispatched, because that instant is the batch's physical maximum:
 dispatch only trades intake for ownership, never adds to it. The census reads
@@ -306,7 +306,7 @@ promote anything.
 Every line reference above was read at the commit that added this ADR and
 re-read for the amendments adding `Occupancy.bound` and `direction_peak`:
 `src/bufring.zig:184-187` (`push` increments `pending`, decrements `held`) and
-`:305-308` (`flush` advances and zeroes `pending`); `src/worker.zig:1399-1410`
+`:305-308` (`flush` advances and zeroes `pending`); `src/worker.zig:1430-1441`
 (census sampled before the `for (cqes) |cqe| self.dispatch(cqe)` loop)
 *(line reference corrected 2026-12-22: `1038-1049` had drifted onto the end of
 `drainWakeAt` and the start of `submitAndWaitUntil`; `Worker.dispatchBatch` is

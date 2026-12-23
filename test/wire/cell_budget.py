@@ -70,7 +70,9 @@ exit status is 0, 1 or 2.
 `--plant NAME` builds in what a defect would look like from outside; the row
 must then fail. `leak` (rollback): the driver keeps a flow of its own open in
 the cell. `surplus` (rollback): the cell is given `max_flows 5`. `uncapped`
-(empty --listener-pending): A0's `max_pending` is left out.
+(empty --listener-pending): A0's `max_pending` is left out. `cut` (sustain): one
+reply of a busy flow arrives as an empty datagram. `strand` (sustain): the
+backend never has one flow's exchange after the relief.
 
 `--budget off` runs the same topology with every cell `best_effort` and no
 budget directive: the baseline counterexample and the negative control.
@@ -112,7 +114,7 @@ ap.add_argument('--stream', type=float, default=0,
                      'through the window, so shedding races the protected work')
 ap.add_argument('--listener-pending', type=int, default=None, help='empty: `max_pending` of listener A0')
 ap.add_argument('--connects', choices=('refused', 'allowed'), default='refused', help='rollback: allowed is the control')
-ap.add_argument('--plant', choices=('leak', 'surplus', 'uncapped'), default=None)
+ap.add_argument('--plant', choices=('leak', 'surplus', 'uncapped', 'cut', 'strand'), default=None)
 ap.add_argument('--geometry', choices=cell_sustain.GEOMETRIES, default='constrained', help='sustain')
 ap.add_argument('--load', choices=cell_sustain.LOADS, default='two', help='sustain')
 ap.add_argument('--first', action='store_true', help='probe new admission at the exhausted parent')
@@ -148,7 +150,8 @@ workers = args.workers
 lp = args.listener_pending
 if lp is not None and not (sc == 'empty' and 0 < lp < min(8 * args.flows, 20)):
     invalid('--listener-pending is for empty, below the flows\' and the cell\'s limits')
-if args.plant and (not on or not {'leak': sc == 'rollback', 'surplus': sc == 'rollback', 'uncapped': lp}[args.plant]):
+if args.plant and (not on or not {'leak': sc == 'rollback', 'surplus': sc == 'rollback', 'uncapped': lp,
+                                      **dict.fromkeys(('cut', 'strand'), sc == 'sustain' and args.load != 'quiet')}[args.plant]):
     invalid(f'--plant {args.plant} does not apply to this row')
 
 
@@ -398,7 +401,7 @@ if sc in ('flows', 'rollback') or first:
                f' server {host}:{backend["F"].getsockname()[1]}\n{extra}}}\n')
 
 if sc == 'sustain':
-    sustained = cell_sustain.Plan(args.geometry, args.load, on, host, STATS)
+    sustained = cell_sustain.Plan(args.geometry, args.load, on, host, STATS, args.plant)
     config = sustained.config
 
 row = dict(kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),

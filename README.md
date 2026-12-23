@@ -619,6 +619,15 @@ reads an error after what it already has, never an end of stream that would
 pass for the whole. A relay with nothing left to pass on ends with a normal
 close.
 
+A send that zl4 has prepared and the kernel has not taken yet is zl4's wait
+too. The kernel can stop short in a submission, for want of memory, and until
+it has the send no peer can have answered it. So the clock starts again each
+time an enter leaves a relay's or a session's send behind, and the peer has one
+whole `idle_timeout` from when the kernel took it. The kernel takes entries in
+order, and a ring that takes nothing ends the worker, so this keeps no relay
+for ever. No deadline passes meanwhile, so nothing is counted. For UDP a
+listener's receive left behind counts like one that waits for a buffer.
+
 A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
 clock again like one it relays: its peer was not silent.
 
@@ -785,7 +794,7 @@ ended because it was idle that long gives its port back at once.
   down only the ports still too young. An orderly end looks at each resting
   port once more, so a datagram that came until then counts. After a kill, or
   a stop cut at its deadline, nobody can say what came last: a port that was
-  in use or resting then rests anew, from the moment the next run finds it; if
+  in use, resting, or taken for a flow not yet open then rests anew, from the moment the next run finds it; if
   that was every port, new flows wait as long. If the file cannot be had or
   trusted (another owner or mode, not on tmpfs, not this version's, left empty
   or half written), no new UDP flow is opened until `udp_reuse_after` past the
@@ -813,6 +822,9 @@ What this does not cover:
 * **The moment between the last look at a resting socket and its close.** They
   are two steps of one thread, which can be held up between them. A datagram
   that lands there is dropped and starts no rest.
+* **A kill between the kernel's choice of a port, inside `connect`, and the
+  store right after it that marks the port in use; and a datagram that lands
+  on a port nobody holds.** Neither can be seen, by zl4 or by the next run.
 * **A reply later than `udp_reuse_after`.** After that much silence the port
   may be another client's, and a datagram the backend then sends for the first
   one is delivered to the second. The rule makes that rarer the longer the

@@ -130,3 +130,12 @@ Two arm64 guests; one move at a time; no buffer-shortage refusal and no health
 change during an acquisition on the wire (Worker Dispatch covers both). A budget
 refusal of a move is #182's case (`cell_budget.py --move-adapter`), not repeated here.
 EPERM and ENOBUFS from `socket(2)` are injected at the system call.
+
+The adapter's UDP check takes any datagram on its socket for an answer. The socket is
+connected, so only the backend can send one, but with one source port free the next
+check of the same backend can get the port of the last, and an answer that comes after
+its own check's deadline then passes the next. A number in each check, echoed by the
+backend, would tell them apart; it would change the adapter and the backends of five
+drivers, and is not there. So no row on the adapter shows that a late UDP answer is
+refused. The product has no UDP check: its checks are TCP connects, for which
+`health_turns` shows that (#170).
