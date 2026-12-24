@@ -634,9 +634,10 @@ clock again like one it relays: its peer was not silent.
 The deadline is judged after everything that had arrived by then, however long
 zl4 itself was held up. From the tick that brings it, the worker goes on with
 its work, lap by lap and without sleeping, and judges at the end of the first
-lap that brings nothing. Under load without a pause no such lap comes. Then it
-judges once as many completions have come as can have been waiting at the
-tick, so a flood does not put it off for ever.
+lap that brings nothing. Under load without a pause no such lap comes, and it
+judges after 50 ms. Bytes of a TCP relay that are still unread then count as
+arrived all the same. For UDP a datagram may still wait on the listener: its
+session can end ahead of it, and the datagram then opens a new one.
 
 So a relay that is kept holds no buffer: it costs its slot and descriptors. It
 lasts until a buffer comes back, which the holders' own `idle_timeout` sees
@@ -1517,7 +1518,7 @@ stop's deadline, below, and pass it on):
    bytes to pass on (see "How a relay ends"). What peers had sent by then is
    read, and passed on as far as its peer takes it, before that is judged,
    however long zl4 itself was held up. The worker does this at the deadline
-   itself: a draining worker's wait ends by its drain deadline and by the
+   itself, under load up to 50 ms later (see "Idle timeouts"): a draining worker's wait ends by its drain deadline and by the
    bound in step 4, whatever `tick` is, so a `tick` longer than the grace
    does not push the close onto the lap that gives up. A deadline that has
    already passed when the worker waits (a zero `drain_timeout`, or a lap
@@ -1529,9 +1530,11 @@ stop's deadline, below, and pass it on):
    target's. A cancel the ring refused is asked for again on the drain's
    next lap, which then comes within a millisecond, not at the next tick.
    A worker still waiting 2 s after it closed what was left at the drain
-   deadline gives up, however late it came to that (or 2 s after the deadline,
-   if the ring refuses every enter): it keeps its memory, and the process exits 1 (`fatal:
-   WorkerUnsettled`) instead of reporting a clean stop (#189).
+   deadline gives up, however late it came to that: it keeps its memory, and
+   the process exits 1 (`fatal: WorkerUnsettled`) instead of reporting a clean
+   stop (#189). If every enter of the ring fails, it gives up 2 s after the
+   deadline (`EBUSY`, `EINTR`), or after 65 of them (any other error, `fatal:
+   WorkerRingUnusable`).
    This grace is worker-local: the worker checks it only when it observes
    the stop and returns from its own system calls. A worker blocked inside
    one never reaches it; what bounds the process then is `stop_timeout`,

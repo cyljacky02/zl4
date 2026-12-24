@@ -1345,7 +1345,7 @@ const Relay = struct {
         var dispatched: u64 = 0;
         var done = false;
         while (true) {
-            _ = try self.w.ring.submit_and_wait(@intFromBool(!done and self.w.judge_left == 0));
+            _ = try self.w.ring.submit_and_wait(@intFromBool(!done and self.w.judge_by == 0));
             if (self.stall) sys.sleepMs(ms + 5);
             var batch: [256]linux.io_uring_cqe = undefined;
             const got = try self.w.ring.copy_cqes(&batch, 0);
@@ -1362,7 +1362,7 @@ const Relay = struct {
             }
             self.w.publishBuffers();
             self.w.judge(@intCast(dispatched - before));
-            if (done and self.w.ring.sq_ready() == 0 and self.w.judge_left == 0) return dispatched;
+            if (done and self.w.ring.sq_ready() == 0 and self.w.judge_by == 0) return dispatched;
         }
     }
 
@@ -1722,7 +1722,7 @@ fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize, ahead:
     while (true) {
         _ = try w.waitForCompletions();
         w.completeLap(&cqes, true);
-        if (w.judge_left == 0) break;
+        if (w.judge_by == 0) break;
     }
     try std.testing.expectEqual(@as(u32, 1) + @intFromBool(ahead > 0), w.sessions.live);
     try std.testing.expectEqual(@as(u64, 0), r.stats.timeouts.get());

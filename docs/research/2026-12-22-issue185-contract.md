@@ -39,7 +39,7 @@ buffers. For each valid repetition, UDP and TCP judged apart:
 | Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket, and no receive parked: the kernel has one for every UDP listener, UDP flow and direction of a TCP relay. From 3 s after the relief every busy flow there is has one exchange of its own, answered within 1 s |
 | Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
 | TCP bytes | never lost, altered or cut short, on any relay. A relay is cut short only when a peer aborts or its connection fails, when `idle_timeout` ends it because its peer took none of the bytes zl4 held for it, at the drain deadline, or by `half_close off`. It is then reset, so that no peer reads an end of stream after a part, unless it was sent its own whole stream before (the kernel still resets it if zl4 has not read all that it sent), and counted (`zl4_peer_resets`, `zl4_io_errors`, `zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too; the last two ends have no counter of their own) |
-| A deadline | judged after everything that had arrived by then, however long zl4 itself was held up |
+| A deadline | judged after everything that had arrived by then, however long zl4 itself was held up; under load without a pause, 50 ms after it, by what has been read and what a TCP socket still has |
 
 **Refused, in words and not measured here:** isolation between clients of one
 UDP listener, which share one socket; isolation from a busy TCP listener,
