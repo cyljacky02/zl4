@@ -160,8 +160,9 @@ udp_port_reuse	gave up	all of that within the distance
 udp_port_reuse	gave up	the run ended before the port had rested without the late datagram
 relay_end	gave up	everything was sent in time: *
 relay_end	gave up	zl4 holds bytes*
-relay_end	gave up	the stream is through*
-relay_end	gave up	more unread than one run of a receive takes: *
+relay_end	gave up	zl4 has it all unread*
+relay_end	gave up	zl4 has read all the sender sent*
+relay_end	gave up	the bytes were sent before the drain deadline
 udp_local_refusals	time	active checks kept reaching both backends
 udp_accounting	setup	delayed completion precondition
 udp_accounting	setup	did not overflow socket

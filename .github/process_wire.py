@@ -385,11 +385,12 @@ SUITES = {
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
     'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
     'relay_end': runner('relay_end.sh', '''abort_held-down abort_held-up abort_unread-down abort_unread-up abort_empty-down
-        abort_empty-up drain_held-down drain_held-up half_close_off-down half_close_off-up
-        stalled_tcp-down stalled_tcp-up stalled_udp-down stalled_udp-up stalled_crowd-tcp
-        stalled_crowd-udp stalled_drain abort_reader-down abort_reader-up fin_abort-down
-        fin_abort-up fin_held-down fin_held-up idle_held-down idle_held-up drain_empty idle_empty
-        half_close_off_empty''', minutes=8),
+        abort_empty-up abort_reader-down abort_reader-up drain_held-down drain_held-up
+        half_close_off-down half_close_off-up half_close_race-down half_close_race-up
+        cancel_missed-down cancel_missed-up stalled_tcp-down stalled_tcp-up stalled_udp-down
+        stalled_udp-up stalled_crowd-tcp stalled_crowd-udp stalled_drain stalled_grace-held
+        stalled_grace-arrived fin_abort-down fin_abort-up fin_held-down fin_held-up
+        idle_held-down idle_held-up drain_empty idle_empty half_close_off_empty''', minutes=8),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')], readings=True),

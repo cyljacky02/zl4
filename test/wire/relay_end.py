@@ -37,8 +37,9 @@ and does not read before the case says so, so that zl4 holds bytes for it.
                        error
   cancel_missed-DIR    as half_close_off, and the reader reads nothing: zl4 must
                        let go of the connection and its buffers all the same,
-                       and stop cleanly. On 6.12 a cancel misses the send
-                       (`cancelMissed`, tcp.zig)
+                       and stop cleanly. On 6.12 a cancel misses the send of
+                       `down` (`cancelMissed`, tcp.zig); elsewhere the row is
+                       a control of that
   stalled_tcp-DIR      zl4 is stopped (SIGSTOP) from before the bytes come, in
                        time, until past `idle_timeout`
   stalled_udp-DIR      the same for one datagram: a request must leave from the
