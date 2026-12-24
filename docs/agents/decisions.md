@@ -157,9 +157,10 @@ already supports.
   source ports, in two processes and in NGINX without `limit_conn` alike. It
   needs a limit for each listener, not cells.
 - **Read as.** The framework goes (blocks, guarantees, budgets of buffers,
-  bytes and sends, declared objectives); `max_flows` and `max_source_ports`
-  stay, for each UDP listener. To be confirmed by the owner before the
-  removal is merged.
+  bytes and sends, declared objectives); `max_source_ports` stays, for each
+  UDP listener. `max_flows` goes too: every flow holds one port, and alone it
+  did not protect the others, because the ports of ended flows still rest. To
+  be confirmed by the owner before the removal is merged.
 - **Scope.** #167 and its tickets. No merge to main, release, tag or closing
   of an issue follows from this.
 - **Reopen when** a measured case needs one budget over several listeners, or
