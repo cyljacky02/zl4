@@ -874,6 +874,25 @@ fn teardown(w: *Worker, ci: u32) void {
     if (c.fd_u >= 0 and w.closeFor(c, c.fd_u, close_ud)) c.fd_u = -1;
 }
 
+/// A cancel found no send, and one is in flight all the same: ask again.
+///
+/// The kernel tries a send that waited for room again when its socket has
+/// some, and queues it as task work for that. Until the task work runs, it is
+/// neither among the waiting nor with a kernel worker, which is where a cancel
+/// looks. Each enter runs that work, so the send is found, or has ended, after
+/// a few: the kernel gives it to a worker after 128 tries (APOLL_MAX_RETRY,
+/// io_uring/poll.c), where a cancel finds it. So this does not go on for ever,
+/// copying or not. No other operation needs it: a multishot receive stays
+/// among the waiting while it is queued, and a connect that is tried again has
+/// its answer, and ends.
+pub fn cancelMissed(w: *Worker, ud: UD) void {
+    // The cancel held no reference: the slot may be another connection's.
+    if (ud.idx >= w.conns.cap) return;
+    const c = w.conns.at(ud.idx);
+    if (c.gen != ud.gen or c.state != .closing) return;
+    if (c.dirs[ud.dir].send.inFlight()) |aux| w.cancelFor(c, sendUd(ud.idx, ud.dir, c.gen, aux));
+}
+
 fn maybeFree(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state != .closing or c.refs != 0) return;

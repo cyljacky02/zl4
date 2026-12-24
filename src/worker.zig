@@ -965,6 +965,9 @@ pub const Worker = struct {
         };
         s.prep_cancel(ud, 0);
         s.user_data = (UD{ .op = .cancel }).pack();
+        const t = UD.unpack(ud);
+        // Named, so that one which finds nothing asks again (`cancelEnded`).
+        if (t.op == .tcp_send) s.user_data = (UD{ .op = .cancel, .idx = t.idx, .dir = t.dir, .gen = t.gen, .aux = 1 }).pack();
         self.control_inflight += 1;
         if (evidence_enabled) {
             if (self.recordEvidence(.{ .kind = .cancel_submitted, .target_user_data = ud, .cause_sequence = request })) |sequence| {
@@ -1369,6 +1372,12 @@ pub const Worker = struct {
         });
     }
 
+    /// A cancel's completion. `send` names the relay's send it was for.
+    fn cancelEnded(self: *Worker, send: ?UD, cqe: linux.io_uring_cqe) void {
+        self.controlEnded();
+        if (send) |ud| if (cqe.res < 0 and cqe.err() == .NOENT) tcp.cancelMissed(self, ud);
+    }
+
     /// A cancel's, connect deadline's or credit continuation's completion.
     fn controlEnded(self: *Worker) void {
         std.debug.assert(self.control_inflight > 0);
@@ -1560,15 +1569,23 @@ pub const Worker = struct {
         _ = self.recordEvidence(completion);
         switch (ud.op) {
             .ignore => {},
-            .cancel, .deadline => self.controlEnded(),
+            .cancel => self.cancelEnded(if (ud.aux == 1) ud else null, cqe),
+            .deadline => self.controlEnded(),
             .turn => {
                 self.turn_armed = false;
                 self.controlEnded();
             },
             .evidence_cancel => {
-                if (evidence_enabled)
+                var send: ?UD = null;
+                if (evidence_enabled) {
                     _ = self.trace.recorder.cancelCompleted(evidence_linux.nowNs(), ud.idx, cqe.res, cqe.flags);
-                self.controlEnded();
+                    // The record names the target, by its sequence from 1.
+                    const records = self.trace.recorder.records();
+                    if (ud.idx > 0 and ud.idx <= records.len) if (records[ud.idx - 1].event.target_user_data) |t| {
+                        if (UD.unpack(t).op == .tcp_send) send = UD.unpack(t);
+                    };
+                }
+                self.cancelEnded(send, cqe);
             },
             .tick => self.onTick(cqe),
             .wake => self.onWake(cqe),
@@ -1928,7 +1945,8 @@ test "evidence correlates a real cancel CQE to its exact target without a connec
     var storage: [4]evidence.Record = undefined;
     w.trace.recorder = evidence.Recorder.init(0, &storage);
     // No SQE has this target, so the kernel must return ENOENT. There is no
-    // connection table: cancel completion must never dereference the target.
+    // connection table: cancel completion must not dereference a target that
+    // it has not found there, by index and generation (`tcp.cancelMissed`).
     const target = (UD{ .op = .tcp_send, .idx = 42, .gen = 9, .dir = 1, .aux = 7 }).pack();
     _ = w.cancelByUserData(target);
     _ = try w.ring.submit_and_wait(1);
