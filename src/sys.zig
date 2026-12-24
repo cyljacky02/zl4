@@ -893,14 +893,20 @@ pub fn sockError(fd: fd_t) ?i32 {
     return v;
 }
 
-/// The error that ended TCP socket `fd`, such as its peer's reset, which a
-/// receive would report once it had read what is left. Null if there is none.
-pub fn pendingError(fd: fd_t) ?linux.E {
-    // SO_ERROR alone would also tell of errors that did not end it.
-    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
-    if (linux.errno(linux.poll(&pfd, pfd.len, 0)) != .SUCCESS or pfd[0].revents & linux.POLL.ERR == 0) return null;
-    const e = sockError(fd) orelse return null;
-    return if (e == 0) null else @fromBackingInt(@as(u16, @intCast(e)));
+/// What a receive on TCP socket `fd` would find now. It takes nothing and does
+/// not wait. SO_ERROR would not do: a stream that ended and was then reset is
+/// whole, and a receive says so, while SO_ERROR says EPIPE.
+pub fn peek(fd: fd_t) union(enum) { nothing, bytes, end, failed: linux.E } {
+    var one: [1]u8 = undefined;
+    while (true) {
+        const rc = linux.recvfrom(fd, &one, one.len, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return if (rc == 0) .end else .bytes,
+            .INTR => {}, // a worker takes stop signals (stop_deadline.zig)
+            .AGAIN => return .nothing,
+            else => |e| return .{ .failed = e },
+        }
+    }
 }
 
 pub const ListenOpts = struct {

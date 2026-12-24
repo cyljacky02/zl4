@@ -59,7 +59,8 @@ pub const Requeue = packed struct(u8) {
     /// Queued to run again, and the socket not found empty since.
     again: bool = false,
 
-    /// One completion with data. Returns whether to look for a reset.
+    /// One completion with data. Returns whether to look for a reset
+    /// (`sys.peek`).
     fn look(self: *Requeue, more_waiting: bool) bool {
         if (!more_waiting) {
             defer self.again = false;
@@ -614,7 +615,11 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             const lc = w.listeners[c.lid].cfg;
             if (d.send.queued >= lc.recv_high or d.send.held >= buffersHigh(w, lc)) pauseRecv(w, ci, dir);
             if (more and d.requeue.look(cqe.flags & linux.IORING_CQE_F_SOCK_NONEMPTY != 0) and c.state == .active) {
-                if (sys.pendingError(srcFd(c, dir))) |e| recvFailed(w, ci, dir, e);
+                switch (sys.peek(srcFd(c, dir))) {
+                    .failed => |e| recvFailed(w, ci, dir, e),
+                    // An end of stream the ring reports itself.
+                    .nothing, .bytes, .end => {},
+                }
             }
         }
     } else if (cqe.res == 0) {
@@ -1896,8 +1901,9 @@ test "relay: a send whose cancel found nothing is cancelled again until it has e
     }
 }
 
-/// `client` connects to a peer, which ends its stream like `how`.
-fn endedByPeer(client: sys.fd_t, how: Ending) !void {
+/// `client` connects to a peer, which ends its stream like `how`. Returns the
+/// peer's socket, closed by then after a reset.
+fn endedByPeer(client: sys.fd_t, how: Ending) !sys.fd_t {
     const l = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     defer sys.closeFd(l);
     try sys.bind(l, try sys.Addr.parse("127.0.0.1:0"));
@@ -1908,6 +1914,7 @@ fn endedByPeer(client: sys.fd_t, how: Ending) !void {
     const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     how.of(@intCast(rc));
+    return @intCast(rc);
 }
 const Ending = @import("test_worker.zig").Ending;
 
@@ -1927,7 +1934,8 @@ test "relay: a reset the kernel keeps to itself behind the last bytes of a long 
         try t.init(.{});
         defer t.deinit();
         const r = try openRelay(&t);
-        if (how != .open) try endedByPeer(r.client, how);
+        const peer = try endedByPeer(r.client, how);
+        defer if (how == .open or how == .end) sys.closeFd(peer);
         for (0..run) |_| _ = t.arriveWith(r.recv(0), "more", true, linux.IORING_CQE_F_SOCK_NONEMPTY);
         try std.testing.expectEqual(State.active, r.state(&t));
         _ = t.arrive(r.recv(0), "last", true);
