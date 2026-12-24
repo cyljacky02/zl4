@@ -234,6 +234,13 @@ listen udp {H}:{U} {{
             time.sleep(.005)
         self.check('zl4 ends the relay', active == 0)
 
+    def freeze(self):
+        """SIGSTOP, until every thread has stopped: one that still runs would
+        relay what is sent next."""
+        self.z.send_signal(signal.SIGSTOP)
+        until(lambda: all(f.read_text().rsplit(')', 1)[1].split()[0] == 'T' for f in Path(f'/proc/{self.z.pid}/task').glob('*/stat')),
+              2, 'zl4 is stopped')
+
     def stop(self):
         self.z.send_signal(signal.SIGTERM)
         return self.z.wait(15)
@@ -302,8 +309,7 @@ def run(name, down, lab, row, check):
         sender.sendall(DATA * 3)
         sent = 3 * len(DATA)
         until(lambda: got['got'] == sent, 10, 'the stream is through')
-        lab.z.send_signal(signal.SIGSTOP)
-        time.sleep(.05)
+        lab.freeze()
         more = fill(sender)
         require(more > 33 * 4096, f'more unread than one run of a receive takes: {more} bytes')
         reset(sender)
@@ -415,7 +421,7 @@ def run(name, down, lab, row, check):
         c, b = lab.relay()
         lab.z.send_signal(signal.SIGTERM)
         until(lambda: 'listeners withdrawn' in lab.text(), 2, 'the drain has begun')
-        lab.z.send_signal(signal.SIGSTOP)
+        lab.freeze()
         c.sendall(DATA[:1000])
         time.sleep(1)
         lab.z.send_signal(signal.SIGCONT)
@@ -455,7 +461,7 @@ def stalled(name, down, lab, row, check):
             require(c.recv(64) == b'open%d' % i, 'the flow works')
             flows.append((c, at))
     last = now()
-    lab.z.send_signal(signal.SIGSTOP)
+    lab.freeze()
     time.sleep(max(0, last + AT - now()))
     for i, (a, b) in enumerate(flows):
         if tcp:
