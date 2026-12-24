@@ -14,6 +14,16 @@ whole listener's; a loss counted that did not happen fails as one not counted
 does; after the relief every busy flow has an exchange, and the kernel is asked
 for the receives it holds; the rows with a planted fault.
 
+**Widened on 2026-12-24, after counted rows of `4ab9e8b9` had been seen.** Found
+while its `NO-GO` was examined, and not by a row of this contract: a relay whose
+peer aborted, or that the drain deadline or `half_close off` ended with bytes
+held, was closed normally, so the other peer read a part and an end of stream;
+and a tick could end a relay or a flow as idle ahead of bytes that had arrived
+in time. The exception for TCP bytes named `idle_timeout` alone, and said
+nothing of these. The promise now covers them, and nothing in it is narrowed.
+No bound, row or repetition here is changed; `test/wire/relay_end.py` shows it
+(#193, group 7).
+
 ## What is promised
 
 Isolation **between listeners in different cells**, where the busy ones are
@@ -26,7 +36,8 @@ buffers. For each valid repetition, UDP and TCP judged apart:
 | After the overload ends | every message sent from **1 s** after it on answered within 50 ms |
 | Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket, and no receive parked: the kernel has one for every UDP listener, UDP flow and direction of a TCP relay. From 3 s after the relief every busy flow there is has one exchange of its own, answered within 1 s |
 | Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
-| TCP bytes | never lost, altered or cut short, on any relay. One exception: a relay that `idle_timeout` ends because its peer took none of the bytes zl4 held for it is cut short, and is therefore reset, so that neither peer reads an end of stream, and counted (`zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too) |
+| TCP bytes | never lost, altered or cut short, on any relay. A relay is cut short only when a peer aborts or its connection fails, when `idle_timeout` ends it because its peer took none of the bytes zl4 held for it, at the drain deadline, or by `half_close off`. It is then reset, so that no peer reads an end of stream after a part, unless it was sent its own whole stream before, and counted (`zl4_peer_resets`, `zl4_io_errors`, `zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too; the last two ends have no counter of their own) |
+| A deadline | judged after everything that had arrived by then, however long zl4 itself was held up |
 
 **Refused, in words and not measured here:** isolation between clients of one
 UDP listener, which share one socket; isolation from a busy TCP listener,

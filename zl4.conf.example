@@ -141,7 +141,9 @@ listen tcp 0.0.0.0:8080 {
     connect_timeout  2s
     retries          2         # try another backend this many times
     idle_timeout     10m
-    half_close       on        # relay FIN in one direction independently
+    half_close       on        # relay FIN in one direction independently; off
+                               # ends the relay at the first FIN, and resets
+                               # it if the other direction still has bytes
     recv_high        512k      # per-direction backlog before we stop reading
     zerocopy_min     0         # >0 enables SENDMSG_ZC for writes this large
 

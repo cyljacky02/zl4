@@ -631,10 +631,52 @@ listener's receive left behind counts like one that waits for a buffer.
 A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
 clock again like one it relays: its peer was not silent.
 
+The deadline is judged after everything that had arrived by then, however long
+zl4 itself was held up: on the tick that brings it, zl4 first takes all the
+completions the kernel has, and judges the relays and sessions after those. A
+flood of completions does not put the judgement off for ever, since a tick
+takes no more of them than there can have been when it began.
+
 So a relay that is kept holds no buffer: it costs its slot and descriptors. It
 lasts until a buffer comes back, which the holders' own `idle_timeout` sees
 to. Where the holders have `idle_timeout 0`, only their peers or a stop end
 the wait. `drain_timeout` and `stop_timeout` apply to every relay as before.
+
+### How a relay ends
+
+A peer that reads an end of stream from zl4 has the whole stream. When a relay
+is cut before that, its connections are **reset**, and each peer reads an error
+after what it has (#185).
+
+| What ends the relay | The two connections |
+| --- | --- |
+| Both peers have ended their streams, and everything is passed on | closed normally |
+| A peer resets, or a receive or send fails | reset, whether zl4 held bytes or not: it cannot see what the kernel lost, nor whether the stream was whole |
+| `half_close off`, at the first end of stream | reset if zl4 still has bytes for the peer that ended its stream, else closed normally |
+| `drain_timeout` | reset if bytes are left to pass on, held or not yet read, else closed normally |
+| `idle_timeout` | the same (above) |
+
+A peer that has already been sent its end of stream is always closed normally:
+its stream was whole, and a reset would take back what it has not read yet.
+
+Three limits:
+
+- A backend that answers in full and then resets, without ending its stream
+  first, gives a slow client a part of the answer and an error, as it does
+  without a proxy.
+- A stop that `stop_timeout` cuts (status 3), or a kill, promises nothing: the
+  kernel closes the sockets, and a peer may read an end of stream after a part.
+- A client whose backend connection failed, on every try, is closed normally
+  with nothing in it.
+
+io_uring can keep a reset to itself. It queues a multishot receive to run again
+after every 33rd completion that says more is waiting, and if that run finds
+the last bytes, it waits for a wake-up that the reset has already spent (seen
+on 6.12.115 and 6.18.68). zl4 counts along and then asks the socket itself, at
+most once for 33 buffers. By their source, kernels whose `io_uring/poll.c` does
+not say `Multiple refs and HUP, ensure we loop once more`, such as 6.12.0 and
+6.18.0, can lose a reset behind fewer bytes too (not tested). There only
+`idle_timeout` ends the relay.
 
 ### Lifetime
 
@@ -1458,7 +1500,8 @@ stop's deadline, below, and pass it on):
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
-3. Anything still alive after `drain_timeout` is closed, at the deadline
+3. Anything still alive after `drain_timeout` is ended, reset if it still has
+   bytes to pass on (see "How a relay ends"), at the deadline
    itself: a draining worker's wait ends by its drain deadline and by the
    bound in step 4, whatever `tick` is, so a `tick` longer than the grace
    does not push the close onto the lap that gives up. A deadline that has
@@ -1495,7 +1538,8 @@ request, once: a later signal neither shortens nor extends the stop.
   deadline` line and exits with status 3. The line names the thread main waited
   for and the TCP connections, UDP sessions and datagrams still held by the
   workers' last counts. They are lost: connections are closed by the kernel and
-  unsent data is dropped. What a peer received is not known to zl4.
+  unsent data is dropped. What a peer received is not known to zl4, and a peer
+  may read an end of stream after only a part.
 - At `stop_timeout` the kernel kills the process (`SIGKILL`, so the wait status
   is signal 9, or 137 from a shell). This is what is left when main itself is
   stopped or asleep in a system call. Nothing is logged after `shutting down`,
@@ -2163,7 +2207,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_local_wait_closed` | TCP relays ended at such a deadline all the same, because they also held buffers for a peer that had taken none of the bytes for `idle_timeout`. What waited unread was not relayed, so both peers are reset. Not in `zl4_timeouts`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
-| `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
+| `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. The other peer is reset too (see "How a relay ends"). Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, received before the flow's first request, or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |

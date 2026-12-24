@@ -49,6 +49,12 @@ zl4 it gives that symptom
 known). The `NO-GO` stands: no row of `4ab9e8b9` counts for a later candidate.
 No bound, check, retry or number of rows is changed.
 
+**Changed on 2026-12-24 again, after counted rows of `4ab9e8b9` had been
+seen:** group 7 has one more suite, `relay_end`, 28 rows: how a relay ends, as
+its peers read it, and that a deadline is judged after what has arrived. It
+shows what #185's contract promises since that day. `4ab9e8b9` fails 17 of the
+rows; the other 11 are controls. No other suite, bound or check is changed.
+
 ## The candidate
 
 One full 40-character commit, frozen by the lead. Every row must come from a
@@ -221,7 +227,7 @@ suites run on arm64 only.
 | 4 failed startup is harmless | `plan_wire` `endpoint_claim` `staged_start` `aux_startup` `stats_endpoint` `listener_withdrawal` `udp_pktinfo_required` | `startup.*` |
 | 5 cohort-aware updates | `policy_update` `policy_send_refusal` `config_range` `selector_state` | `updates.*` |
 | 6 isolation | `cell_budget` `negative_cell_budget_off` `credit`; lab `cell_sustain` (#185); #184's matched-cost lane, once per arm64 kernel, in which profile `D` qualifies | `isolation.*` |
-| 7 wire semantics | `udp_reply_identity` `udp_reply_identity_controls` `udp_port_stranger` `udp_early_datagram` `udp_port_reuse` (#187) | `wire.*` |
+| 7 wire semantics | `udp_reply_identity` `udp_reply_identity_controls` `udp_port_stranger` `udp_early_datagram` `udp_port_reuse` (#187) `relay_end` (#185) | `wire.*` |
 | 8 shutdown | `stop_deadline` `control_retirement` `udp_blocked` `udp_accounting` `lifecycle_receipts` | `shutdown.*` |
 | 9 release evidence | `negative_*` `driver_selftests`, and `.github/qualify_test.py` on the verdict itself | `evidence.*` |
 
