@@ -60,6 +60,7 @@ os._exit(int(open(os.path.join(mut, 'rc')).read()))
 
 NOT_RUN = {
     'wire_verdict.sh': 'sourced by the runners, not one',
+    'lo_steer.sh': 'called by the runners with a qdisc on lo, not one',
     'cell_budget_lane.sh': 'builds zl4; its rows come from cell_budget.sh',
     'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
     'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
