@@ -1529,7 +1529,8 @@ stop's deadline, below, and pass it on):
    target's. A cancel the ring refused is asked for again on the drain's
    next lap, which then comes within a millisecond, not at the next tick.
    A worker still waiting 2 s after it closed what was left at the drain
-   deadline gives up, however late it came to that: it keeps its memory, and the process exits 1 (`fatal:
+   deadline gives up, however late it came to that (or 2 s after the deadline,
+   if the ring refuses every enter): it keeps its memory, and the process exits 1 (`fatal:
    WorkerUnsettled`) instead of reporting a clean stop (#189).
    This grace is worker-local: the worker checks it only when it observes
    the stop and returns from its own system calls. A worker blocked inside

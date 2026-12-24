@@ -330,7 +330,8 @@ pub const Worker = struct {
     /// is being retired: it is never armed again (`settle`).
     tick_retiring: bool = false,
     /// When a drain that has not settled gives up (`settle`). It runs from
-    /// the forced close, and means nothing before that (`cut_off`).
+    /// the forced close. Before that (`cut_off`) it counts only for a ring
+    /// that no enter works on.
     abandon_at: u64 = 0,
     /// The drain deadline has been judged, and what was left closed.
     cut_off: bool = false,
@@ -702,6 +703,10 @@ pub const Worker = struct {
     /// How long a drain may run past `drain_timeout` before it stops waiting
     /// for final completions and fails instead (#189, #155).
     pub const retire_grace_ms: u64 = 2_000;
+
+    /// More enters than this that fail one after the other are no accident:
+    /// the ring is given up, or a drain that waits for one (`settle`).
+    const most_failed_enters = 64;
 
     /// Withdraw listeners after `run` requested process stop on an unusable
     /// ring, or after a drain that never settled (`RunEnd.unsettled`). Do not unregister, close the ring, or release any worker backing:
@@ -1290,7 +1295,7 @@ pub const Worker = struct {
                     enter_errors += 1;
                     if (enter_errors <= 3 or enter_errors % 4096 == 0)
                         sys.err("worker {d}: io_uring_enter: {s}", .{ self.id, @errorName(e) });
-                    if (enter_errors > 64) {
+                    if (enter_errors > most_failed_enters) {
                         sys.err("worker {d}: ring unusable, stopping", .{self.id});
                         @import("stop_deadline.zig").request(self.shared.stop);
                         return .ring_unusable;
@@ -1344,7 +1349,16 @@ pub const Worker = struct {
     pub fn settle(self: *Worker) Settle {
         std.debug.assert(self.draining);
         if (!self.withdrawn) self.noteWithdrawn();
-        if (self.cut_off and self.now >= self.abandon_at) {
+        // The deadline is judged by a lap whose enter worked, and the grace
+        // runs from there. If none works any more, neither will ever come.
+        const dead = self.failed_enters > most_failed_enters;
+        if (self.now >= self.abandon_at and (self.cut_off or dead)) {
+            if (!self.cut_off) {
+                sys.err("worker {d}: no enter of the ring has worked for {d} laps: the drain deadline passed without one", .{ self.id, self.failed_enters });
+                // The ring closes nothing any more, but what still holds
+                // bytes is marked, and reset when the process ends.
+                self.forceClose();
+            }
             sys.err("worker {d}: operations still in flight {d} ms after the drain closed what was left (connections {d}, sessions {d}, cancels, deadlines and credit turns {d}, wake reads {d}, ticks {d}); retaining worker memory and failing the stop", .{
                 self.id,                       self.now - (self.abandon_at - retire_grace_ms), self.conns.live, self.sessions.live, self.control_inflight,
                 @intFromBool(self.wake_armed), @intFromBool(self.tick_armed),
@@ -1399,7 +1413,12 @@ pub const Worker = struct {
     pub fn completeLap(self: *Worker, buf: []linux.io_uring_cqe, entered: bool) void {
         const came = self.dispatchReady(buf);
         self.finishLap();
-        if (entered) self.judge(came);
+        if (!entered) {
+            self.failed_enters +|= 1;
+            return;
+        }
+        self.failed_enters = 0;
+        self.judge(came);
     }
 
     /// The rest of a lap once its completions are dispatched: ask again for
