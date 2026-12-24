@@ -1430,25 +1430,37 @@ pub const Worker = struct {
     /// been dispatched, or it is still in its socket, where the judgement
     /// looks.
     ///
-    /// With a deadline to judge, a batch that is not full is not the last: the
-    /// look that finds none also fetches what the queue had no room for. A
-    /// flood may not put the judgement off, so it comes at the latest after
-    /// as many completions as could have been there: a receive's data has a
-    /// buffer each, and no connection or session has more than a few other
+    /// With a deadline to judge, the last batch is the one after which the
+    /// kernel, asked again, has none: one entry hands over 33 datagrams of a
+    /// multishot receive, and no more than the queue has room for. A flood
+    /// may not put the judgement off, so it comes at the latest after as many
+    /// completions as could have been there: a receive's data has a buffer
+    /// each, and no connection or session has more than a few other
     /// operations out.
     pub fn dispatchReady(self: *Worker, buf: []linux.io_uring_cqe) void {
         var most: usize = self.ring.cq.cqes.len + self.br.count + 8 * (@as(usize, self.conns.cap) + self.sessions.cap);
+        var asked = false;
         while (true) {
             const batch = self.nextBatch(buf);
-            if (batch.len == 0) break;
+            if (batch.len == 0) {
+                if (asked or !self.deadlineToJudge()) break;
+                asked = true;
+                _ = self.ring.enter(0, 0, linux.IORING_ENTER_GETEVENTS) catch break;
+                continue;
+            }
+            asked = false;
             self.stats.cqes.add(batch.len);
             self.dispatchBatch(batch);
-            if (self.expiry_due or (self.draining and self.now >= self.drain_deadline)) {
+            if (self.deadlineToJudge()) {
                 if (batch.len >= most) break;
                 most -= batch.len;
             } else if (batch.len < buf.len) break;
         }
         self.expire();
+    }
+
+    fn deadlineToJudge(self: *const Worker) bool {
+        return self.expiry_due or (self.draining and self.now >= self.drain_deadline);
     }
 
     /// What a tick decides by a deadline, if one has come in this lap.

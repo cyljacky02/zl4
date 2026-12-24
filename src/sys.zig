@@ -893,6 +893,16 @@ pub fn sockError(fd: fd_t) ?i32 {
     return v;
 }
 
+/// The error that ended TCP socket `fd`, such as its peer's reset, which a
+/// receive would report once it had read what is left. Null if there is none.
+pub fn pendingError(fd: fd_t) ?linux.E {
+    // SO_ERROR alone would also tell of errors that did not end it.
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = 0, .revents = 0 }};
+    if (linux.errno(linux.poll(&pfd, pfd.len, 0)) != .SUCCESS or pfd[0].revents & linux.POLL.ERR == 0) return null;
+    const e = sockError(fd) orelse return null;
+    return if (e == 0) null else @fromBackingInt(@as(u16, @intCast(e)));
+}
+
 pub const ListenOpts = struct {
     /// What the socket is for, as the log names it ("listen tcp", "stats
     /// endpoint"); every refusal and deviation below starts with it and the

@@ -46,6 +46,31 @@ pub const Flags = packed struct(u8) {
     _rsv: u5 = 0,
 };
 
+/// Whether the kernel may have kept a reset to itself (#185).
+///
+/// A multishot receive reads on while the socket has more, and each completion
+/// says so (`IORING_CQE_F_SOCK_NONEMPTY`). After every 33rd of those since it
+/// was armed (`MULTISHOT_MAX_RETRY`, io_uring/net.c, 6.12 to 6.18) it is
+/// queued to run again, and has by then used up the wake-up of a reset that
+/// had come before. If the run then finds the last bytes, the kernel waits for
+/// a wake-up that will not come. (An end of stream counts as more waiting.)
+pub const Requeue = packed struct(u8) {
+    more: u7 = 0,
+    /// Queued to run again, and the socket not found empty since.
+    again: bool = false,
+
+    /// One completion with data. Returns whether to look for a reset.
+    fn look(self: *Requeue, more_waiting: bool) bool {
+        if (!more_waiting) {
+            defer self.again = false;
+            return self.again;
+        }
+        self.more += 1;
+        if (self.more == 33) self.* = .{ .again = true };
+        return false;
+    }
+};
+
 pub const Dir = struct {
     /// The send side: the backlog, the zero-copy slots and what they hold.
     send: SendPipeline = .{},
@@ -62,6 +87,7 @@ pub const Dir = struct {
     /// operation's terminal CQE clears it before a new receive is armed.
     evidence_pause_open: if (wrk.evidence_enabled) bool else void = if (wrk.evidence_enabled) false else {},
     flags: Flags = .{},
+    requeue: Requeue = .{},
     /// This direction's multishot receive; rearm.zig says when it is due.
     arm: rearm.Arm = .{},
 };
@@ -487,7 +513,10 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     if (w.shared.cfg.recv_bundle) op.ioprio |= linux.IORING_RECVSEND_BUNDLE;
     op.flags |= linux.IOSQE_BUFFER_SELECT;
     op.buf_index = w.br.group;
-    if (w.submitFor(c, recvUd(ci, dir, c.gen), op)) d.arm.submitted();
+    if (w.submitFor(c, recvUd(ci, dir, c.gen), op)) {
+        d.arm.submitted();
+        d.requeue = .{};
+    }
 }
 
 /// Correlation only: buffer_owned/released are the ownership mutations.
@@ -584,6 +613,9 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             kick(w, ci, dir);
             const lc = w.listeners[c.lid].cfg;
             if (d.send.queued >= lc.recv_high or d.send.held >= buffersHigh(w, lc)) pauseRecv(w, ci, dir);
+            if (more and d.requeue.look(cqe.flags & linux.IORING_CQE_F_SOCK_NONEMPTY != 0) and c.state == .active) {
+                if (sys.pendingError(srcFd(c, dir))) |e| recvFailed(w, ci, dir, e);
+            }
         }
     } else if (cqe.res == 0) {
         d.flags.eof = true;
@@ -594,11 +626,7 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
             // An ENOBUFS ends the receive like any other end: the re-arm
             // below parks it if userspace holds every buffer (rearm.zig).
             .NOBUFS, .CANCELED, .INTR, .AGAIN => {},
-            else => |e| {
-                sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
-                if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
-                cut(w, ci);
-            },
+            else => |e| recvFailed(w, ci, dir, e),
         }
     }
 
@@ -619,6 +647,12 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_sequence = 0;
     }
     if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
+}
+
+fn recvFailed(w: *Worker, ci: u32, dir: u1, e: linux.E) void {
+    sys.debug("conn {d} dir {d} recv failed: {s}", .{ ci, dir, @tagName(e) });
+    if (wrk.isPeerAbort(e)) w.stats.peer_resets.inc() else w.stats.io_errors.inc();
+    cut(w, ci);
 }
 
 /// The buffers at which a direction stops receiving, whatever is in them:
