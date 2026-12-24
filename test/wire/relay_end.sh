@@ -26,7 +26,7 @@ lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 28 || exit 2
+  wire_cases "$driver" 34 || exit 2
 fi
 fail=0 raw=$out/raw.now
 for c in "${cases[@]}"; do

@@ -14,25 +14,44 @@ the backend to the client, or `up`. Its reader has a receive buffer of 4 KiB
 and does not read before the case says so, so that zl4 holds bytes for it.
 
   abort_held-DIR       the sender resets with bytes held; the reader reads on
-  abort_unread-DIR     a stream at full speed; zl4 is stopped for a moment, and
-                       goes on after the sender has sent more and reset. The
-                       kernel may not report that reset (`Requeue`, tcp.zig)
+  abort_unread-DIR     zl4 is stopped; four senders each send more than one run
+                       of a receive takes, and reset; zl4 goes on. The kernel
+                       does not report such a reset (`Requeue`, tcp.zig)
   abort_empty-DIR      the sender resets when everything has been read
-  abort_reader-DIR     the reader resets with bytes held for it; the sender
-                       waits for an answer
+  abort_reader-DIR     the reader resets while both hold much for each other,
+                       so that zl4 receives nothing from it. Only the send that
+                       fails tells of the reset. The sender reads its part
   fin_abort-DIR        the sender has ended its stream, and zl4 has passed that
-                       on; then it resets, and zl4 finds out. The reader, which
-                       has read nothing yet, gets everything
+                       on; then it resets, and zl4 finds out by the one byte
+                       that the reader sends. The reader, which has read
+                       nothing yet, gets everything. It does not where zl4 has
+                       more from it unread: the kernel then resets it, whoever
+                       closes the socket (README, "How a relay ends"). No row
+                       shows that
   drain_held-DIR       a stop, and the drain deadline with bytes held
   half_close_off-DIR   `half_close off`: the reader ends its own stream while
                        zl4 holds the answer
+  half_close_race-DIR  the same, but the reader's end of stream and the answer
+                       come together, in either order, while zl4 is stopped:
+                       the answer is passed on whole, or the reader reads an
+                       error
+  cancel_missed-DIR    as half_close_off, and the reader reads nothing: zl4 must
+                       let go of the connection and its buffers all the same,
+                       and stop cleanly. On 6.12 a cancel misses the send
+                       (`cancelMissed`, tcp.zig)
   stalled_tcp-DIR      zl4 is stopped (SIGSTOP) from before the bytes come, in
                        time, until past `idle_timeout`
   stalled_udp-DIR      the same for one datagram: a request must leave from the
                        flow's own source port, a reply must reach its client
   stalled_crowd-PROTO  the same for a hundred relays or flows at once
   stalled_drain        zl4 is stopped from the start of a drain until past its
-                       deadline, and bytes come meanwhile
+                       deadline. Bytes come meanwhile, in time and after a
+                       tick was due: they must be passed on, all of them, and
+                       with nothing left the relay then ends normally
+  stalled_grace-WHAT   the same until past the grace after the deadline too.
+                       `arrived`: as before. `held`: zl4 held bytes already,
+                       and the reader must read an error after its part. Either
+                       way zl4 closes what is left and stops with status 0
 
 Controls, which must stay as they are:
 
@@ -63,13 +82,13 @@ import struct
 import subprocess as sp
 import sys
 import tempfile
-import threading
 import time
 
 DIRS = ('down', 'up')
-BEFORE = [f'{c}-{d}' for c in ('abort_held', 'abort_unread', 'abort_empty', 'drain_held', 'half_close_off', 'stalled_tcp', 'stalled_udp') for d in DIRS] + [
-    'stalled_crowd-tcp', 'stalled_crowd-udp', 'stalled_drain']
-CASES = BEFORE + [f'{c}-{d}' for c in ('abort_reader', 'fin_abort', 'fin_held', 'idle_held') for d in DIRS] + [
+BEFORE = [f'{c}-{d}' for c in ('abort_held', 'abort_unread', 'abort_empty', 'abort_reader', 'drain_held', 'half_close_off', 'half_close_race',
+                               'cancel_missed', 'stalled_tcp', 'stalled_udp') for d in DIRS] + [
+    'stalled_crowd-tcp', 'stalled_crowd-udp', 'stalled_drain', 'stalled_grace-held', 'stalled_grace-arrived']
+CASES = BEFORE + [f'{c}-{d}' for c in ('fin_abort', 'fin_held', 'idle_held') for d in DIRS] + [
     'drain_empty', 'idle_empty', 'half_close_off_empty']
 H, T, U, BACK, STATS = '127.0.0.1', 23000, 23001, 23200, 23190
 IDLE, STALL, AT = 1.0, 1.6, .3          # of the stalled cases: seconds
@@ -227,12 +246,19 @@ listen udp {H}:{U} {{
         until(lambda: self.metrics()['bufs_held'] > 0, 2, 'zl4 holds bytes')
 
     def gone(self):
-        """Whether the relay ends. Its connection may stay a little: on 6.12
-        a cancel can miss a send that waits for its reader."""
+        """Whether the relay ends."""
         end = now() + 5
         while (active := self.metrics()['conns_active']) and now() < end:
             time.sleep(.005)
         self.check('zl4 ends the relay', active == 0)
+
+    def unread(self, peer):
+        """What `peer` has sent that zl4's socket holds and zl4 has not read."""
+        ends = f':{peer.getpeername()[1]:04X}', f':{peer.getsockname()[1]:04X}'
+        for f in map(str.split, Path('/proc/net/tcp').read_text().splitlines()[1:]):
+            if (f[1][8:], f[2][8:]) == ends:
+                return int(f[4].split(':')[1], 16)
+        raise Precondition('zl4 has no socket to that peer')
 
     def freeze(self):
         """SIGSTOP, until every thread has stopped: one that still runs would
@@ -287,37 +313,21 @@ def run(name, down, lab, row, check):
         lab.gone()
         counted(int(name == 'abort_held'))
     elif name == 'abort_unread':
-        lab.start()
-        sender, reader = lab.relay()[::-1 if down else 1]
-        got = dict(got=0, exact=True, ended=None)
-
-        def reads():
-            reader.settimeout(5)
-            while got['ended'] is None:
-                try:
-                    d = reader.recv(1 << 20)
-                except OSError as e:
-                    got['ended'] = 'reset' if isinstance(e, ConnectionResetError) else f'error {e!r}'
-                    return
-                at = got['got'] % len(DATA)
-                got['exact'] &= d == (DATA + DATA[:1 << 20])[at:at + len(d)]
-                got['got'] += len(d)
-                if not d:
-                    got['ended'] = 'eof'
-        t = threading.Thread(target=reads, daemon=True)
-        t.start()
-        sender.sendall(DATA * 3)
-        sent = 3 * len(DATA)
-        until(lambda: got['got'] == sent, 10, 'the stream is through')
+        lab.start(tcp='rcvbuf 1048576')
+        n = 41 * 4096 + 100
+        relays = [lab.relay()[::-1 if down else 1] for _ in range(4)]
         lab.freeze()
-        more = fill(sender)
-        require(more > 33 * 4096, f'more unread than one run of a receive takes: {more} bytes')
-        reset(sender)
+        for sender, _ in relays:
+            sender.sendall(DATA[:n])
+        until(lambda: all(lab.unread(s) == n for s, _ in relays), 3, 'zl4 has it all unread')
+        for sender, _ in relays:
+            reset(sender)
         lab.z.send_signal(signal.SIGCONT)
-        t.join(15)
-        cut(got)
         lab.gone()
-        counted(1)
+        got = [read(r, slow=False, limit=1) for _, r in relays]
+        check('each reader has only what was sent, in order', all(r['exact'] for r in got), read=got)
+        check('each reader reads an error after it, not an end of stream', all(r['ended'] == 'reset' for r in got), read=got)
+        counted(len(relays))
     elif name == 'abort_empty':
         out = []
         for s, r in ((lambda d: (d.sender, d.reader))(Direct(down)), lab.start().ends(down)):
@@ -330,17 +340,25 @@ def run(name, down, lab, row, check):
         as_direct(out[1], out[0])
         counted(1)
     elif name == 'abort_reader':
+        n = 200000
         d = Direct(down)
-        fill(d.sender)
+        d.sender.setblocking(False)
+        d.sender.send(DATA[:n])
+        d.sender.setblocking(True)
+        fill(d.reader)
         reset(d.reader)
         direct = read(d.sender)
         lab.start()
         sender, reader = lab.ends(down)
-        fill(sender)
+        sender.sendall(DATA[:n])
         lab.held()
+        sent = fill(reader)
+        require(lab.metrics()['backpressure'] > 0, 'zl4 has stopped receiving from the reader')
+        until(lambda: lab.unread(sender) == 0, 2, 'zl4 has read all the sender sent')
         reset(reader)
+        lab.gone()
         r = read(sender)
-        cut(r, who='sender')
+        cut(r, sent, who='sender')
         as_direct(r, direct)
         counted(1)
     elif name == 'fin_abort':
@@ -404,6 +422,35 @@ def run(name, down, lab, row, check):
             whole(read(reader), 0)
             whole(read(sender), 0, who='sender')
         counted(0)
+    elif name == 'half_close_race':
+        lab.start(tcp='half_close off')
+        relays = [lab.ends(down) for _ in range(8)]
+        lab.freeze()
+        for i, (sender, reader) in enumerate(relays):
+            for act in (lambda: reader.shutdown(socket.SHUT_WR), lambda: sender.sendall(DATA[:1000]))[::1 if i % 2 else -1]:
+                act()
+                time.sleep(.005)
+        lab.z.send_signal(signal.SIGCONT)
+        lab.gone()
+        got = [read(r) for _, r in relays]
+        check('each reader has only what was sent, in order', all(r['exact'] for r in got), read=got)
+        check('each has all of it, or reads an error', all(r['got'] == 1000 or r['ended'] == 'reset' for r in got), read=got)
+        counted(0)
+    elif name == 'cancel_missed':
+        lab.start(tcp='half_close off')
+        sender, reader = lab.ends(down)
+        sent = fill(sender)
+        lab.held()
+        reader.shutdown(socket.SHUT_WR)
+        lab.gone()
+        end = now() + 2
+        while (m := lab.metrics()) and (m['conns_live'] or m['bufs_held']) and now() < end:
+            time.sleep(.01)
+        check('zl4 lets go of the connection and its buffers, though the reader reads nothing', m['conns_live'] == m['bufs_held'] == 0,
+              seen={k: m[k] for k in ('conns_live', 'bufs_held')})
+        rc = lab.stop()
+        check('zl4 stops cleanly', rc == 0, exit=rc)
+        cut(read(reader), sent)
     elif name in ('idle_held', 'idle_empty'):
         lab.start(glob='tick 50ms', tcp='idle_timeout 1500ms')
         sender, reader = lab.ends(down)
@@ -416,18 +463,30 @@ def run(name, down, lab, row, check):
             whole(read(reader), 0)
             whole(read(sender), 0, who='sender')
         counted(0, 1)
-    elif name == 'stalled_drain':
-        lab.start(glob='drain_timeout 500ms')
-        c, b = lab.relay()
+    elif name in ('stalled_drain', 'stalled_grace'):
+        # The grace is 2 s.
+        lab.start(glob='tick 50ms\ndrain_timeout 500ms')
+        held = down == 'held'
+        c, b = lab.relay(held or None)
+        if held:
+            sent = fill(b)
+            lab.held()
         lab.z.send_signal(signal.SIGTERM)
         until(lambda: 'listeners withdrawn' in lab.text(), 2, 'the drain has begun')
+        t0 = now()
         lab.freeze()
-        c.sendall(DATA[:1000])
-        time.sleep(1)
+        time.sleep(.15)
+        if not held:
+            c.sendall(DATA[:1000])
+        require(now() - t0 < .45, 'the bytes were sent before the drain deadline')
+        time.sleep(max(0, t0 + (.9 if name == 'stalled_drain' else 2.9) - now()))
         lab.z.send_signal(signal.SIGCONT)
         rc = lab.z.wait(15)
         check('zl4 stops cleanly', rc == 0, exit=rc)
-        cut(read(b))
+        if held:
+            cut(read(c), sent)
+        else:
+            whole(read(b), 1000)
     else:
         stalled(name, down, lab, row, check)
     if lab.z.poll() is None:
