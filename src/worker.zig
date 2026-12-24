@@ -6249,6 +6249,64 @@ fn endsAtDeadline(fx: *Fixture, has: AtDeadline) !void {
     }
 }
 
+/// What the backend has sent when `half_close off` meets the client's end of
+/// stream.
+const AtFirstEnd = enum {
+    nothing,
+    /// Bytes no buffer was free to read.
+    unread,
+    /// Its own end of stream, which zl4 has not read either.
+    ended,
+    /// Bytes in a completion behind the one of the client's end of stream.
+    behind,
+};
+
+// Without `half_close` the first end of stream ends the relay. What the other
+// peer had sent by then is lost only if the relay says so.
+test "without half_close, bytes that had arrived are passed on or the relay is reset" {
+    inline for (comptime std.enums.values(AtFirstEnd)) |has| {
+        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
+            fn scenario(fx: *Fixture) !void {
+                try endsAtFirstEnd(fx, has);
+            }
+        }.scenario);
+    }
+}
+
+fn endsAtFirstEnd(fx: *Fixture, has: AtFirstEnd) !void {
+    const w = &fx.w;
+    fx.lc.half_close = false;
+    const r = try Relayed.open(fx);
+    const c = w.conns.at(r.ci);
+    if (has == .unread or has == .ended) {
+        // Every buffer is held, and the backend's receive waits for one.
+        for (0..64) |bid| w.br.take(@intCast(bid), 0, 1);
+        w.dispatch(posted(r.recv(1), negErrno(.NOBUFS), 0));
+        try std.testing.expectEqual(rearm.State.short_of_buffers, c.dirs[1].arm.state);
+        if (has == .unread) try std.testing.expectEqual(@as(usize, 1), linux.write(r.peer[1], "x", 1));
+        if (has == .ended) _ = linux.shutdown(r.peer[1], linux.SHUT.WR);
+        w.dispatch(posted(r.recv(0), 0, 0));
+    } else {
+        _ = try w.ring.submit();
+        _ = linux.shutdown(r.peer[0], linux.SHUT.WR);
+        if (has == .behind) try std.testing.expectEqual(@as(usize, 6), linux.write(r.peer[1], "answer", 6));
+        for (0..6) |_| if (c.state == .active) try lap(w);
+    }
+    errdefer std.debug.print("the backend had sent: {s}\n", .{@tagName(has)});
+    try std.testing.expectEqual(tcp.State.closing, c.state);
+    const reset = try resetsOnClose(r.fd[0]);
+    try std.testing.expectEqual(reset, try resetsOnClose(r.fd[1]));
+    switch (has) {
+        .nothing, .ended => try std.testing.expect(!reset),
+        .unread => try std.testing.expect(reset),
+        .behind => {
+            // What the relay sent on its way out counts.
+            _ = try w.ring.submit();
+            try std.testing.expect(reset or readAll(r.peer[0]) == 6);
+        },
+    }
+}
+
 // The drain deadline and the 2 s grace are the worker's own, the tick only
 // its cadence. A tick longer than the grace (#184's smoke: `tick 5s`,
 // `drain_timeout 3s`) left the forced close to the first tick past the
