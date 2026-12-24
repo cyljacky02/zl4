@@ -312,6 +312,8 @@ pub const Worker = struct {
     judged_at: u64 = 0,
     /// This lap's completions so far, a tick's aside (`dispatchReady`).
     came: usize = 0,
+    /// Enters that have failed one after the other, for whatever reason.
+    failed_enters: u32 = 0,
     /// Entries were in the ring at the last look (`noteUntaken`).
     enter_short: bool = false,
     /// The eventfd read must not be silently lost to a full SQ either.
@@ -6393,6 +6395,43 @@ test "a drain whose first lap at the deadline comes later than the grace closes 
                 if (s != .busy) break s;
             } else .busy;
             try std.testing.expectEqual(Worker.Settle.retired, end);
+        }
+    }.scenario);
+}
+
+// One failed enter says nothing, and the next lap judges. When none works any
+// more, no lap would: the worker gives up at the end of the grace all the same,
+// and what it leaves to the kernel does not pass for a whole stream.
+test "a drain whose every enter fails gives up at the end of the grace, and resets what holds bytes" {
+    try Fixture.inChild(.{}, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            w.listeners[0].arm = .{};
+            const r = try Relayed.open(fx);
+            w.now = sys.nowMs();
+            fx.stop.store(true, .release);
+            w.beginDrain();
+            w.conns.at(r.ci).dirs[1].send.arrived(tcp.sendEnv(w, r.ci, 1), 0, 100);
+            var cqes: [8]linux.io_uring_cqe = undefined;
+            const past = fx.cfg.drain_timeout_ms + Worker.retire_grace_ms;
+            // Inside the grace, however many fail.
+            w.drain_deadline -= past - 500;
+            w.abandon_at -= past - 500;
+            for (0..100) |_| {
+                w.completeLap(&cqes, false);
+                try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+            }
+            // Past it, after a lap that worked, a few that fail say nothing.
+            w.failed_enters = 0;
+            w.drain_deadline -= 600;
+            w.abandon_at -= 600;
+            for (0..64) |_| {
+                w.completeLap(&cqes, false);
+                try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+            }
+            w.completeLap(&cqes, false);
+            try std.testing.expectEqual(Worker.Settle.abandoned, w.settle());
+            try r.expectResets(true, true);
         }
     }.scenario);
 }
