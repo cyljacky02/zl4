@@ -957,7 +957,7 @@ pub fn retry(w: *Worker, ci: u32) void {
 /// (`Worker.noteUntaken`).
 ///
 /// It is judged once all that had arrived has been dispatched, so the socket
-/// says what is left (`Worker.dispatchReady`).
+/// says what is left (`Worker.judge`).
 ///
 /// Ended with bytes a peer has not taken, or that zl4 has not read, a stream
 /// is `cut` short. A relay with nothing left to pass on ends with a FIN.
@@ -966,7 +966,7 @@ pub fn onTimeout(w: *Worker, ci: u32) void {
     if (c.state == .free or c.state == .closing) return;
     const lc = w.listeners[c.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
-    const idle = w.now -| c.last_ms;
+    const idle = w.judged_at -| c.last_ms;
     if (idle < lc.idle_timeout_ms)
         return w.conn_wheel.push(w.conns.items, ci, lc.idle_timeout_ms - idle);
     if (!waitsForUs(w, ci)) {
@@ -1753,7 +1753,7 @@ fn tickAfter(t: *TestWorker, ms: u64) void {
     @import("test_worker.zig").kernelHas(&t.w);
     t.w.now += ms;
     t.fail((UD{ .op = .tick }).pack(), .TIME, 0);
-    t.w.expire();
+    t.w.judgeNow();
 }
 
 // #185. A receive with no buffer to take waits for zl4, not for its peer. The

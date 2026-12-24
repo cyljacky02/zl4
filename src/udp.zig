@@ -1070,7 +1070,7 @@ pub fn onTimeout(w: *Worker, si: u32) void {
     if (s.state != .open) return;
     const lc = w.listeners[s.lid].cfg;
     if (lc.idle_timeout_ms == 0) return;
-    if (w.now -| s.last_ms >= lc.idle_timeout_ms) {
+    if (w.judged_at -| s.last_ms >= lc.idle_timeout_ms) {
         if (!waitsForUs(w, s)) {
             w.stats.timeouts.inc();
             return closeSession(w, si);
@@ -1081,7 +1081,7 @@ pub fn onTimeout(w: *Worker, si: u32) void {
     // A return receive a full submission queue left unarmed is armed
     // again here; one parked for buffers waits for their flush.
     armUpstreamRecv(w, si);
-    w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms - (w.now -| s.last_ms));
+    w.sess_wheel.push(w.sessions.items, si, lc.idle_timeout_ms - (w.judged_at -| s.last_ms));
 }
 
 /// Whether something waits for zl4 that may be this session's: a reply on its
@@ -1345,11 +1345,13 @@ const Relay = struct {
         var dispatched: u64 = 0;
         var done = false;
         while (true) {
-            _ = try self.w.ring.submit_and_wait(@intFromBool(!done));
+            _ = try self.w.ring.submit_and_wait(@intFromBool(!done and self.w.judge_left == 0));
             if (self.stall) sys.sleepMs(ms + 5);
-            self.w.now = sys.nowMs();
             var batch: [256]linux.io_uring_cqe = undefined;
             const got = try self.w.ring.copy_cqes(&batch, 0);
+            // Read after the copy, as `Worker.nextBatch` does (#187).
+            self.w.now = sys.nowMs();
+            const before = dispatched;
             for (batch[0..got]) |cqe| {
                 if (cqe.user_data == timer_ud) {
                     done = true;
@@ -1358,9 +1360,9 @@ const Relay = struct {
                 self.w.dispatch(cqe);
                 dispatched += 1;
             }
-            self.w.expire();
             self.w.publishBuffers();
-            if (done and self.w.ring.sq_ready() == 0) return dispatched;
+            self.w.judge(@intCast(dispatched - before));
+            if (done and self.w.ring.sq_ready() == 0 and self.w.judge_left == 0) return dispatched;
         }
     }
 
@@ -1717,7 +1719,11 @@ fn datagramBehindTick(r: *Relay, waiting: Waiting, comptime batch: usize, ahead:
         try std.testing.expectEqual(@as(usize, 7), linux.write(r.client, "waiting", 7));
     } else try r.answer(&peer, "waiting");
     var cqes: [batch]linux.io_uring_cqe = undefined;
-    w.dispatchReady(&cqes);
+    while (true) {
+        _ = try w.waitForCompletions();
+        w.completeLap(&cqes, true);
+        if (w.judge_left == 0) break;
+    }
     try std.testing.expectEqual(@as(u32, 1) + @intFromBool(ahead > 0), w.sessions.live);
     try std.testing.expectEqual(@as(u64, 0), r.stats.timeouts.get());
     if (ahead > 0) return;
