@@ -1264,8 +1264,10 @@ pub const Worker = struct {
             self.armControls();
             self.stats.loop_iterations.inc();
             self.stats.enters.inc();
+            var entered = false;
             if (self.waitForCompletions()) |_| {
                 enter_errors = 0;
+                entered = true;
             } else |e| switch (e) {
                 error.SignalInterrupt, error.CompletionQueueOvercommitted => {},
                 else => {
@@ -1281,8 +1283,7 @@ pub const Worker = struct {
                 },
             }
 
-            self.dispatchReady(&cqes);
-            self.finishLap();
+            self.completeLap(&cqes, entered);
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
             // A completion queue that overflows is stashed by the kernel
@@ -1373,6 +1374,13 @@ pub const Worker = struct {
         std.debug.assert(self.control_inflight > 0);
         // Wrapping keeps a miscount failing safe: never settled, abandoned.
         self.control_inflight -%= 1;
+    }
+
+    /// A lap once the ring was entered: whether that worked is `entered`.
+    pub fn completeLap(self: *Worker, buf: []linux.io_uring_cqe, entered: bool) void {
+        _ = entered;
+        self.dispatchReady(buf);
+        self.finishLap();
     }
 
     /// The rest of a lap once its completions are dispatched: ask again for
@@ -5836,13 +5844,16 @@ const Relayed = struct {
     peer: [2]sys.fd_t,
 
     fn open(fx: *Fixture) !Relayed {
+        var pairs: [2][2]sys.fd_t = undefined;
+        for (&pairs) |*pair|
+            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, pair)));
+        return on(fx, pairs);
+    }
+
+    /// On the client's pair of sockets and the backend's: zl4's, and the peer's.
+    fn on(fx: *Fixture, pairs: [2][2]sys.fd_t) !Relayed {
         const w = &fx.w;
-        var r: Relayed = .{ .ci = w.conns.alloc().?, .fd = undefined, .peer = undefined };
-        for (&r.fd, &r.peer) |*fd, *peer| {
-            var pair: [2]sys.fd_t = undefined;
-            try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair)));
-            fd.*, peer.* = pair;
-        }
+        const r: Relayed = .{ .ci = w.conns.alloc().?, .fd = .{ pairs[0][0], pairs[1][0] }, .peer = .{ pairs[0][1], pairs[1][1] } };
         w.conns.at(r.ci).* = .{ .gen = 3, .state = .active, .fd_c = r.fd[0], .fd_u = r.fd[1], .last_ms = w.now };
         if (fx.lc.idle_timeout_ms > 0) w.conn_wheel.push(w.conns.items, r.ci, fx.lc.idle_timeout_ms);
         for (0..2) |dir| tcp.armRecv(w, r.ci, @intCast(dir));
@@ -5859,6 +5870,24 @@ const Relayed = struct {
     }
 };
 const resetsOnClose = @import("test_worker.zig").resetsOnClose;
+
+/// One lap of `run`: enter the ring, and what follows.
+fn lap(w: *Worker) !void {
+    var cqes: [Worker.CQE_BATCH]linux.io_uring_cqe = undefined;
+    _ = try w.waitForCompletions();
+    w.completeLap(&cqes, true);
+}
+
+/// Everything `peer` can read now.
+fn readAll(peer: sys.fd_t) usize {
+    var into: [8192]u8 = undefined;
+    var got: usize = 0;
+    while (true) {
+        const rc = linux.recvfrom(peer, &into, into.len, linux.MSG.DONTWAIT, null, null);
+        if (linux.errno(rc) != .SUCCESS or rc == 0) return got;
+        got += rc;
+    }
+}
 
 /// The kernel posts the tick's completion now, and `after` more behind it.
 /// What the test's sockets get from here on comes behind those.
@@ -5909,6 +5938,108 @@ fn bytesBehindTick(fx: *Fixture, between: u32, comptime batch: usize) !void {
     try std.testing.expectEqual(tcp.State.closing, w.conns.at(r.ci).state);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
     try r.expectResets(false, false);
+}
+
+// Waiting for what has arrived, the worker went on receiving without a lap
+// that sends: a relay at full speed filled the whole arena on every tick with
+// a deadline due (bufs_held 320 -> 7,800 of 8,192).
+test "with a deadline due, a lap takes in no more than any other before it passes it on" {
+    try Fixture.inChild(.{ .ring_flags = kernel.ring_flags, .sq_entries = 128 }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const bulk = try Relayed.open(fx);
+            fx.lc.idle_timeout_ms = 50;
+            const idle = try Relayed.open(fx);
+            _ = try w.ring.submit();
+            sys.sleepMs(100);
+            const bytes: [45 * 4096]u8 = @splat('b');
+            try postTick(w, 0);
+            try std.testing.expectEqual(bytes.len, linux.write(bulk.peer[0], &bytes, bytes.len));
+            var got: usize = 0;
+            for (0..20) |_| {
+                const before = w.br.held;
+                try lap(w);
+                // One run of a multishot receive.
+                if (w.br.held > before + 33) std.debug.print("one lap took in {d} buffers\n", .{w.br.held - before});
+                try std.testing.expect(w.br.held <= before + 33);
+                got += readAll(bulk.peer[1]);
+            }
+            try std.testing.expectEqual(bytes.len, got);
+            // The deadline is judged all the same.
+            try std.testing.expect(w.conns.at(idle.ci).state != .active);
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.timeouts.get());
+            try std.testing.expectEqual(tcp.State.active, w.conns.at(bulk.ci).state);
+        }
+    }.scenario);
+}
+
+// What had arrived is not known to have been dispatched.
+test "a lap whose enter failed judges no deadline" {
+    try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            fx.lc.idle_timeout_ms = 50;
+            const r = try Relayed.open(fx);
+            w.now += 100;
+            var cqes: [8]linux.io_uring_cqe = undefined;
+            sys.sleepMs(100);
+            w.dispatch(posted(.{ .op = .tick }, negErrno(.TIME), 0));
+            for (0..3) |_| {
+                // The ring is not enabled yet.
+                try std.testing.expectEqual(linux.E.BADFD, linux.errno(linux.io_uring_enter(w.ring.fd, 0, 0, linux.IORING_ENTER_GETEVENTS, null)));
+                w.completeLap(&cqes, false);
+                try std.testing.expectEqual(tcp.State.active, w.conns.at(r.ci).state);
+            }
+            try fx.ringAccepts();
+            for (0..3) |_| try lap(w);
+            try std.testing.expectEqual(tcp.State.closing, w.conns.at(r.ci).state);
+        }
+    }.scenario);
+}
+
+// 45 buffers unread and then the end, all there before the kernel first looks:
+// the receive runs again after the 33rd, and finds the last bytes.
+test "however a stream ends behind a long run of its bytes, the relay does not stand" {
+    inline for (.{ Ending.end, Ending.end_reset, Ending.reset }) |how| {
+        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags, .sq_entries = 128 }, struct {
+            fn scenario(fx: *Fixture) !void {
+                try endsBehindRun(fx, how);
+            }
+        }.scenario);
+    }
+}
+const Ending = @import("test_worker.zig").Ending;
+
+fn endsBehindRun(fx: *Fixture, how: Ending) !void {
+    const w = &fx.w;
+    const tcpPair = @import("test_worker.zig").tcpPair;
+    const r = try Relayed.on(fx, .{ try tcpPair(1 << 20), try tcpPair(1 << 20) });
+    _ = try w.ring.submit();
+    const bytes: [45 * 4096 + 100]u8 = @splat('b');
+    var sent: usize = 0;
+    while (sent < bytes.len) {
+        const rc = linux.write(r.peer[0], bytes[sent..].ptr, bytes.len - sent);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        sent += rc;
+    }
+    sys.sleepMs(20);
+    how.of(r.peer[0]);
+    sys.sleepMs(20);
+    const c = w.conns.at(r.ci);
+    var got: usize = 0;
+    for (0..60) |_| {
+        try lap(w);
+        got += readAll(r.peer[1]);
+        if (c.state != .active) break;
+    }
+    if (how == .reset) {
+        try std.testing.expectEqual(tcp.State.closing, c.state);
+        try std.testing.expectEqual(@as(u64, 1), fx.stats.peer_resets.get());
+        return;
+    }
+    try std.testing.expectEqual(bytes.len, got);
+    try std.testing.expect(c.dirs[0].flags.fin_sent);
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.peer_resets.get());
 }
 
 // An enter costs what the kernel takes for it, and a tick comes four times a
@@ -6078,6 +6209,42 @@ fn heldRelayClosedAtDeadline(fx: *Fixture) !void {
     w.dispatch(posted(tick, negErrno(.CANCELED), 0));
     w.dispatch(tick_cancel);
     try std.testing.expectEqual(Worker.Settle.retired, w.settle());
+}
+
+// A worker held up from the drain's start until past the grace gave up on its
+// first lap, without having closed anything: exit 1, and the kernel's closes
+// told each peer that a part was the whole.
+test "a drain whose first lap at the deadline comes later than the grace closes what is left before the grace runs" {
+    try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            w.listeners[0].arm = .{};
+            const r = try Relayed.open(fx);
+            w.armTick();
+            _ = try w.ring.submit();
+            w.now = sys.nowMs();
+            fx.stop.store(true, .release);
+            w.beginDrain();
+            // Held up for the drain, the grace and 700 ms.
+            const held_up = fx.cfg.drain_timeout_ms + Worker.retire_grace_ms + 700;
+            w.drain_deadline -= held_up;
+            w.abandon_at -= held_up;
+            var laps: u32 = 0;
+            while (w.conns.at(r.ci).state == .active) : (laps += 1) {
+                try std.testing.expect(laps < 10);
+                try lap(w);
+                try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+            }
+            try std.testing.expect(w.abandon_at >= sys.nowMs() + Worker.retire_grace_ms - 500);
+            // Nothing holds it up any more, and it ends cleanly.
+            const end = while (laps < 200) : (laps += 1) {
+                try lap(w);
+                const s = w.settle();
+                if (s != .busy) break s;
+            } else .busy;
+            try std.testing.expectEqual(Worker.Settle.retired, end);
+        }
+    }.scenario);
 }
 
 // The same, through the ring: a draining worker's wait must end by its next

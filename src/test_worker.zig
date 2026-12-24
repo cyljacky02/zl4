@@ -58,6 +58,40 @@ pub fn resetsOnClose(fd: sys.fd_t) !bool {
     return now.onoff != 0 and now.seconds == 0;
 }
 
+/// A TCP connection over loopback: the accepted end, which has room for
+/// `rcvbuf` bytes unread, and its peer.
+pub fn tcpPair(rcvbuf: i32) ![2]sys.fd_t {
+    const l = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(l);
+    try sys.setOpt(l, sys.SOL_SOCKET, linux.SO.RCVBUF, rcvbuf);
+    try sys.bind(l, try sys.Addr.parse("127.0.0.1:0"));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(l, 1)));
+    var ss: std.posix.sockaddr.storage = undefined;
+    const len = (try sys.localAddr(l)).toSockaddr(&ss);
+    const peer = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(peer, @ptrCast(&ss), len)));
+    const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    return .{ @intCast(rc), peer };
+}
+
+/// How a peer ends its stream.
+pub const Ending = enum {
+    open,
+    /// An end of stream.
+    end,
+    /// An end of stream, and then a reset: it had bytes unread, or got more.
+    end_reset,
+    reset,
+
+    pub fn of(how: Ending, peer: sys.fd_t) void {
+        if (how == .end or how == .end_reset) _ = linux.shutdown(peer, linux.SHUT.WR);
+        if (how != .end_reset and how != .reset) return;
+        sys.resetOnClose(peer);
+        sys.closeFd(peer);
+    }
+};
+
 pub const TestWorker = struct {
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),

@@ -1862,8 +1862,42 @@ test "relay: a relay whose send fails, or whose bytes came without a buffer, res
     };
 }
 
-/// `client` connects to a peer, which resets it.
-fn resetByPeer(client: sys.fd_t) !void {
+// A cancel can miss a send: the kernel tries one that waited for room again,
+// and between two tries it is nowhere a cancel looks. Left at that, the
+// connection and its buffers stay until the peer reads (6.12.115).
+test "relay: a send whose cancel found nothing is cancelled again until it has ended" {
+    for ([_]bool{ false, true }) |zero_copy| {
+        var t: TestWorker = undefined;
+        try t.init(.{ .zerocopy_min = @intFromBool(zero_copy) });
+        defer t.deinit();
+        const r = try openRelay(&t);
+        const bid = t.arrive(r.recv(0), "held", true);
+        const s = try expectSend(&t, if (zero_copy) .SEND_ZC else .SEND, r, 0, if (zero_copy) 0 else 0xFFFF, t.w.br.data(bid)[0..4]);
+        t.fail(r.recv(1), .CONNRESET, 0);
+        const receive = try expectCancel(&t, r.recv(0));
+        var cancel = try expectCancel(&t, s.user_data);
+        _ = try expectClose(&t, r, r.client);
+        _ = try expectClose(&t, r, r.backend);
+
+        // A multishot receive is always where a cancel finds it.
+        t.fail(receive.user_data, .NOENT, 0);
+        try t.expectNoSqe();
+        for (0..3) |_| {
+            t.fail(cancel.user_data, .NOENT, 0);
+            cancel = try expectCancel(&t, s.user_data);
+        }
+        // Found, running or not: the send ends by itself.
+        t.fail(cancel.user_data, .ALREADY, 0);
+        try t.expectNoSqe();
+        // Ended before the cancel came: nothing is left to cancel.
+        t.fail(s.user_data, .CANCELED, 0);
+        t.fail(cancel.user_data, .NOENT, 0);
+        try t.expectNoSqe();
+    }
+}
+
+/// `client` connects to a peer, which ends its stream like `how`.
+fn endedByPeer(client: sys.fd_t, how: Ending) !void {
     const l = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     defer sys.closeFd(l);
     try sys.bind(l, try sys.Addr.parse("127.0.0.1:0"));
@@ -1873,22 +1907,27 @@ fn resetByPeer(client: sys.fd_t) !void {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&ss), len)));
     const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
-    sys.resetOnClose(@intCast(rc));
-    sys.closeFd(@intCast(rc));
+    how.of(@intCast(rc));
 }
+const Ending = @import("test_worker.zig").Ending;
 
 // io_uring runs a multishot receive again after every 33rd completion that
 // says more is waiting. A reset that came before that run is not reported if
 // the run finds the socket's last bytes: the relay stood, its other peer
-// waiting for what would never come.
+// waiting for what would never come. A stream that ended first was whole, and
+// a receive says so, whatever came after its end.
 test "relay: a reset the kernel keeps to itself behind the last bytes of a long run ends the relay" {
-    for ([_]struct { u32, bool, State }{ .{ 33, true, .closing }, .{ 32, true, .active }, .{ 33, false, .active }, .{ 50, true, .closing }, .{ 0, true, .active } }) |c| {
-        const run, const reset, const then = c;
+    for ([_]struct { u32, Ending, State }{
+        .{ 33, .reset, .closing },    .{ 32, .reset, .active }, .{ 33, .open, .active },
+        .{ 50, .reset, .closing },    .{ 0, .reset, .active },  .{ 33, .end, .active },
+        .{ 33, .end_reset, .active },
+    }) |c| {
+        const run, const how, const then = c;
         var t: TestWorker = undefined;
         try t.init(.{});
         defer t.deinit();
         const r = try openRelay(&t);
-        if (reset) try resetByPeer(r.client);
+        if (how != .open) try endedByPeer(r.client, how);
         for (0..run) |_| _ = t.arriveWith(r.recv(0), "more", true, linux.IORING_CQE_F_SOCK_NONEMPTY);
         try std.testing.expectEqual(State.active, r.state(&t));
         _ = t.arrive(r.recv(0), "last", true);
