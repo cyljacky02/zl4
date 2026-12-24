@@ -138,3 +138,29 @@ already supports.
 - **Scope.** That review and that branch. It is not a general permission to
   file issues or open pull requests.
 - **Reopen when** a later review produces findings: ask again.
+
+## 2026-12-25: #167 is delivered for its reliability work, and cells go
+
+- **Decision.** The owner accepted the recommendation of 2026-12-25: #167 is
+  narrowed to its reliability work and accepted and merged for that; #184 is
+  stopped; a UDP reply that finds the socket's send buffer full is dropped and
+  counted, not kept waiting. The owner added that cells may be removed too if
+  they have no tangible benefit.
+- **Why.** Cells were built against one service starving another. That came
+  from replies that wait for room and hold shared relay buffers meanwhile.
+  Without the wait, and without a cell, the other services are as good as
+  behind NGINX, and better than with a cell. It also needs congestion at this
+  host's own egress: a slow link further on disturbs nobody.
+- **What was found after the answer.** One benefit is real and nothing else
+  gives it: a limit on one UDP service's flows and source ports. Without it a
+  flood of new clients at one service leaves every other UDP service without
+  source ports, in two processes and in NGINX without `limit_conn` alike. It
+  needs a limit for each listener, not cells.
+- **Read as.** The framework goes (blocks, guarantees, budgets of buffers,
+  bytes and sends, declared objectives); `max_flows` and `max_source_ports`
+  stay, for each UDP listener. To be confirmed by the owner before the
+  removal is merged.
+- **Scope.** #167 and its tickets. No merge to main, release, tag or closing
+  of an issue follows from this.
+- **Reopen when** a measured case needs one budget over several listeners, or
+  services on one congested device need shares of it.
