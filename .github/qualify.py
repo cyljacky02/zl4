@@ -71,7 +71,7 @@ GROUPS = {
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
     '6 isolation': 'cell_budget negative_cell_budget_off credit',
-    '7 wire semantics': 'udp_reply_identity udp_reply_identity_controls udp_port_stranger udp_early_datagram udp_port_reuse',
+    '7 wire semantics': 'udp_reply_identity udp_reply_identity_controls udp_port_stranger udp_early_datagram udp_port_reuse relay_end',
     '8 shutdown': 'stop_deadline control_retirement udp_blocked udp_accounting lifecycle_receipts',
     '9 release evidence': 'negative_driver_outputs negative_policy_faults negative_together driver_selftests',
     'all together': 'together',

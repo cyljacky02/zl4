@@ -158,6 +158,10 @@ udp_port_reuse	time	the other run serves new clients at once
 udp_port_reuse	time	and no later than the rule asks
 udp_port_reuse	gave up	all of that within the distance
 udp_port_reuse	gave up	the run ended before the port had rested without the late datagram
+relay_end	gave up	everything was sent in time: *
+relay_end	gave up	zl4 holds bytes*
+relay_end	gave up	the stream is through*
+relay_end	gave up	more unread than one run of a receive takes: *
 udp_local_refusals	time	active checks kept reaching both backends
 udp_accounting	setup	delayed completion precondition
 udp_accounting	setup	did not overflow socket

@@ -268,7 +268,7 @@ SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_stat
 JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
-    udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_retiring
+    udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_retiring
     udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
 ADAPTER_PATCH = 'docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
@@ -384,6 +384,12 @@ SUITES = {
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry bound at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
     'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
+    'relay_end': runner('relay_end.sh', '''abort_held-down abort_held-up abort_unread-down abort_unread-up abort_empty-down
+        abort_empty-up drain_held-down drain_held-up half_close_off-down half_close_off-up
+        stalled_tcp-down stalled_tcp-up stalled_udp-down stalled_udp-up stalled_crowd-tcp
+        stalled_crowd-udp stalled_drain abort_reader-down abort_reader-up fin_abort-down
+        fin_abort-up fin_held-down fin_held-up idle_held-down idle_held-up drain_empty idle_empty
+        half_close_off_empty''', minutes=8),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
         'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')], readings=True),
