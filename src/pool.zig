@@ -144,6 +144,17 @@ pub fn Wheel(comptime T: type) type {
             items[idx].wheel_prev = NIL;
         }
 
+        /// Whether `advance` to `now` would return any.
+        pub fn due(self: *const Self, now: u64) bool {
+            var at = self.next_tick_at;
+            var n: u32 = 1;
+            while (now >= at and n <= self.mask + 1) : (n += 1) {
+                if (self.slots[(self.cur +% n) & self.mask] != NIL) return true;
+                at += self.tick_ms;
+            }
+            return false;
+        }
+
         /// Advance the hand to `now`, returning a chain of indices to examine.
         /// Walk it with `items[i].wheel_next`, capturing the next link before
         /// touching an entry, since the callback may re-push or free it.
@@ -208,6 +219,21 @@ pub const Rng = struct {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+test "wheel: due says what advance would return, and moves nothing" {
+    var items: [1]TestObj = .{.{}};
+    var w: Wheel(TestObj) = .{};
+    try w.init(64, 10, 1000);
+    defer w.deinit();
+    try std.testing.expect(!w.due(100_000));
+    w.push(&items, 0, 30);
+    for ([_]struct { u64, bool }{ .{ 1000, false }, .{ 1029, false }, .{ 1030, true }, .{ 100_000, true } }) |c|
+        try std.testing.expectEqual(c[1], w.due(c[0]));
+    try std.testing.expectEqual(NIL, w.advance(&items, 1029));
+    try std.testing.expect(!w.due(1029) and w.due(1030));
+    try std.testing.expectEqual(@as(u32, 0), w.advance(&items, 1030));
+    try std.testing.expect(!w.due(1030));
+}
 
 const TestObj = struct {
     free_next: u32 = 0,

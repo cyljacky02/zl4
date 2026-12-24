@@ -1459,8 +1459,11 @@ pub const Worker = struct {
         self.expire();
     }
 
+    /// Whether anything may be ended by a deadline now: what the wheels hold
+    /// for a tick that has come, or a connection at the drain deadline.
     fn deadlineToJudge(self: *const Worker) bool {
-        return self.expiry_due or (self.draining and self.now >= self.drain_deadline);
+        if (self.draining and self.now >= self.drain_deadline and self.conns.live != 0) return true;
+        return self.expiry_due and ((self.has_tcp and self.conn_wheel.due(self.now)) or (self.has_udp and self.sess_wheel.due(self.now)));
     }
 
     /// What a tick decides by a deadline, if one has come in this lap.
