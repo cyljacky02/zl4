@@ -5908,6 +5908,28 @@ fn bytesBehindTick(fx: *Fixture, between: u32, comptime batch: usize) !void {
     try r.expectResets(false, false);
 }
 
+// An enter costs what the kernel takes for it, and a tick comes four times a
+// second or oftener: with nothing to end, it asks for nothing.
+test "a tick with no deadline to judge does not enter the kernel again" {
+    inline for (.{ .{ 0, false }, .{ 60_000, false }, .{ 50, true } }) |c| {
+        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
+            fn scenario(fx: *Fixture) !void {
+                const w = &fx.w;
+                fx.lc.idle_timeout_ms = c[0];
+                const r = try Relayed.open(fx);
+                _ = try w.ring.submit();
+                sys.sleepMs(100);
+                try postTick(w, 0);
+                // It arrives, and is posted only when the kernel is entered.
+                try std.testing.expectEqual(@as(usize, 7), linux.write(r.peer[0], "in time", 7));
+                var cqes: [8]linux.io_uring_cqe = undefined;
+                w.dispatchReady(&cqes);
+                try std.testing.expectEqual(@as(u64, if (c[1]) 2 else 1), fx.stats.cqes.get());
+            }
+        }.scenario);
+    }
+}
+
 // Nothing of the relay's is behind the tick, only more completions than a lap
 // can be asked to look through first.
 test "a flood of completions does not put idle_timeout off" {
