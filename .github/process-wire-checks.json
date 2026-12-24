@@ -1,21 +1,19 @@
 {
  "made_by": "process_wire.py checks EVIDENCE...; not by hand",
  "made_from": [
-  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.12 aarch64 adapter",
-  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.12 aarch64 product",
-  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.18 aarch64 adapter",
-  "5e76efb7741b1677b8b0c43af96110fdbc660b97 6.18 aarch64 product",
-  "9cdc3ba228d631acd59d89585889e3dbb036d2f9 6.12 aarch64 product",
-  "9cdc3ba228d631acd59d89585889e3dbb036d2f9 6.18 aarch64 product",
-  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.12 aarch64 product",
-  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.12 x86_64 product",
-  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.18 aarch64 product",
-  "e7aa11234a41dfef58c8c56fa13c6ab496033fb6 6.18 x86_64 product"
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 aarch64 adapter",
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 aarch64 product",
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 x86_64 product",
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 adapter",
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 product",
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 x86_64 product",
+  "fa28910d9439cb895d92426b22027ecf6bbb95ce 6.12 aarch64 product",
+  "fa28910d9439cb895d92426b22027ecf6bbb95ce 6.18 aarch64 product"
  ],
  "suites": {
   "negative_driver_outputs": [
    {
-    "cases": "plan_wire staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse udp_blocked",
+    "cases": "plan_wire staged_start cell_wire listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_blocked",
     "checks": [
      "also_ok",
      "also_status",
@@ -4070,6 +4068,132 @@
      "no port is held after the exit",
      "one descriptor each",
      "they are no sessions, and their slots are free",
+     "zl4 stops cleanly"
+    ]
+   }
+  ],
+  "relay_end": [
+   {
+    "cases": "abort_held-down abort_held-up",
+    "checks": [
+     "a direct connection ends the same way",
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "what it has is not the whole",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "abort_unread-down abort_unread-up",
+    "checks": [
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "abort_empty-down abort_empty-up",
+    "checks": [
+     "a direct connection ends the same way",
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "zl4 counts how it ended",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "drain_held-down drain_held-up",
+    "checks": [
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "the sender has only what was sent, in order",
+     "the sender reads an error after it, not an end of stream",
+     "what it has is not the whole",
+     "zl4 stops cleanly at the drain deadline"
+    ]
+   },
+   {
+    "cases": "half_close_off-down half_close_off-up idle_held-down idle_held-up",
+    "checks": [
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "what it has is not the whole",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "stalled_tcp-down stalled_tcp-up stalled_udp-down stalled_udp-up stalled_crowd-tcp stalled_crowd-udp",
+    "checks": [
+     "none was ended as idle",
+     "silent since, they end by idle_timeout",
+     "what was sent in time arrives, on the relay or flow it was sent on",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "stalled_drain",
+    "checks": [
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "abort_reader-down abort_reader-up",
+    "checks": [
+     "a direct connection ends the same way",
+     "the sender has only what was sent, in order",
+     "the sender reads an error after it, not an end of stream",
+     "zl4 counts how it ended",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "fin_abort-down fin_abort-up",
+    "checks": [
+     "the reader has all that was sent, in order",
+     "the reader reads an end of stream after it",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "fin_held-down fin_held-up",
+    "checks": [
+     "a direct connection ends the same way",
+     "the reader has all that was sent, in order",
+     "the reader reads an end of stream after it",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "drain_empty",
+    "checks": [
+     "the reader has all that was sent, in order",
+     "the reader reads an end of stream after it",
+     "the sender has all that was sent, in order",
+     "the sender reads an end of stream after it",
+     "zl4 stops cleanly at the drain deadline"
+    ]
+   },
+   {
+    "cases": "idle_empty half_close_off_empty",
+    "checks": [
+     "the reader has all that was sent, in order",
+     "the reader reads an end of stream after it",
+     "the sender has all that was sent, in order",
+     "the sender reads an end of stream after it",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
      "zl4 stops cleanly"
     ]
    }
