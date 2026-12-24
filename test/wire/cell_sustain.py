@@ -646,7 +646,7 @@ def run(lab, plan, p, row, broken, scratch):
             t=round(time.monotonic() - t0, 3), receives_missing=None if armed is None else due - armed,
             held=val(m, 'zl4_bufs_held'), pending=total(m, 'zl4_udp_pending'),
             cell_held=val(m, 'zl4_cell_buffers_held', cell='bulk'), cell_pending=val(m, 'zl4_cell_pending', cell='bulk'),
-            cell_flows=val(m, 'zl4_cell_flows', cell='bulk'), sessions=val(m, 'zl4_udp_sessions_active'), udp_sendq=udp_t,
+            cell_flows=val(m, 'zl4_cell_flows', cell='bulk'), cell_active=val(m, 'zl4_cell_flows_active', cell='bulk'), sessions=val(m, 'zl4_udp_sessions_active'), udp_sendq=udp_t,
             tcp_sendq=sum(s['w'] for s in socks if s['proto'] == 't'), receiveq=sum(s['r'] for s in socks),
             unread=sum(s['unread'] for s in socks if not s['listen']),
             threads=status('Threads'), quiet_drops=sum(s['d'] for s in socks if s['proto'] == 'u' and s['port'] == plan.q[1]),
@@ -832,10 +832,19 @@ def run(lab, plan, p, row, broken, scratch):
             rule('cell_within_its_cap', own is not None and own <= CAP, f'{own} buffers held at most, cap {CAP}')
             valid('cell_at_its_cap', own == CAP and shed, f'{row["cell"]}, shed {shed}')
             rule('positive_credit_throughout', peak < plan.count, f'{peak} of {plan.count} buffers held')
-            # A flow that ends has nowhere to send a reply that comes just then.
-            own = {k: v for k, v in rejected.items() if not (cohorts and k == '{direction="down",reason="closing"}')}
-            rule('shed_only_for_the_cell', shed == sum(own.values()) and all('reason="budget"' in k for k in own),
-                 f'cell shed {shed}, rejected {rejected}')
+            # A flow that ends has nowhere to send a reply that comes just
+            # then. And where a few flows carry the whole offer, one can have
+            # the 64 replies under way that zl4 allows a flow (MAX_INFLIGHT)
+            # before the cell is at its cap. Neither is the cell's to count.
+            flows_own = ('{direction="down",reason="closing"}', '{direction="down",reason="backlog"}') if cohorts else ()
+            own = {k: v for k, v in rejected.items() if k not in flows_own}
+            # The reason names no cell. So every flow but the quiet one is the
+            # cell's. A flow lasts over a second, ten looks; one look, and the
+            # next, can fall amid the end of a whole cohort.
+            outside = [s['sessions'] - (s['cell_active'] or 0) for s in samples]
+            outside = max(min(outside[i:i + 5]) for i in range(len(outside) - 4))
+            rule('shed_only_for_the_cell', shed == sum(own.values()) and all('reason="budget"' in k for k in own) and outside <= 1,
+                 f'cell shed {shed}, rejected {rejected}, UDP flows outside the cell {outside}')
         else:
             valid('arena_exhausted', peak == plan.count, f'{peak} of {plan.count} buffers held at most')
         if cohorts:

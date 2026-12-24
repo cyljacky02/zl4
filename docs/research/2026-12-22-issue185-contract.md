@@ -26,6 +26,18 @@ No bound, row or repetition here is changed; `test/wire/relay_end.py` shows it
 had arrived but were not held, and the limit in the table: a peer whose own
 bytes zl4 has not read is reset by the kernel, its whole stream or not.
 
+**A check corrected on 2026-12-24, before any counted row of the next candidate,
+after counted rows of earlier ones and a red row of a rehearsal had been
+seen.** `shed_only_for_the_cell` took `budget` as the only reason. The promise
+below says "each counted under its reason", and zl4 refuses a flow a 65th
+datagram under way as `backlog`. In `retired` 16 new flows a second carry the
+whole offer, and one reaches that now and then: in 13 of 120 rows of `4ab9e8b9`
+and 11 of 120 of its successor, in turn on a busy host, every time replies of
+the busy listeners, with the quiet services whole. Such replies are now left
+out in `retired`, as those of a flow that ends are, and nowhere else. In return
+the check asks that no UDP flow but the quiet one is outside the cell, which
+no check did. No bound is changed.
+
 ## What is promised
 
 Isolation **between listeners in different cells**, where the busy ones are
