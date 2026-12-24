@@ -22,7 +22,9 @@ and a tick could end a relay or a flow as idle ahead of bytes that had arrived
 in time. The exception for TCP bytes named `idle_timeout` alone, and said
 nothing of these. The promise now covers them, and nothing in it is narrowed.
 No bound, row or repetition here is changed; `test/wire/relay_end.py` shows it
-(#193, group 7).
+(#193, group 7). Two reviews the same day added `half_close off` over bytes that
+had arrived but were not held, and the limit in the table: a peer whose own
+bytes zl4 has not read is reset by the kernel, its whole stream or not.
 
 ## What is promised
 
@@ -36,7 +38,7 @@ buffers. For each valid repetition, UDP and TCP judged apart:
 | After the overload ends | every message sent from **1 s** after it on answered within 50 ms |
 | Backlog | within **10 s** nothing held, pending or parked: no relay buffer, no UDP send, no byte unread or unsent on a zl4 UDP socket, and no receive parked: the kernel has one for every UDP listener, UDP flow and direction of a TCP relay. From 3 s after the relief every busy flow there is has one exchange of its own, answered within 1 s |
 | Shedding | only in the overloaded cell, whole datagrams, each counted under its reason |
-| TCP bytes | never lost, altered or cut short, on any relay. A relay is cut short only when a peer aborts or its connection fails, when `idle_timeout` ends it because its peer took none of the bytes zl4 held for it, at the drain deadline, or by `half_close off`. It is then reset, so that no peer reads an end of stream after a part, unless it was sent its own whole stream before, and counted (`zl4_peer_resets`, `zl4_io_errors`, `zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too; the last two ends have no counter of their own) |
+| TCP bytes | never lost, altered or cut short, on any relay. A relay is cut short only when a peer aborts or its connection fails, when `idle_timeout` ends it because its peer took none of the bytes zl4 held for it, at the drain deadline, or by `half_close off`. It is then reset, so that no peer reads an end of stream after a part, unless it was sent its own whole stream before (the kernel still resets it if zl4 has not read all that it sent), and counted (`zl4_peer_resets`, `zl4_io_errors`, `zl4_timeouts`, or `zl4_local_wait_closed` when something else waited too; the last two ends have no counter of their own) |
 | A deadline | judged after everything that had arrived by then, however long zl4 itself was held up |
 
 **Refused, in words and not measured here:** isolation between clients of one

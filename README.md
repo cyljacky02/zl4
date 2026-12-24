@@ -632,10 +632,11 @@ A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
 clock again like one it relays: its peer was not silent.
 
 The deadline is judged after everything that had arrived by then, however long
-zl4 itself was held up: on the tick that brings it, zl4 first takes all the
-completions the kernel has, and judges the relays and sessions after those. A
-flood of completions does not put the judgement off for ever, since a tick
-takes no more of them than there can have been when it began.
+zl4 itself was held up. From the tick that brings it, the worker goes on with
+its work, lap by lap and without sleeping, and judges at the end of the first
+lap that brings nothing. Under load without a pause no such lap comes. Then it
+judges once as many completions have come as can have been waiting at the
+tick, so a flood does not put it off for ever.
 
 So a relay that is kept holds no buffer: it costs its slot and descriptors. It
 lasts until a buffer comes back, which the holders' own `idle_timeout` sees
@@ -644,28 +645,40 @@ the wait. `drain_timeout` and `stop_timeout` apply to every relay as before.
 
 ### How a relay ends
 
-A peer that reads an end of stream from zl4 has the whole stream. When a relay
-is cut before that, its connections are **reset**, and each peer reads an error
-after what it has (#185).
+A peer that reads an end of stream from zl4 has every byte that zl4 received
+for it (#185). It does not follow that the other peer had finished: a relay that
+is idle, or that a drain or `half_close off` ends, is closed normally if nothing
+is left to pass on, though a stream was still open. Where bytes are lost, or
+may be, the connections are **reset**, and a peer reads an error after what it
+has.
 
 | What ends the relay | The two connections |
 | --- | --- |
 | Both peers have ended their streams, and everything is passed on | closed normally |
 | A peer resets, or a receive or send fails | reset, whether zl4 held bytes or not: it cannot see what the kernel lost, nor whether the stream was whole |
-| `half_close off`, at the first end of stream | reset if zl4 still has bytes for the peer that ended its stream, else closed normally |
+| `half_close off`, at the first end of stream | reset if bytes are left to pass on the other way, held or not yet read, else closed normally |
 | `drain_timeout` | reset if bytes are left to pass on, held or not yet read, else closed normally |
 | `idle_timeout` | the same (above) |
 
-A peer that has already been sent its end of stream is always closed normally:
-its stream was whole, and a reset would take back what it has not read yet.
+A peer that has already been sent its end of stream is closed normally in every
+case: its stream was whole, and a reset would take back what it has not read
+yet.
 
-Three limits:
+Four limits:
 
+- The kernel resets such a peer all the same if zl4 has not read all that the
+  peer itself sent: Linux does so when a socket is closed with bytes unread.
+  What the peer had not read of its whole stream is then lost to it. An
+  example is a backend that answers, ends its stream and resets because the
+  client goes on uploading: a slow client gets part of the answer and an
+  error. zl4 does not read those bytes before it closes.
 - A backend that answers in full and then resets, without ending its stream
   first, gives a slow client a part of the answer and an error, as it does
   without a proxy.
-- A stop that `stop_timeout` cuts (status 3), or a kill, promises nothing: the
-  kernel closes the sockets, and a peer may read an end of stream after a part.
+- A stop that `stop_timeout` cuts (status 3), one that a worker gives up
+  (status 1, see "Graceful shutdown"), or a kill, promises nothing for what is
+  then still open: the kernel closes the sockets, and a peer may read an end of
+  stream after a part.
 - A client whose backend connection failed, on every try, is closed normally
   with nothing in it.
 
@@ -1501,7 +1514,9 @@ stop's deadline, below, and pass it on):
    rather than reset.
 2. Established TCP connections keep running until they finish.
 3. Anything still alive after `drain_timeout` is ended, reset if it still has
-   bytes to pass on (see "How a relay ends"), at the deadline
+   bytes to pass on (see "How a relay ends"). What peers had sent by then is
+   read, and passed on as far as its peer takes it, before that is judged,
+   however long zl4 itself was held up. The worker does this at the deadline
    itself: a draining worker's wait ends by its drain deadline and by the
    bound in step 4, whatever `tick` is, so a `tick` longer than the grace
    does not push the close onto the lap that gives up. A deadline that has
@@ -1513,8 +1528,8 @@ stop's deadline, below, and pass it on):
    deadline, and last its own tick. A cancel's completion is not its
    target's. A cancel the ring refused is asked for again on the drain's
    next lap, which then comes within a millisecond, not at the next tick.
-   A worker still waiting `drain_timeout` + 2 s after the stop began gives
-   up: it keeps its memory, and the process exits 1 (`fatal:
+   A worker still waiting 2 s after it closed what was left at the drain
+   deadline gives up, however late it came to that: it keeps its memory, and the process exits 1 (`fatal:
    WorkerUnsettled`) instead of reporting a clean stop (#189).
    This grace is worker-local: the worker checks it only when it observes
    the stop and returns from its own system calls. A worker blocked inside

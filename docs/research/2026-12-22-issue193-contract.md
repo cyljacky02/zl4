@@ -50,10 +50,12 @@ known). The `NO-GO` stands: no row of `4ab9e8b9` counts for a later candidate.
 No bound, check, retry or number of rows is changed.
 
 **Changed on 2026-12-24 again, after counted rows of `4ab9e8b9` had been
-seen:** group 7 has one more suite, `relay_end`, 28 rows: how a relay ends, as
+seen:** group 7 has one more suite, `relay_end`, 34 rows: how a relay ends, as
 its peers read it, and that a deadline is judged after what has arrived. It
-shows what #185's contract promises since that day. `4ab9e8b9` fails 17 of the
-rows; the other 11 are controls. No other suite, bound or check is changed.
+shows what #185's contract promises since that day. `4ab9e8b9` fails 25 of the
+rows; the other 9 are controls. `negative_driver_outputs` has one more row, the
+planted outputs of that suite's driver, and names `lo_steer.sh` as no runner.
+No bound is changed, and no check of any other row.
 
 ## The candidate
 
