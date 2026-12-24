@@ -1,14 +1,14 @@
 {
  "made_by": "process_wire.py checks EVIDENCE...; not by hand",
  "made_from": [
+  "3a3018c15ba9685e9c75bbd99a1351749a3c6384 6.12 aarch64 product",
+  "3a3018c15ba9685e9c75bbd99a1351749a3c6384 6.18 aarch64 product",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 aarch64 adapter",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 aarch64 product",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 x86_64 product",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 adapter",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 product",
-  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 x86_64 product",
-  "fa28910d9439cb895d92426b22027ecf6bbb95ce 6.12 aarch64 product",
-  "fa28910d9439cb895d92426b22027ecf6bbb95ce 6.18 aarch64 product"
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 x86_64 product"
  ],
  "suites": {
   "negative_driver_outputs": [
@@ -4088,8 +4088,8 @@
    {
     "cases": "abort_unread-down abort_unread-up",
     "checks": [
-     "the reader has only what was sent, in order",
-     "the reader reads an error after it, not an end of stream",
+     "each reader has only what was sent, in order",
+     "each reader reads an error after it, not an end of stream",
      "zl4 counts how it ended",
      "zl4 ends the relay",
      "zl4 stops cleanly"
@@ -4102,6 +4102,18 @@
      "the reader has only what was sent, in order",
      "the reader reads an error after it, not an end of stream",
      "zl4 counts how it ended",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "abort_reader-down abort_reader-up",
+    "checks": [
+     "a direct connection ends the same way",
+     "the sender has only what was sent, in order",
+     "the sender reads an error after it, not an end of stream",
+     "what it has is not the whole",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
      "zl4 stops cleanly"
     ]
    },
@@ -4128,6 +4140,27 @@
     ]
    },
    {
+    "cases": "half_close_race-down half_close_race-up",
+    "checks": [
+     "each has all of it, or reads an error",
+     "each reader has only what was sent, in order",
+     "zl4 counts how it ended",
+     "zl4 ends the relay",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "cancel_missed-down cancel_missed-up",
+    "checks": [
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "what it has is not the whole",
+     "zl4 ends the relay",
+     "zl4 lets go of the connection and its buffers, though the reader reads nothing",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
     "cases": "stalled_tcp-down stalled_tcp-up stalled_udp-down stalled_udp-up stalled_crowd-tcp stalled_crowd-udp",
     "checks": [
      "none was ended as idle",
@@ -4137,20 +4170,19 @@
     ]
    },
    {
-    "cases": "stalled_drain",
+    "cases": "stalled_drain stalled_grace-arrived",
     "checks": [
-     "the reader has only what was sent, in order",
-     "the reader reads an error after it, not an end of stream",
+     "the reader has all that was sent, in order",
+     "the reader reads an end of stream after it",
      "zl4 stops cleanly"
     ]
    },
    {
-    "cases": "abort_reader-down abort_reader-up",
+    "cases": "stalled_grace-held",
     "checks": [
-     "a direct connection ends the same way",
-     "the sender has only what was sent, in order",
-     "the sender reads an error after it, not an end of stream",
-     "zl4 counts how it ended",
+     "the reader has only what was sent, in order",
+     "the reader reads an error after it, not an end of stream",
+     "what it has is not the whole",
      "zl4 stops cleanly"
     ]
    },
