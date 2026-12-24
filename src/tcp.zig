@@ -651,7 +651,11 @@ fn onRecv(w: *Worker, ci: u32, dir: u1, cqe: linux.io_uring_cqe) void {
         d.evidence_pause_open = false;
         d.evidence_pause_sequence = 0;
     }
-    if (!more) w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
+    if (more) return;
+    const other = &c.dirs[1 - dir];
+    if (c.state == .active and other.flags.eof and other.send.status() == .empty and !w.listeners[c.lid].cfg.half_close)
+        return maybeFin(w, ci, 1 - dir);
+    w.receiveEnded(Worker.connArm(ci, dir), wrk.outOfBuffers(cqe));
 }
 
 fn recvFailed(w: *Worker, ci: u32, dir: u1, e: linux.E) void {
@@ -787,9 +791,13 @@ fn maybeFin(w: *Worker, ci: u32, dir: u1) void {
 
     const lc = w.listeners[c.lid].cfg;
     if (!lc.half_close) {
-        // This direction is done; what the other one holds is lost.
-        if (c.dirs[1 - dir].send.status() == .empty) beginClose(w, ci) else cut(w, ci);
-        return;
+        // The relay ends here, and what the other direction has is lost. Some
+        // of it may be in completions behind this one, where nothing shows
+        // it. So its receive is cancelled first: its last completion comes
+        // behind them, and leads here again (`onRecv`).
+        const other = 1 - dir;
+        if (c.dirs[other].arm.inFlight()) return w.cancelFor(c, recvUd(ci, other, c.gen));
+        return forceClose(w, ci);
     }
 
     d.flags.fin_sent = true;
@@ -825,13 +833,19 @@ fn cut(w: *Worker, ci: u32) void {
     beginClose(w, ci);
 }
 
-/// End a relay that is there at the drain deadline: cut if anything is left
-/// to pass on, held here or not yet read. Bytes only pinned for a zero-copy
-/// notification are the kernel's already.
+/// End a relay that is there at the drain deadline, or at the first end of
+/// stream without `half_close`: cut if anything is left to pass on, held here
+/// or not yet read, a reset included. An end of stream not yet read leaves
+/// nothing. Bytes only pinned for a zero-copy notification are the kernel's
+/// already.
 pub fn forceClose(w: *Worker, ci: u32) void {
     const c = w.conns.at(ci);
     if (c.state == .active) for (&c.dirs, 0..) |*d, dir| {
-        if (d.send.status() != .empty or (!d.flags.eof and sys.readable(srcFd(c, @intCast(dir))))) return cut(w, ci);
+        if (d.send.status() != .empty) return cut(w, ci);
+        if (!d.flags.eof) switch (sys.peek(srcFd(c, @intCast(dir)))) {
+            .bytes, .failed => return cut(w, ci),
+            .nothing, .end => {},
+        };
     };
     beginClose(w, ci);
 }
@@ -1570,8 +1584,12 @@ test "relay: without half_close, the first end of stream closes the relay" {
     const r = try openRelay(&t);
 
     t.complete(r.recv(0), 0, 0);
+    // The other receive ends first: its bytes may be behind this completion.
+    const cancel = try expectCancel(&t, r.recv(1));
+    try t.expectNoSqe();
+    t.complete(cancel.user_data, 0, 0);
+    t.fail(r.recv(1), .CANCELED, 0);
     const queued = [_]Sqe{
-        try expectCancel(&t, r.recv(1)),
         try expectClose(&t, r, r.client),
         try expectClose(&t, r, r.backend),
     };
@@ -1929,7 +1947,10 @@ fn endedByPeer(client: sys.fd_t, how: Ending) !sys.fd_t {
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(l, 1)));
     var ss: std.posix.sockaddr.storage = undefined;
     const len = (try sys.localAddr(l)).toSockaddr(&ss);
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(client, @ptrCast(&ss), len)));
+    switch (linux.errno(linux.connect(client, @ptrCast(&ss), len))) {
+        .SUCCESS, .INPROGRESS => {}, // the backend's socket does not wait
+        else => return error.TestConnectFailed,
+    }
     const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
     how.of(@intCast(rc));
@@ -2016,6 +2037,8 @@ test "relay: an orderly end with a zero-copy notification still owed resets nobo
         try t.init(.{ .zerocopy_min = 1, .half_close = half_close });
         defer t.deinit();
         const r = try openRelay(&t);
+        const peers = [2]sys.fd_t{ try endedByPeer(r.client, .open), try endedByPeer(r.backend, .open) };
+        defer for (peers) |fd| sys.closeFd(fd);
         const bid = t.arrive(r.recv(0), "taken", true);
         _ = try expectSend(&t, .SEND_ZC, r, 0, 0, t.w.br.data(bid)[0..5]);
         t.complete(r.send(0, 0), 5, linux.IORING_CQE_F_MORE);
@@ -2032,11 +2055,17 @@ test "relay: without half_close, the first end of stream resets a relay that has
         try t.init(.{ .half_close = false });
         defer t.deinit();
         const r = try openRelay(&t);
+        const peers = [2]sys.fd_t{ try endedByPeer(r.client, .open), try endedByPeer(r.backend, .open) };
+        defer for (peers) |fd| sys.closeFd(fd);
         if (held) {
             const bid = t.arrive(r.recv(1 - ended), "answer", true);
             _ = try expectSend(&t, .SEND, r, 1 - ended, 0xFFFF, t.w.br.data(bid)[0..6]);
         }
         t.complete(r.recv(ended), 0, 0);
+        // It ends once the other receive has ended, behind its completions.
+        try std.testing.expectEqual(State.active, r.state(&t));
+        _ = try expectCancel(&t, r.recv(1 - ended));
+        t.fail(r.recv(1 - ended), .CANCELED, 0);
         try std.testing.expectEqual(State.closing, r.state(&t));
         try expectResetOnClose(r, held);
     };
