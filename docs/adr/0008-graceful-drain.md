@@ -43,7 +43,7 @@ A reply the backend sends after the drain begins is still not delivered. Deliver
 | What held the stop | End | Later than its deadline, at most |
 |---|---|---|
 | nothing: responsive and silent health peers, an unanswered probe, a silent stats client, idle workers, relays finished in both half-close orders, submissions refused for 100 ms or delayed 30 ms each | status 0, within 0.3 s | settled |
-| a relay nobody finishes; UDP replies blocked by a full send buffer | status 0, at `drain_timeout`, under load up to 50 ms later | settled |
+| a relay nobody finishes; UDP replies blocked by a full send buffer | status 0, at `drain_timeout`, under load up to 100 ms later | settled |
 | every submission refused for good | status 1, named, at `drain_timeout` + 2 s | before the cut |
 | a worker, the health checker or the stats endpoint stopped by ptrace; a worker asleep where only `SIGKILL` reaches it; a worker that never finishes starting; a ring failure with the other worker stopped | status 3 | 15 ms after main's |
 | main stopped before or after the signal, alone or with a worker, or asleep where only `SIGKILL` reaches it | signal 9 | 11 ms after `stop_timeout` |

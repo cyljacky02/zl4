@@ -704,8 +704,8 @@ pub const Worker = struct {
     pub const retire_grace_ms: u64 = 2_000;
 
     /// How long a judgement may wait for a lap that brings nothing (`judge`).
-    /// Of the room `stop_timeout` has past `drain_timeout` it takes a tenth
-    /// at most (`plan.stop_room_ms`).
+    /// A drain's may come behind another: together at most a fifth of the room
+    /// `stop_timeout` has past `drain_timeout` (`plan.stop_room_ms`).
     pub const judge_within_ms: u64 = 50;
 
     /// More enters than this that fail one after the other are no accident:
@@ -6173,7 +6173,7 @@ test "a deadline is judged as of the time it was met" {
     try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
         fn scenario(fx: *Fixture) !void {
             const w = &fx.w;
-            fx.lc.idle_timeout_ms = 60_000;
+            fx.lc.idle_timeout_ms = 1_000;
             const met = try Relayed.open(fx);
             const not_yet = try Relayed.open(fx);
             _ = try w.ring.submit();
@@ -6184,8 +6184,8 @@ test "a deadline is judged as of the time it was met" {
             sys.sleepMs(300);
             try nopLap(w);
             try std.testing.expect(w.judge_by != 0);
-            w.conns.at(met.ci).last_ms = w.judged_at - 60_000;
-            w.conns.at(not_yet.ci).last_ms = w.judged_at - 60_000 + 1;
+            w.conns.at(met.ci).last_ms = w.judged_at - 1_000;
+            w.conns.at(not_yet.ci).last_ms = w.judged_at - 1_000 + 1;
             while (w.judge_by != 0) try nopLap(w);
             try std.testing.expect(w.conns.at(met.ci).state != .active);
             try std.testing.expectEqual(tcp.State.active, w.conns.at(not_yet.ci).state);

@@ -1518,9 +1518,10 @@ stop's deadline, below, and pass it on):
    bytes to pass on (see "How a relay ends"). What peers had sent by then is
    read, and passed on as far as its peer takes it, before that is judged,
    however long zl4 itself was held up. The worker does this at the deadline
-   itself, under load up to 50 ms later (see "Idle timeouts"): a draining worker's wait ends by its drain deadline and by the
-   bound in step 4, whatever `tick` is, so a `tick` longer than the grace
-   does not push the close onto the lap that gives up. A deadline that has
+   itself, under load up to 100 ms later (see "Idle timeouts"): a draining
+   worker's wait ends by its drain deadline and by the bound in step 4,
+   whatever `tick` is, so a `tick` longer than the grace does not push the
+   close onto the lap that gives up. A deadline that has
    already passed when the worker waits (a zero `drain_timeout`, or a lap
    that ran late) ends the wait at once.
 4. A worker releases its memory only once every operation it gave the kernel
