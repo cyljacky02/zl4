@@ -3,6 +3,50 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-25: what #167 is now: no cells, a listener's own port limit, UDP that never waits
+
+The owner's answers to the five questions of 2026-12-25. They confirm the
+"Read as" of the entry "#167 is delivered for its reliability work, and cells
+go" (at the end of this file) and replace what is named below.
+
+- **Cells go.** The whole cell framework, its `max_flows`, the hierarchical
+  budgets and #173's unused Recovery reservations are removed, and the
+  acceptance criteria that only they served with them. Kept: every reliability
+  fix that stands without cells, the process and worker resource limits that
+  are needed, resource lifecycles, TCP backpressure and half-close, the stop
+  deadline, and whole UDP datagrams.
+- **`max_source_ports` is a UDP listener's total over all workers**, not each
+  worker's. Every state that uses or keeps a source port counts: pending,
+  active, retiring, resting. At the limit a flow that needs one more port is
+  refused and the flows there are stay as they are. No limit by default. The
+  count changes at admission and at lifecycle transitions only, never for each
+  packet. The simplest correct form first; its cost with several workers and at
+  a high rate of new flows is measured before anything is optimized.
+- **UDP requests do not wait for room either.** In both directions a datagram
+  that cannot be sent at once may be dropped whole, and what zl4 can see of it
+  is counted. No retry queue, queue for each client or scheduler in userspace.
+  Ordinary traffic and reasonable bursts are measured too: throughput, loss,
+  latency, jitter, CPU and memory. A high loss is not an improvement.
+- **Timeouts stay.** The defaults of `udp_reuse_after` and `idle_timeout` do
+  not change in #167. Neither 5 s nor 10 s is taken as right for every UDP
+  workload. Timeout policy and several source addresses are evaluated apart.
+- **The UDP guarantee** (replaces "Never deliver to a different recipient" of
+  2026-12-21): ZL4 must prevent misdelivery caused by its own association
+  mapping, socket ownership, completion handling, or lifecycle defects.
+  Source-port quarantine mitigates late UDP reply misdelivery caused by tuple
+  reuse. ZL4 does not guarantee detection of arbitrarily delayed UDP datagrams
+  after tuple reuse.
+- **Evidence.** Raw experimental data leaves the pull request's final product
+  diff. An archive that can be traced stays, with the benchmark scripts, the
+  candidates' SHAs, the environments and summaries of results.
+- **Limits.** Wire tests whose premise was that UDP waits may change; no
+  correctness guarantee that is still needed may go with them. Historical
+  NO-GO verdicts stand, and no qualification criterion is relaxed after its
+  result. No merge, release, tag, force-push, rewritten history or closed
+  issue follows from this.
+- **Reopen when** a measured case needs one budget over several listeners, or
+  a workload is shown to need UDP that waits.
+
 ## 2026-12-22: the reuse distance is the lifetime contract for UDP source ports (#187)
 
 - **Decision.** No (local address, port) serves a second UDP flow until no
@@ -20,6 +64,8 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
   deployment's replies are measured to come later than its distance.
 
 ## 2026-12-22: the product refuses `min_moves` (#173)
+
+*Ended 2026-12-25: the reservations are removed, and `min_moves` with them.*
 
 - **Decision.** Capacity held for UDP binding replacements ships in the source,
   but the product's plan refuses `min_moves` with its reason: this build moves no
@@ -90,7 +136,8 @@ Each entry gives the date, the decision, its scope, and what would reopen it.
 These are requirements for the candidate, not claims about what a build
 already supports.
 
-- **UDP (#162, #173, #187).** Never deliver to a different recipient. Refuse
+- **UDP (#162, #173, #187).** *(The first sentence is replaced by the
+  2026-12-25 entry on what #167 is now.)* Never deliver to a different recipient. Refuse
   service when ownership cannot be established. Keep existing opaque flows
   pinned; a DOWN observation alone does not authorize movement. Only an
   explicit policy for a replaceable service may allow a move. Do not replay
