@@ -770,6 +770,7 @@ pub const Worker = struct {
         self.conns.deinit();
         self.sessions.deinit();
         self.ports.deinit();
+        self.stats.udp_ports_resting.set(0);
         self.sends.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
@@ -1294,9 +1295,8 @@ pub const Worker = struct {
             self.completeLap(&cqes, entered);
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
-            // A completion queue that overflows is stashed by the kernel
-            // rather than dropped (IORING_FEAT_NODROP), but it costs an extra
-            // copy and signals the ring is undersized for the load.
+            // Completions lost, not kept aside: with IORING_FEAT_NODROP the
+            // kernel counts one here only when it had no memory to keep it.
             const ovf: i64 = @intCast(@atomicLoad(u32, self.ring.cq.overflow, .monotonic));
             self.stats.cq_overflow.add(ovf - self.stats.cq_overflow.get());
 
@@ -4386,6 +4386,45 @@ fn sendFindsNoRoom(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
 }
 
+// A client's datagram that is too long is dropped whole, and it is a sign of
+// life like any other: the flow it belongs to does not idle out, and a client
+// that has none is not given one.
+test "a request too long for its buffer keeps its flow from idling out, and opens none" {
+    try Fixture.inChild(.{ .proto = .udp }, oversizedIsNotIdle);
+}
+
+fn oversizedIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    _ = recv;
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    const tooLong = struct {
+        fn send(x: *Worker, port: u16, bid: u16) !void {
+            var client = try sys.Addr.parse("127.0.0.1:1");
+            client.port = port;
+            const n = datagram(x, bid, client, "long");
+            const hdr: *linux.io_uring_recvmsg_out = @ptrCast(@alignCast(x.br.data(bid).ptr));
+            hdr.flags = linux.MSG.TRUNC;
+            x.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (@as(u32, bid) << shift)));
+        }
+    }.send;
+    w.now += 80;
+    try tooLong(w, 4000, 1);
+    try tooLong(w, 4001, 2);
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp(.up).rejected.get(.oversized));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    w.now += 80;
+    fx.laterTick();
+    try std.testing.expectEqual(udp.State.open, w.sessions.at(0).state);
+    w.now += 80;
+    fx.laterTick();
+    try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
+}
+
 // A burst of one flow's replies that arrives in one lap is queued whole. Up to
 // here 64 were, and the rest dropped, from when a send could wait.
 test "a lap queues every reply of one flow's burst" {
@@ -5039,17 +5078,14 @@ test "a session's return receive the ring refuses is armed on the next lap" {
 fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     const w = &fx.w;
 
-    // The first datagram opens a session on a ring that refuses: its return
-    // receive waits for the next lap, and the datagram is shed.
-    fx.ringRefuses();
-    const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
-    const n = datagram(w, 0, client, "ping");
+    // An empty reply ends the receive of an open flow, on a ring that refuses.
+    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     const s = w.sessions.at(0);
+    s.asked = true;
+    fx.ringRefuses();
+    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }, 0, 0));
     try std.testing.expect(!s.arm.inFlight());
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
-    try std.testing.expectEqual(@as(u32, 64), w.br.available());
 
     try fx.ringAccepts();
     w.finishLap();
@@ -5057,26 +5093,35 @@ fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }) != null);
 }
 
-// #171 with #183. The flow is open and its receive armed a lap later, but no
-// request of it has been sent: what waited on its socket is no reply.
-test "a datagram that waited on a flow's socket while the ring refused its first request is early" {
-    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedFirstRequestStaysUnasked);
+// #167. A flow opens only with room for its receive, its look and its request.
+// Opened without, it would hold a source port of its listener's though its
+// client's datagram never left, for good if nothing ends idle flows.
+test "a ring that refuses opens no flow and claims no source port, and the client's next datagram opens one" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusingRingOpensNoFlow);
 }
 
-fn refusedFirstRequestStaysUnasked(fx: *Fixture) !void {
+fn refusingRingOpensNoFlow(fx: *Fixture) !void {
     const w = &fx.w;
+    var limits = [_]reuse.PortLimit{.{ .max = 1 }};
+    w.ports.limits = &limits;
+    defer w.ports.limits = &.{};
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const listen = UD{ .op = .udp_recv_listen };
     fx.ringRefuses();
-    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
-    const s = w.sessions.at(0);
-    try std.testing.expect(s.refused and !s.asked);
+    w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 0), limits[0].used.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.submission));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+
     try fx.ringAccepts();
     w.finishLap();
-    try std.testing.expect(s.arm.inFlight());
-    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }, 5, F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.early));
-    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_packets_down.get());
-    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
+    w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "ping")), F_MORE | F_BUFFER | (1 << shift)));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 1), limits[0].used.load(.monotonic));
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp(.up).pending.get());
 }
 
 test "a session teardown the ring refuses keeps its socket until its receive has ended" {

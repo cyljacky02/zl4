@@ -216,7 +216,7 @@ def problems(rows, session, commit=None, sha256=None):
     if session.get("plan_sha256") != hashlib.sha256(PLAN_FILE.read_bytes()).hexdigest():
         bad.append("the session ran another plan.json than this one")
     mine = {f.name: hashlib.sha256(f.read_bytes()).hexdigest() for f in HERE.iterdir() if f.is_file()}
-    want = {n: session.get("identities", {}).get(n, {}).get("sha256") for n in ("zl4", "nginx")}
+    want = {n: session.get("identities", {}).get(n, {}).get("sha256") for n in ("zl4", "zl4-main", "zl4-cell", "nginx")}
     if sha256 and want["zl4"] != sha256:
         bad.append(f"the session's zl4 is {want['zl4']}, not {sha256}")
     if commit and not any(f"({commit})" in v for v in session.get("identities", {}).get("zl4", {}).get("version", [])):
@@ -227,7 +227,7 @@ def problems(rows, session, commit=None, sha256=None):
     for r in rows:
         i, e = r.get("identity") or {}, r.get("env") or {}
         name = r["params"]["contender"]
-        if r["status"] == "ok" and name != "direct" and i.get("binary_sha256") != want["nginx" if name == "nginx" else "zl4"]:
+        if r["status"] == "ok" and name != "direct" and i.get("binary_sha256") != want["zl4" if name == "zl4-aa" else name]:
             seen["rows of another binary"] += 1
         if (e.get("kernel"), e.get("boot")) != (env.get("kernel"), env.get("boot")):
             seen["rows of another kernel or boot"] += 1
@@ -417,7 +417,7 @@ def against(R, other):
 
 def statement(rows):
     R = repetitions(rows)
-    for other in ("zl4-2p", "nginx"):
+    for other in ("zl4-main", "zl4-cell", "nginx"):
         better, worse = against(R, other)
         yield f"Against {other}: quiet services on time more often in {', '.join(better) or 'no condition'}, less often in {', '.join(worse) or 'none'}."
 

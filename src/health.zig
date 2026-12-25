@@ -398,7 +398,9 @@ const Sweep = struct {
         if (why != .denied) {
             const slot = &self.slots[@backingInt(t.family)];
             if (slot.take()) |fd| {
-                why = self.issue(i, fd, true, now) orelse return true;
+                // Timed anew: the search for a port that ended in vain can have
+                // taken a good part of the check's time.
+                why = self.issue(i, fd, true, sys.nowMs()) orelse return true;
             } else if (slot.busy or (self.n > 0 and (why == .descriptor or why == .send_resource))) return false;
         }
         self.turn(t, now, false);
@@ -425,7 +427,7 @@ const Sweep = struct {
             _ = g.health_in_flight.fetchAdd(1, .monotonic);
             return null;
         }
-        self.release(t.family, fd, on_slot);
+        self.release(t, fd, on_slot);
         const outcome: Outcome = if (e == .SUCCESS) .pass else connectRefusal(e);
         if (outcome == .unknown) return outcome.unknown;
         self.turn(t, now, true);
@@ -434,8 +436,8 @@ const Sweep = struct {
     }
 
     /// A probe is over: the slot's socket is reset and kept, any other closed.
-    fn release(self: *Sweep, family: Family, fd: sys.fd_t, on_slot: bool) void {
-        if (on_slot) self.slots[@backingInt(family)].give() else sys.closeFd(fd);
+    fn release(self: *Sweep, t: *const Target, fd: sys.fd_t, on_slot: bool) void {
+        if (on_slot) self.slots[@backingInt(t.family)].give(self.group(t).servers[t.server].check_addr) else sys.closeFd(fd);
     }
 
     /// A turn begins; the next falls due one interval later. A probe that
@@ -514,7 +516,7 @@ const Sweep = struct {
         t.in_flight = false;
         self.per_group[t.group] -= 1;
         if (self.per_group[t.group] > 0) self.shared_used -= 1;
-        self.release(t.family, self.fds[k].fd, self.probes[k].on_slot);
+        self.release(t, self.fds[k].fd, self.probes[k].on_slot);
         // What it held is free: whoever waits asks again.
         self.wait_until = .{ 0, 0 };
         self.n -= 1;
