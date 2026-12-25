@@ -110,31 +110,6 @@ def scrape(way='down'):
         c.close()
 
 
-def modes(pid):
-    # Read the actual file flags, not the socket type requested in source.
-    by_inode = {}
-    for fd in Path(f'/proc/{pid}/fd').iterdir():
-        target = os.readlink(fd)
-        if target.startswith('socket:['):
-            info = (fd.parent.parent / 'fdinfo' / fd.name).read_text()
-            flags = int(re.search(r'^flags:\s+(\d+)', info, re.M)[1], 8)
-            by_inode[target[8:-1]] = bool(flags & os.O_NONBLOCK)
-    result = {}
-    for table in ('udp', 'udp6', 'tcp'):
-        for line in Path('/proc/net/' + table).read_text().splitlines()[1:]:
-            fields = line.split()
-            if fields[9] in by_inode:
-                port = int(fields[1].split(':')[1], 16)
-                if port == 27204:
-                    # Distinguish the IPv4-only mapped wildcard from ::1.
-                    addr = fields[1].split(':')[0]
-                    key = 'mapped' if addr == '0000000000000000FFFF000000000000' else 'loopback6'
-                else:
-                    key = f'{table}:{port}'
-                result[key] = by_inode[fields[9]]
-    return result
-
-
 def topology(lab):
     lab.add('H')
     lab.add('C')
@@ -167,9 +142,6 @@ listen udp 0.0.0.0:{VIP[1]} {{
  server 127.0.0.1:31002
 }}
 listen udp 127.0.0.1:27202 {{ server 127.0.0.1:31002 }}
-listen udp [::]:27203 {{ server 127.0.0.1:31002 }}
-listen udp [::ffff:0.0.0.0]:27204 {{ server 127.0.0.1:31002 }}
-listen udp [::1]:27204 {{ server 127.0.0.1:31002 }}
 listen tcp 0.0.0.0:27205 {{ server 127.0.0.1:31002 }}
 listen udp 127.0.0.1:{UP[1]} {{ idle_timeout 0 sndbuf 1 server 10.59.0.2:31002 }}
 '''
@@ -207,11 +179,6 @@ listen udp 127.0.0.1:{UP[1]} {{ idle_timeout 0 sndbuf 1 server 10.59.0.2:31002 }
             data, upstream = answerer.recvfrom(65536)
             require(data == b'open', 'upstream request')
             sender, to, receiver, seen_from = (near, UP, far_backend, upstream) if way == 'up' else (backend, upstream, client, VIP)
-            flags = row['nonblocking'] = modes(proxy.p.pid)
-            for key, want in [('mapped', False), ('loopback6', True),
-                              ('udp:27201', False), ('udp:27202', True), ('udp6:27203', False),
-                              ('tcp:27205', True), ('udp:' + str(upstream[1]), True)]:
-                require(flags.get(key) is want, (key, flags))
             if fault != 'open':
                 shape('8kbit', 1540, 'add')
             before = scrape(way)

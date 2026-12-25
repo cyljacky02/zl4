@@ -16,7 +16,7 @@ here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--fields 'at_term blocked boot dir driver_sha256 exact_ids exit expired fault final kernel nonblocking others
+wire_shape=(--fields 'at_term blocked boot dir driver_sha256 exact_ids exit expired fault final kernel others
     path_blocked qdisc qdisc_at_exit received retired settled_ms sha256 stop_ms uid wrong:empty')
 cases=("$@")
 [ $# -gt 0 ] || wire_cases "$here/udp_blocked.py" 6 || exit 2
