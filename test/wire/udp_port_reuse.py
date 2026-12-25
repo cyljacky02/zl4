@@ -42,10 +42,13 @@ the automatic port range the case needs, no root.
   untrusted_wait  the same, and another socket holds the listener's port for
              0.7 s of the start's `start_wait`: the distance counts from the
              end of that wait, not from the launch
-  cell       a cell limited to 8 source ports is asked for five times as many
-             flows, which stay open; then its backend goes, and flows end as
-             fast as they are asked for. Open or resting it never has more than
-             8, and the new clients of the other cell are all served
+  limit      a listener with `max_source_ports 8`, which is its total over
+             two workers, is asked for five times as many flows, which stay
+             open; then its backend goes, and flows end as fast as they are
+             asked for. Open or resting it never has more than 8, as zl4 says
+             and as the kernel's socket table shows, and the new clients of
+             the other listener are all served. `--fault unlimited` leaves the
+             directive out, and the case must fail
   stop       2,000 ports rest when the stop comes: they are no sessions, and
              the stop ends at once
 
@@ -73,11 +76,12 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from stop_deadline import NR, Stopped  # noqa: E402
 
-CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'beside', 'heard-stop', 'heard-cut', 'heard-kill', 'untrusted', 'untrusted_wait', 'cell', 'stop')
+CASES = ('late', 'silent', 'distance', 'restart', 'killed', 'beside', 'heard-stop', 'heard-cut', 'heard-kill', 'untrusted', 'untrusted_wait', 'limit', 'stop')
 H = '127.0.0.1'
 VIP, OTHER, STATS, BACK, GONE, STATS2 = ((H, 2801 + i) for i in range(6))
 now = time.monotonic
 REFUSED = 'udp_flows_refused{reason="reuse_distance"}'
+LIMITED = 'udp_flows_refused{reason="source_port_limit"}'
 
 
 class Precondition(Exception):
@@ -524,37 +528,40 @@ def untrusted(a, td, row, check, held_s=0.0):
         shm.rmdir()
 
 
-def cell(a, td, row, check):
-    z = Zl4(a, td, 'workers 1\nudp_reuse_after 5s\ncell gone { guarantee enforced max_source_ports 8 }\ncell quiet { }\n'
-            + listener('10s', OTHER, GONE, 'cell gone') + listener('10s', extra='cell quiet'))
+def limit(a, td, row, check):
+    most, limited = 8, f'udp/{OTHER[0]}:{OTHER[1]}'
+    z = Zl4(a, td, 'workers 2\nudp_reuse_after 5s\n' + listener('10s', OTHER, GONE, '' if a.fault else f'max_source_ports {most}') + listener('10s'))
     p = Peers()
     backend = udp(*GONE)  # takes requests, answers none
 
     def asked(clients):
-        """The cell's ports in use, retiring and resting once `clients` have asked."""
+        """The listener's ports as zl4 and the kernel have them, once `clients` have asked."""
         for k in clients:
             p.ask(k, OTHER)
             time.sleep(0.002)
         time.sleep(0.2)
-        m = scrape()
-        return m, [m[f'cell_{what}{{cell="gone"}}'] for what in ('flows_active', 'flows_retiring', 'ports_resting')]
+        rows = [ln.split() for ln in Path('/proc/net/udp').read_text().splitlines()[1:]]
+        return scrape(), sum(int(f[2].split(':')[1], 16) == GONE[1] for f in rows)
     first = [p.client() for _ in range(40)]
     m, held = asked(first)
-    check('the cell opens no more flows than it may have ports', held == [8, 0, 0] and m['udp_sessions_opened'] == 8, held=held,
+    said = {k: m.get(f'udp_source_ports{k}{{listener="{limited}"}}') for k in ('', '_max')}
+    check('the listener opens no more flows than it may have ports', held == most and m['udp_sessions_opened'] == most, held=held,
           opened=m['udp_sessions_opened'])
-    check('the flows past it are refused', m[REFUSED] == 32, refused=m[REFUSED])
+    check('zl4 says what it has and what it may have', said == {'': most, '_max': most}, seen=said)
+    check('the flows past it are refused, by their own reason', m[LIMITED] == 32 and m[REFUSED] == 0, refused=m[LIMITED])
     # Now nobody listens at GONE: each request is refused there (ICMP), which
     # ends its flow, and its port rests.
     backend.close()
     m, held = asked(first + [p.client() for _ in range(200)])
     row['resting'] = m['udp_ports_resting']
-    require(held[0] == 0 and held[2] > 0, f'the cell\'s flows ended: {held}')
-    check('nor does it rest more once they have ended', sum(held) <= 8 and m['udp_ports_resting'] == held[2], held=held)
+    require(m['udp_sessions_active'] == 0 and m['udp_ports_resting'] > 0, 'the listener\'s flows ended')
+    check('nor does it rest more once they have ended', held <= most and m['udp_ports_resting'] == held == m.get(f'udp_source_ports{{listener="{limited}"}}'),
+          held=held)
     quiet = [p.client() for _ in range(40)]
     for k in quiet:
         p.ask(k)
     n = sum(p.answered(k) for k in quiet)
-    check('every new client of the other cell is served', n == 40, served=n)
+    check('every new client of the other listener is served', n == 40, served=n)
     row['exit'] = z.stop()
     check('zl4 stops cleanly', row['exit'][0] == 0, exit=row['exit'][0])
 
@@ -597,6 +604,7 @@ def main():
     ap.add_argument('--bin')
     ap.add_argument('--case', choices=CASES)
     ap.add_argument('--label', default='')
+    ap.add_argument('--fault', choices=('unlimited',), help='limit only')
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     if a.list:
@@ -624,7 +632,7 @@ def main():
                    version=sp.run([a.bin, '-V'], capture_output=True, text=True).stdout.strip())
         with tempfile.TemporaryDirectory(prefix='zl4-reuse-') as td:
             try:
-                dict(late=late, silent=silent, distance=distance, untrusted=untrusted, cell=cell, stop=stop,
+                dict(late=late, silent=silent, distance=distance, untrusted=untrusted, limit=limit, stop=stop,
                      untrusted_wait=lambda *x: untrusted(*x, held_s=0.7),
                      restart=lambda *x: successor(*x, kill=False), killed=lambda *x: successor(*x, kill=True),
                      beside=lambda *x: successor(*x, kill=True, beside=True),
