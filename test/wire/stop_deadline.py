@@ -22,11 +22,15 @@ Faults come from outside the binary: ptrace stops one thread; a seccomp user
 notification refuses or delays a thread's io_uring_enter, or holds a thread in
 a system call where only SIGKILL reaches it (WAIT_KILLABLE_RECV).
 
+`--fault` plants one that its case must fail for: `early_scrape`, in
+blocked_and_stopped, reads the counters before the replies come, not when the
+worker is stopped.
+
 `--baseline` runs a build from before #191: the two new directives are left
 out, and nothing else changes. It is the counterexample, never a pass.
 
   python3 stop_deadline.py --list
-  python3 stop_deadline.py --bin ZL4 --case CASE --root NEW_DIR [--label L] [--baseline] [--rounds N]
+  python3 stop_deadline.py --bin ZL4 --case CASE --root NEW_DIR [--label L] [--baseline] [--rounds N] [--fault F]
 
 Prints one row. Exit 0 if every check held in every round.
 """
@@ -50,12 +54,15 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_trace  # noqa: E402  blocked_and_stopped: a worker held between two system calls
+
 H = '127.0.0.1'
 # All below the automatic range (32768): a connect retried at a port with no
 # listener would sooner or later be given that port, reach itself, and both
 # echo itself and hold the port against the next run.
 T, C, TH = 23000, 23001, 23002  # listen tcp: echo, driver-held relays, health-checked
-U, UC, UB = 23100, 23101, 23102  # listen udp: echo, driver-held session, replies behind the slow band (stop_deadline.sh)
+U, UC, UB = 23100, 23101, 23102  # listen udp: echo, driver-held session, replies for the slow band (stop_deadline.sh)
 STATS = 23190
 B_ECHO, B_CTL, B_OK, B_SILENT = 23200, 23201, 23202, 23203
 
@@ -1053,62 +1060,90 @@ def scrape():
     return {k.decode(): int(v) for k, v in re.findall(rb'^(zl4_[^ ]+) (-?\d+)$', b, re.M)}
 
 
-def block_replies(r):
-    """UDP replies that fill the socket buffer behind the slow band, and a TCP
-    client that does not read 16 MiB."""
-    u = r.keep(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
-    u.sendto(b'flood', (H, UB))
-    end = time.monotonic() + 3
-    while (n := scrape().get('zl4_udp_pending{direction="down"}', 0)) < 24:
-        if time.monotonic() > end:
-            raise RuntimeError(f'only {n} replies are blocked')
-        time.sleep(0.005)
+DOWN = '{direction="down"'
+FULL = 'zl4_udp_failed' + DOWN + ',reason="send_buffer_full"}'
+
+
+def slow_band():
+    """Packets waiting in the band that replies from UB leave by."""
+    got = json.loads(subprocess.check_output(['tc', '-s', '-j', 'qdisc', 'show', 'dev', 'lo'], text=True))
+    return sum(q['qlen'] for q in got if q['kind'] == 'tbf')
+
+
+def unread_relay(r):
+    """A TCP client that does not read 16 MiB: its relay holds buffers."""
     c = r.keep(socket.socket())
     c.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     c.settimeout(2)
     c.connect((H, T))
     c.sendall(b'flood')
     time.sleep(0.15)
-    m = scrape()
-    return m['zl4_udp_pending{direction="down"}'] + m['zl4_udp_pending{direction="up"}'], m['zl4_conns_live'], m['zl4_udp_sessions_active']
 
 
 @case(5)
 def blocked_replies(r):
-    """Blocked replies end with the forced close, inside the deadline, and the
-    final counters account for every datagram."""
+    """The stop comes with a TCP relay whose client does not read, and UDP
+    replies for a path that is blocked. The relay ends with the forced close,
+    inside the deadline. No reply waited for room: the final counters account
+    for every datagram, and those that are missing found the send buffer full."""
     r.config(stop=None)
     z = r.serving()
-    r.seen['blocked'] = block_replies(r)
+    unread_relay(r)
+    u = r.keep(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+    u.sendto(b'flood', (H, UB))
+    end = time.monotonic() + 1
+    while (m := scrape())['zl4_udp_packets_down'] < 60 and time.monotonic() < end:
+        time.sleep(0.005)
+    r.seen['blocked'] = seen = dict(pending=m['zl4_udp_pending' + DOWN + '}'], full=m.get(FULL), held=m['zl4_bufs_held'],
+                                    conns=m['zl4_conns_live'], band=slow_band())
+    r.check('replies found the send buffer full, and none waits for room', seen['pending'] == 0 and (seen['full'] or 0) > 0, seen)
+    r.check('a relay holds buffers when the stop comes', seen['held'] > 0 and seen['conns'] > 0, seen)
     r.term(z)
     r.ended(z, 'clean')
+    r.check('the path was blocked to the end', (left := slow_band()) > 0, left)
     text = z.text()
     m = {k: int(v) for k, v in re.findall(r'^\[info \] (zl4_[^ ]+) (-?\d+)$', text, re.M)}
 
     def total(name):
-        return sum(v for k, v in m.items() if k.startswith(f'zl4_udp_{name}{{direction="down"'))
+        return sum(v for k, v in m.items() if k.startswith(f'zl4_udp_{name}{DOWN}'))
     ledger = {k: total(k) for k in ('received', 'rejected', 'local_completed', 'failed', 'cancelled', 'deferred', 'pending')}
     r.seen['ledger'] = ledger
     r.check('every reply received is completed, failed, cancelled or rejected',
             ledger['received'] == sum(v for k, v in ledger.items() if k != 'received') and ledger['pending'] == 0 and ledger['received'] >= 60, ledger)
+    r.check('every reply that failed found the send buffer full, and is no I/O error',
+            ledger['failed'] == m.get(FULL) == m['zl4_udp_dropped'] and m['zl4_io_errors'] == 0,
+            (ledger['failed'], m.get(FULL), m['zl4_udp_dropped'], m['zl4_io_errors']))
     r.check('the forced close is counted', re.search(r'drain deadline reached, closing 1 connections', text) is not None)
     r.successor(z)
 
 
 @case(5)
 def blocked_and_stopped(r):
-    """The same with the only worker stopped: what is cut is what /metrics
-    last counted."""
+    """The only worker stopped with such a relay, and with replies whose sends
+    it has queued and not submitted: what is cut is what /metrics last
+    counted. No send waits for room, so a datagram is pending only inside a
+    lap, and the worker is held there (worker_trace.py)."""
     r.config(workers=1)
     z = r.serving()
-    pending, conns, sessions = block_replies(r)
-    Stopped(z, z.threads('enter', 1)[0])
+    unread_relay(r)
+    c, upstream = r.session()
+    time.sleep(0.12)  # two ticks: the worker has counted them
+    tracer = worker_trace.WorkerTracer(z.threads('enter', 1)[0]).attach()
+    tracer.hold('entry')
+    early = scrape()
+    for i in range(24):
+        r.peers.udp.sendto(b'%d' % i * 600, upstream)
+    tracer.hold('exit')   # the kernel has put them into buffers
+    tracer.hold('entry')  # and zl4 has queued their sends
+    m = early if A.fault == 'early_scrape' else scrape()
+    pending, conns, sessions = m['zl4_udp_pending' + DOWN + '}'] + m['zl4_udp_pending{direction="up"}'], m['zl4_conns_live'], m['zl4_udp_sessions_active']
+    r.check('the worker is stopped with a relay, sessions and 24 replies in hand', select.select([c], [], [], 0)[0] == [] and
+            (conns, sessions > 0, scrape()['zl4_udp_pending' + DOWN + '}']) == (1, True, 24), (conns, sessions, pending))
     r.term(z)
     r.ended(z, 'cut', waiting='worker 0')
     held = r.seen['held'] = r.held
     r.check('the receipt gives the connections, sessions and datagrams the last scrape gave',
-            held is not None and held[0] == conns and held[1] == sessions and pending - 5 <= held[2] <= pending,
-            dict(receipt=held, scrape=(conns, sessions, pending)))
+            held == (conns, sessions, pending), dict(receipt=held, scrape=(conns, sessions, pending)))
     r.successor(z)
 
 
@@ -1521,6 +1556,7 @@ def main():
     ap.add_argument('--label', default='')
     ap.add_argument('--rounds', type=int)
     ap.add_argument('--baseline', action='store_true')
+    ap.add_argument('--fault', choices=('early_scrape',))
     A = ap.parse_args()
     if A.list:
         print('\n'.join(CASES))
