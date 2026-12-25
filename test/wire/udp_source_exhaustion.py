@@ -52,9 +52,10 @@ TCP_BACKEND = (HOST, 62520)
 CLIENT_BASE = 3000
 TCP_CLIENT_BASE = 2000
 QUIET_MS = 300
+SOURCE = 'udp_flows_refused{reason="source"}'
 COUNTERS = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'bytes_up',
-            'udp_dropped', 'udp_source_unavailable', 'conns_rejected', 'connect_failed',
-            'io_errors', 'udp_sessions_moved', 'sq_full', 'stale_gen', 'stale_free')
+            'udp_dropped', SOURCE, 'conns_rejected', 'connect_failed',
+            'io_errors', 'sq_full', 'stale_gen', 'stale_free')
 
 
 class Precondition(Exception):
@@ -105,7 +106,7 @@ def scrape():
     with socket.create_connection(STATS, 2) as c:
         c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
         body = c.makefile('rb').read()
-    fields = dict(re.findall(rb'^zl4_(\w+) (-?\d+)$', body, re.M))
+    fields = dict(re.findall(rb'^zl4_(\S+) (-?\d+)$', body, re.M))
     # A counter this build does not have is recorded as absent, never as zero.
     return {k: (int(fields[k.encode()]) if k.encode() in fields else None) for k in COUNTERS}
 
@@ -367,10 +368,9 @@ listen tcp {TCP_VIP[0]}:{TCP_VIP[1]} {{
                 check('exhausted: neither backend receives the rejected request', seen == [], seen=seen)
                 check('exhausted: no opened, active or upstream success for it',
                       d['udp_sessions_opened'] == 0 and d['udp_sessions_active'] == 0
-                      and d['udp_packets_up'] == 0 and d['bytes_up'] == 0
-                      and d['udp_sessions_moved'] in (0, None), delta=d)
+                      and d['udp_packets_up'] == 0 and d['bytes_up'] == 0, delta=d)
                 check('exhausted: one local rejection and one whole-datagram drop',
-                      d['udp_source_unavailable'] == 1 and d['udp_dropped'] == 1, delta=d)
+                      d[SOURCE] == 1 and d['udp_dropped'] == 1, delta=d)
                 check('exhausted: no backend penalty or I/O error',
                       d['connect_failed'] == 0 and d['io_errors'] == 0, delta=d)
                 check('exhausted: no new proxy socket', inodes_full <= inodes_warm,
@@ -388,7 +388,7 @@ listen tcp {TCP_VIP[0]}:{TCP_VIP[1]} {{
                 result['repeated'] = dict(backends=seen, delta=d, sockets=len(inodes_again))
                 check('repeated refusals: nothing reaches a backend', seen == [], seen=seen)
                 check('repeated refusals: each counted once, no claim left',
-                      d['udp_source_unavailable'] == args.refusals and d['udp_dropped'] == args.refusals
+                      d[SOURCE] == args.refusals and d['udp_dropped'] == args.refusals
                       and d['udp_sessions_opened'] == 0 and d['udp_sessions_active'] == 0
                       and d['udp_packets_up'] == 0 and d['connect_failed'] == 0 and d['io_errors'] == 0
                       and inodes_again <= inodes_warm, delta=d, new=len(inodes_again - inodes_warm))
@@ -428,7 +428,7 @@ listen tcp {TCP_VIP[0]}:{TCP_VIP[1]} {{
                       freed_port=owner)
                 check('released: one session opened, one refusal, nothing else',
                       d['udp_sessions_opened'] == 1 and d['udp_sessions_active'] == 1
-                      and d['udp_packets_up'] == 1 and d['udp_source_unavailable'] == 1
+                      and d['udp_packets_up'] == 1 and d[SOURCE] == 1
                       and d['udp_dropped'] == 1 and d['connect_failed'] == 0 and d['io_errors'] == 0, delta=d)
 
                 # Existing keys keep their original upstream tuple.

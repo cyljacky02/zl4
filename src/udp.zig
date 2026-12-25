@@ -442,15 +442,13 @@ fn noSocket(e: (sys.FlowSocketError || reuse.Ports.AtLimit)) metrics.UdpRefusal 
     };
 }
 
-/// No local source port or address for the flow: `refuse`, and the count
-/// #168's readers use. While ports of ended flows rest, on any worker, it is
-/// their rest that leaves none: the reuse distance's refusal, and no
-/// shortage a wider range alone explains.
+/// No local source port or address for the flow. While ports of ended flows
+/// rest, on any worker, it is their rest that leaves none: the reuse distance's
+/// refusal, and no shortage a wider range alone explains.
 fn refuseSource(w: *Worker) error{Refused} {
     for (w.shared.stats) |*st| {
         if (st.udp_ports_resting.get() > 0) return refuse(w, .reuse_distance);
     }
-    w.stats.udp_source_unavailable.inc();
     return refuse(w, .source);
 }
 

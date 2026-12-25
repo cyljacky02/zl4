@@ -346,7 +346,7 @@ def hog(conn, cpu):
 # --- zl4's own account ------------------------------------------------------------
 
 SOURCE, RESTS = 'udp_flows_refused{reason="source"}', 'udp_flows_refused{reason="reuse_distance"}'
-NAMES = (SOURCE, RESTS, 'udp_source_unavailable', 'udp_sessions_opened', 'udp_sessions_active',
+NAMES = (SOURCE, RESTS, 'udp_sessions_opened', 'udp_sessions_active',
          'udp_dropped', 'connect_failed', 'io_errors', 'udp_rejected{direction="up",reason="admission"}',
          'conns_accepted', 'conns_active', 'sq_full', 'stale_gen', 'stale_free')
 
@@ -617,7 +617,7 @@ listen tcp {H}:{NEW_TCP[1]} {{ server {H}:{B_NEW_TCP[1]}
                       seen=[[s['offered'] + s['offered_six'], z4(s, 'udp_sessions_opened'), z4(s, SOURCE), z4(s, RESTS),
                              s['kernel_dropped']] for s in steps])
                 check('each refusal is counted once everywhere it is counted',
-                      all(z4(s, SOURCE) == z4(s, 'udp_source_unavailable') and refusals(s) == z4(s, 'udp_dropped') ==
+                      all(refusals(s) == z4(s, 'udp_dropped') ==
                           z4(s, 'udp_rejected{direction="up",reason="admission"}') for s in steps))
                 check('the backend received exactly the opened flows',
                       all(sum(s['reached'].values()) == z4(s, 'udp_sessions_opened') for s in steps))

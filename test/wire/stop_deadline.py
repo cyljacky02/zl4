@@ -1106,7 +1106,7 @@ def blocked_replies(r):
 
     def total(name):
         return sum(v for k, v in m.items() if k.startswith(f'zl4_udp_{name}{DOWN}'))
-    ledger = {k: total(k) for k in ('received', 'rejected', 'local_completed', 'failed', 'cancelled', 'deferred', 'pending')}
+    ledger = {k: total(k) for k in ('received', 'rejected', 'local_completed', 'failed', 'cancelled', 'pending')}
     r.seen['ledger'] = ledger
     r.check('every reply received is completed, failed, cancelled or rejected',
             ledger['received'] == sum(v for k, v in ledger.items() if k != 'received') and ledger['pending'] == 0 and ledger['received'] >= 60, ledger)

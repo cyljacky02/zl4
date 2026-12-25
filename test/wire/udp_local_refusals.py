@@ -53,7 +53,7 @@ QUIET_MS = 300
 REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket', 'source', 'connect',
            'reuse_distance', 'source_port_limit')
 COUNTERS = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_packets_down',
-            'bytes_up', 'udp_dropped', 'udp_oversized', 'udp_source_unavailable', 'conns_rejected',
+            'bytes_up', 'udp_dropped', 'udp_oversized', 'conns_rejected',
             'connect_failed', 'io_errors', 'sq_full')
 
 
@@ -329,8 +329,7 @@ listen udp {VIP[0]}:{VIP[1]} {{
                       seen == [] and d['udp_sessions_opened'] == 0 and d['udp_sessions_active'] == 0
                       and d['udp_packets_up'] == 1, seen=seen, delta=d)
                 check('descriptors: each refusal counted once under descriptors and in udp_dropped',
-                      refusals_only(d, 'descriptors', args.refusals) and d['udp_dropped'] == args.refusals
-                      and d['udp_source_unavailable'] == 0, delta=d)
+                      refusals_only(d, 'descriptors', args.refusals) and d['udp_dropped'] == args.refusals, delta=d)
                 check('descriptors: no backend penalty or I/O error',
                       d['connect_failed'] == 0 and d['io_errors'] == 0
                       and not any('DOWN' in line for line in log_lines), delta=d)
@@ -377,8 +376,6 @@ listen udp {VIP[0]}:{VIP[1]} {{
                 check('reconcile: refusals by reason are a subset of udp_dropped, disjoint from oversized',
                       refused_total + d['udp_oversized'] <= d['udp_dropped']
                       and refused_total == args.refusals + 1, refused=refused_total, delta=d)
-                check('reconcile: source_unavailable agrees with its reason series (#168)',
-                      d['udp_source_unavailable'] == d['refused.source'] == 0, delta=d)
                 result['health_accepts'] = [h.accepted for h in health]
                 check('active checks reach both backends', all(result['health_accepts']), accepts=result['health_accepts'])
                 check('active checks kept reaching both backends', all(a >= 2 for a in result['health_accepts']),

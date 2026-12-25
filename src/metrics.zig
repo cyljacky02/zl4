@@ -54,8 +54,10 @@ pub const UdpRefusal = enum {
     memory,
     /// The upstream socket could not be created for another reason.
     socket,
-    /// No local source port or address for the upstream connect; the same
-    /// events as `udp_source_unavailable`, which stays for #168's readers.
+    /// This host had no local source for the upstream socket: its connect found
+    /// no free port in the automatic range, or no usable source address. The
+    /// proxy's shortage, so neither `connect_failed` nor the backend's passive
+    /// health moves (#168).
     source,
     /// The upstream connect failed for another reason: the one refusal that
     /// is the backend's, also in `connect_failed` and its passive health.
@@ -111,8 +113,6 @@ fn Reasons(comptime Reason: type) type {
 pub const UdpWork = struct {
     received: Counter = .{},
     rejected: Reasons(UdpRejection) = .{},
-    // No pre-queue waiters in the current relay: it sheds on refusal.
-    deferred: Gauge = .{},
     pending: Gauge = .{},
     local_completed: Counter = .{},
 
@@ -240,13 +240,6 @@ pub const Stats = struct {
     udp_ports_resting: Gauge = .{},
     /// Ports that a datagram reached while they rested, and that rest again.
     udp_ports_rested_again: Counter = .{},
-    /// New UDP flows refused because this host had no local source for their upstream
-    /// socket: its connect found no free port in the automatic range, or no
-    /// usable source address. Each refused datagram is also in `udp_dropped`.
-    /// The proxy's shortage, so neither `connect_failed` nor the backend's
-    /// passive health moves, and no session is opened: the flow's next datagram
-    /// asks again (#168).
-    udp_source_unavailable: Counter = .{},
     /// New UDP flows refused before a session existed, by bounded reason
     /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.
     udp_flows_refused: UdpRefusals = .{},
@@ -413,11 +406,11 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 77 words (49 scalar counter/gauge fields, the histogram's 18 counter
+    // 76 words (48 scalar counter/gauge fields, the histogram's 18 counter
     // words and 10 flow refusal reasons) plus the two directional ledgers. Keep
     // both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((77 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((76 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];

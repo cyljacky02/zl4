@@ -864,7 +864,7 @@ def exercise(case, lab, row, a, uid, gid, shm, roles):
     missing = 0
     for d in ('down', 'up'):
         r, other = read[d], read['up' if d == 'down' else 'down']
-        x = {k: total(m, f'udp_{k}', direction=d) for k in ('received', 'rejected', 'local_completed', 'cancelled', 'failed', 'pending', 'deferred')}
+        x = {k: total(m, f'udp_{k}', direction=d) for k in ('received', 'rejected', 'local_completed', 'cancelled', 'failed', 'pending')}
         x.update(queued=total(m, f'udp_packets_{d}'), full=total(m, 'udp_failed', direction=d, reason='send_buffer_full'), sent=sent[d], arrived=arrived[d],
                  oversized=total(m, 'udp_rejected', direction=d, reason='oversized'), offered=other['offered'], useful=r['useful'])
         if fault == 'misread' and d == 'down':
@@ -875,7 +875,7 @@ def exercise(case, lab, row, a, uid, gid, shm, roles):
         checks[f'{d}_whole'] = not r['damaged']
         checks[f'{d}_right_peer'] = not r['astray'] and not r.get('shared')
         checks[f'{d}_once'] = not r['twice'] and all(n <= other['empties'].get(f, 0) for f, n in r['empty'].items())
-        checks[f'{d}_ledger_adds_up'] = x['received'] == x['rejected'] + x['queued'] + x['deferred'] and \
+        checks[f'{d}_ledger_adds_up'] = x['received'] == x['rejected'] + x['queued'] and \
             x['queued'] == x['local_completed'] + x['failed'] + x['cancelled'] + x['pending']
         # The path lost nothing, or this says nothing.
         if pre['path_lost_nothing']:

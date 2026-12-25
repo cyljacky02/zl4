@@ -273,7 +273,7 @@ fn receipt(buf: []u8, after_ms: u64) []const u8 {
     for (stats) |*w| {
         conns += w.conns_live.get();
         sessions += w.udp_sessions_active.get();
-        for (&w.udp_work) |*d| datagrams += d.pending.get() + d.deferred.get();
+        for (&w.udp_work) |*d| datagrams += d.pending.get();
     }
     var wb: [48]u8 = undefined;
     const w = waiting.load(.acquire);

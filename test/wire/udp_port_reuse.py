@@ -244,7 +244,7 @@ def ledger(a, b):
     d = {k: b[k] - a.get(k, 0) for k in b}
     refused = {k.split('"')[1]: v for k, v in d.items() if k.startswith('udp_flows_refused{') and v}
     return dict(opened=d['udp_sessions_opened'], refused=refused, dropped=d['udp_dropped'],
-                admission=d['udp_rejected{direction="up",reason="admission"}'], source=d['udp_source_unavailable'],
+                admission=d['udp_rejected{direction="up",reason="admission"}'], source=d['udp_flows_refused{reason="source"}'],
                 blamed=d['connect_failed'])
 
 

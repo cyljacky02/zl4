@@ -99,8 +99,7 @@ def check(m, direction, received, queued, completed, failures=None, **rejected):
     expect(m, 'udp_packets_' + direction, queued)
     expect(m, key('received', direction), received)
     expect(m, key('local_completed', direction), completed)
-    for name in ('pending', 'deferred'):
-        expect(m, key(name, direction), 0)
+    expect(m, key('pending', direction), 0)
     for reason in ('oversized', 'admission', 'malformed', 'closing', 'submission', 'early'):
         expect(m, key('rejected', direction, reason), rejected.get(reason, 0))
     require(received == queued + sum(rejected.values()), 'unbalanced intake')
@@ -257,7 +256,7 @@ def verify_local_connect(m):
 def between(m):
     """All 16 taken in and none settled: each holds its buffer."""
     expect(m, 'udp_packets_down', 16)
-    for name, n in (('received', 16), ('pending', 16), ('local_completed', 0), ('deferred', 0)):
+    for name, n in (('received', 16), ('pending', 16), ('local_completed', 0)):
         expect(m, key(name, 'down'), n)
     expect(m, 'bufs_held', 16)
 
