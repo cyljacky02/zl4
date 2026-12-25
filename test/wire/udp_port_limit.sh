@@ -17,7 +17,7 @@ here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--fields 'asked_after_s at_first at_rest at_the_limit beside boot cycles driver_sha256 earlier exit fault flood
+wire_shape=(--fields 'all_back asked_after_s at_first at_rest at_the_limit beside boot cycles driver_sha256 earlier exit fault flood
     gauge_most held kernel let_in looks most_at_once preconditions:true refused seconds sha256 slip_ms starts too_young
     wrong:empty')
 cases=("$@")

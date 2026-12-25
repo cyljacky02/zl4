@@ -294,6 +294,15 @@ listen tcp {TCP[0]}:{TCP[1]} {{ server {BACK_TCP[0]}:{BACK_TCP[1]} }}
             time.sleep(.01)
         return got
 
+    def all_back(self, limit):
+        """Whether the listener has no port left, by either count, within `limit` seconds."""
+        end = now() + limit
+        while self.outside() or self.scrape()['gauge']:
+            if now() > end:
+                return False
+            time.sleep(.01)
+        return True
+
     def settled(self):
         """The state once every datagram offered has been dealt with."""
         def same():
@@ -498,12 +507,13 @@ def cycles(b, row, check, pre, fault):
         # Asked while the same ports rested, or it was no question.
         pre['asked_while_the_ports_rested'] = pre.get('asked_while_the_ports_rested', True) and len(held) > 0 and held <= b.outside()
         x.update(gauge=rest[0], sockets=rest[1])
+        x['all_back'] = b.all_back(4)
         got.append(x)
-        b.until('the ports have rested and are closed', 5, lambda: not b.outside() and b.scrape()['gauge'] == 0)
     row['cycles'], (row['most_at_once'], row['looks']) = got, b.ask('watcher', 'stop')
     row['exit'] = b.proxy.stop()
     check('the_limit_is_let_in_each_time', [x['let_in'] for x in got] == [(limit, dict(source_port_limit=2 * limit))] * 4)
     check('resting_ports_count', all((x['gauge'], x['sockets']) == (limit, limit) for x in got))
+    check('every_port_comes_back', all(x['all_back'] for x in got))
     check('refused_while_they_rest', all(x['while_they_rest'] == (0, dict(source_port_limit=limit)) for x in got))
     check('never_more_ports_than_the_limit', row['most_at_once'] <= limit)
     check('exit_0', row['exit'] == 0)
@@ -563,13 +573,13 @@ def earlier_run(b, row, check, pre, fault):
     row['too_young'] = b.until('no flow is open or ending', 2, lambda: b.at_rest(row['at_first'][0]))
     row['asked_after_s'] = round(now() - began, 2)
     pre['asked_while_they_were_too_young'] = row['asked_after_s'] < 2
-    if fault != 'none_too_young':
-        b.until('they have rested and are closed', 6, lambda: not b.outside() and b.scrape()['gauge'] == 0)
+    row['all_back'] = fault == 'none_too_young' or b.all_back(6)
     row['let_in'] = let_in(b, 3 * limit) if fault != 'none_too_young' else row['at_first']
     row['most_at_once'], row['looks'] = b.ask('watcher', 'stop')
     row['exit'] = b.proxy.stop()
     check('too_young_ports_count', row['too_young'] == (limit, limit) and row['at_first'][0] == 0)
     check('refused_while_they_rest', row['at_first'] == (0, dict(source_port_limit=3 * limit)))
+    check('every_port_comes_back', row['all_back'])
     check('the_limit_is_let_in_once_they_have_rested', row['let_in'] == (limit, dict(source_port_limit=2 * limit)))
     check('never_more_ports_than_the_limit', row['most_at_once'] <= limit)
     check('exit_0', row['exit'] == 0)
