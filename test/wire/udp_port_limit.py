@@ -344,7 +344,7 @@ class Exchanges:
         self.b, self.poll, self.open = b, select.epoll(), {}       # descriptor -> [socket, kind, client, {asked: when}]
         self.asked, self.waits, self.wrong = {}, {}, []
 
-    def ask(self, s, kind, n, m, events=select.EPOLLIN):
+    def ask(self, s, kind, n, m, events):
         if s.fileno() not in self.open:
             self.poll.register(s.fileno(), events)
             self.open[s.fileno()] = s, kind, n, {}
@@ -353,7 +353,7 @@ class Exchanges:
 
     def udp(self, kind, s, n, to, nth=0):
         m = message(kind[:1].encode(), n, nth)
-        self.ask(s, kind, n, m)
+        self.ask(s, kind, n, m, select.EPOLLIN)
         s.sendto(m, to)
 
     def tcp(self, n):
