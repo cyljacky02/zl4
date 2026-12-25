@@ -400,7 +400,7 @@ SUITES = {
                                 rows='full-first nonfull-first', own='order', readings=True),
     # #187's: a binding also retires without a move. Its rows repeat:* and
     # simul:* need the movement adapter too (`adapter_retiring`).
-    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
+    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:hold=0',
                              lists='udp_retiring.py'),
     # The product refuses `min_moves` for the same reason (#173).
     'recovery_refused': appended('recovery_capacity.sh', [('product', ['@BIN@', ROWS])], lists='recovery_capacity.py'),
@@ -410,7 +410,7 @@ SUITES = {
     'udp_reply_identity_controls': Suite('udp_reply_identity_selftest.py udp_reply_identity_reference.py', ' '.join(PLANTS), [
         (None, ['python3', 'test/wire/udp_reply_identity_selftest.py', '@OUT@/work'], {})],
         adapter='plants', ident='plant', shape=PLANT_ROW, minutes=20),
-    'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release expire stop cutoff cutoff_control',
+    'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release release_up expire stop cutoff cutoff_control',
                             lists='udp_blocked.py'),
     'udp_pktinfo_required': Suite('udp_pktinfo_required.py', ' '.join(
         f'{a}/{o}/{c}' for a, opts in (('0.0.0.0', ('IP_PKTINFO',)),

@@ -656,6 +656,7 @@ udp_admission_pressure|held_actual|the returned ports are used, and used again|e
 udp_admission_pressure|churn_actual|admission goes on while ports return|some flow opens at every rate while ports return
 udp_admission_pressure|tcp_held_actual|connections reach the backend again once ports return|a connection reaches the backend once ports return
 udp_admission_pressure|workers2_actual|no established flow is left behind|every established flow goes on
+udp_blocked|stop|stop_waits_for_nothing|exit_0
 udp_port_reuse|restart|the successor serves new clients at once|the successor serves every new client, each its own reply once
 udp_port_reuse|beside|the other run serves new clients at once|the other run serves every new client, each its own reply once
 udp_local_refusals|udp_local_refusals|active checks kept reaching both backends|active checks reach both backends
