@@ -140,7 +140,10 @@ pub const UdpMoveRefusal = enum {
     }
 };
 
-pub const UdpFailure = enum { message_size, local_resource, interrupted, socket, short };
+/// `send_buffer_full`: a reply found no room in its listener's send buffer. It
+/// does not wait there (`udp.reply`), so the whole datagram was dropped. Also
+/// in `udp_dropped`, and not in `io_errors`.
+pub const UdpFailure = enum { message_size, send_buffer_full, local_resource, interrupted, socket, short };
 pub const UdpReceiveError = enum { buffers, interrupted, refused, socket };
 
 fn Reasons(comptime Reason: type) type {
