@@ -46,6 +46,15 @@ pub const Health = struct {
     fall: u8 = 3,
 };
 
+/// A UDP socket's send buffer when `sndbuf` is not set. UDP does not wait for
+/// room (`udp.SEND_FLAGS`), so this is what absorbs a burst that the link takes
+/// up more slowly than it comes. The kernel doubles it, up to twice
+/// `net.core.wmem_max`, and charges a datagram of 1,200 bytes 2,304: room for
+/// 455, where its own default has room for 92. Bursts of 512 at 1 Gbit/s were
+/// then lost no more, where half had been. Under lasting overload a buffer is
+/// only delay, here 45 ms at 100 Mbit/s; twice as much, twice that.
+pub const udp_sndbuf = 512 * 1024;
+
 pub const Listener = struct {
     id: u16 = 0,
     /// The line of its `listen` directive, for messages; 0 when not parsed.
@@ -79,13 +88,20 @@ pub const Listener = struct {
     /// 0 disables zero-copy transmit.
     zerocopy_min: u32 = 0,
     rcvbuf: u32 = 0,
-    sndbuf: u32 = 0,
+    /// Null when the block does not say: `sendBuffer`.
+    sndbuf: ?u32 = null,
     /// TCP_NOTSENT_LOWAT: cap unsent bytes queued in the socket, so a bulk
     /// stream cannot build a deep buffer ahead of interactive traffic.
     notsent_lowat: u32 = 0,
     transparent: bool = false,
 
     health: Health = .{},
+
+    /// What SO_SNDBUF is asked on the listener's sockets and its flows'
+    /// upstream sockets; 0 leaves the kernel's default.
+    pub fn sendBuffer(self: *const Listener) u32 {
+        return self.sndbuf orelse if (self.proto == .udp) udp_sndbuf else 0;
+    }
 
     /// Identity shared by the plan and health reports. Port zero
     /// requests a separate ephemeral port per bind, so identify that
@@ -655,6 +671,13 @@ fn validate(cfg: *Config) ParseError!void {
 // ---------------------------------------------------------------------------
 // tests
 // ---------------------------------------------------------------------------
+
+test "sndbuf: a UDP listener asks for a buffer that takes up bursts, unless its block says otherwise" {
+    var cfg = try parse(std.testing.allocator, "listen udp :1 { server 127.0.0.1:2 }\nlisten udp :3 { sndbuf 0 server 127.0.0.1:2 }\n" ++
+        "listen udp :4 { sndbuf 64k server 127.0.0.1:2 }\nlisten tcp :5 { server 127.0.0.1:2 }\nlisten tcp :6 { sndbuf 64k server 127.0.0.1:2 }");
+    defer cfg.deinit();
+    for (cfg.listeners, [_]u32{ udp_sndbuf, 0, 65536, 0, 65536 }) |*l, want| try std.testing.expectEqual(want, l.sendBuffer());
+}
 
 test "parse a full config" {
     const text =

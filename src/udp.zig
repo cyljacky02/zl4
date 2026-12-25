@@ -47,10 +47,6 @@ const NILB = bufring.NIL;
 /// each. A flow that needs one frees what it needs itself (`admitSession`).
 pub const PORTS_PER_TICK = 512;
 
-/// Datagrams in flight towards one peer before we start shedding. UDP has no
-/// flow control, so the only honest response to a backlog is to drop.
-pub const MAX_INFLIGHT: u16 = 64;
-
 const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
@@ -348,10 +344,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     const len = total - payload_off;
 
     const found = lookup(w, lid, key, &from);
-    if (found) |idx| {
-        w.sessions.at(idx).last_ms = w.now;
-        if (w.sessions.at(idx).inflight >= MAX_INFLIGHT) return reject(w, .up, bid, .backlog);
-    }
+    if (found) |idx| w.sessions.at(idx).last_ms = w.now;
     const si = found orelse admitSession(w, lid, key, &from) catch
         return reject(w, .up, bid, .admission);
     const s = w.sessions.at(si);
@@ -511,7 +504,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // and memory shortages are not logged; any other socket failure
     // (`.socket`) is logged by `sys.fail`, once per refused datagram. The
     // flow's next datagram asks again.
-    const opts: sys.UpstreamOpts = .{ .sndbuf = l.cfg.sndbuf, .rcvbuf = l.cfg.rcvbuf };
+    const opts: sys.UpstreamOpts = .{ .sndbuf = l.cfg.sendBuffer(), .rcvbuf = l.cfg.rcvbuf };
     var fd = sys.makeDatagramUpstream(server.addr.family, opts) catch |e| return refuse(w, noSocket(e));
     // Synchronous: no submission has named this descriptor yet.
     errdefer if (fd >= 0) sys.closeFd(fd);
@@ -628,7 +621,6 @@ pub fn armUpstreamRecv(w: *Worker, si: u32) void {
 fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
-    if (s.inflight >= MAX_INFLIGHT) return reject(w, .down, bid, .backlog);
     // An empty datagram has no payload to point at; the address only has to
     // be a valid one, and the session's own outlives the send.
     const payload: []const u8 = if (bid != NILB) w.br.data(bid)[0..len] else s.sa[0..0];

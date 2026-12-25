@@ -109,6 +109,7 @@ pub const Plan = struct {
         });
         sys.info("start: start_wait={d}ms, the longest it waits for a socket still bound to one of its endpoints to leave; an endpoint a live zl4 run claims is refused at once", .{cfg.start_wait_ms});
         reuse.report(cfg);
+        reportSendBuffers(cfg);
     }
 
     /// Logs what the start acquired, with the bounds that follow from it.
@@ -206,6 +207,20 @@ pub const Plan = struct {
         };
     }
 };
+
+/// What the host lets UDP sockets keep of a burst. The limit is the host's to
+/// raise, and nothing else says that it cut the request short.
+fn reportSendBuffers(cfg: *const config.Config) void {
+    var most: u32 = 0;
+    for (cfg.listeners) |*l| {
+        if (l.proto == .udp) most = @max(most, l.sendBuffer());
+    }
+    const limit = sys.sendBufferLimit() orelse return;
+    if (most > limit)
+        sys.info("udp send buffers: {d} bytes asked (`sndbuf`), net.core.wmem_max gives {d}: a burst has room for about {d} datagrams of 1200 bytes instead of {d} while the link takes it up, and the rest of it is dropped (zl4_udp_failed reason send_buffer_full). Raise net.core.wmem_max to have what is asked", .{
+            most, limit, limit / 1152, most / 1152,
+        });
+}
 
 /// What the configuration asks each worker to set up (`Plan.estimate`).
 pub const Estimate = struct {

@@ -431,7 +431,7 @@ pub const Worker = struct {
                 .defer_accept = lc.defer_accept,
                 .fastopen = lc.fastopen,
                 .rcvbuf = lc.rcvbuf,
-                .sndbuf = lc.sndbuf,
+                .sndbuf = lc.sendBuffer(),
                 .transparent = lc.transparent,
                 .notsent_lowat = lc.notsent_lowat,
             });
@@ -693,6 +693,14 @@ pub const Worker = struct {
     /// How long a drain may run past `drain_timeout` before it stops waiting
     /// for final completions and fails instead (#189, #155).
     pub const retire_grace_ms: u64 = 2_000;
+
+    /// Idle sessions one lap looks at (`expire`). Each it ends cancels a
+    /// receive, whose completion is task work, and one enter that asks for
+    /// no more runs about 20 of those on recent kernels (6.18): what arrives
+    /// meanwhile queues behind the rest. 64 a lap kept a flow waiting as long
+    /// as all at once, a p99 of 10 ms beside 15,000 new flows a second; 16 a
+    /// lap, 0.4 ms (6.12: 3.4 ms either way, 11 ms all at once).
+    pub const sessions_per_lap: u32 = 16;
 
     /// How long a judgement may wait for a lap that brings nothing (`judge`).
     /// A drain's may come behind another: together at most a fifth of the room
@@ -1489,21 +1497,29 @@ pub const Worker = struct {
             }
         } else if (came != 0 and self.now < self.judge_by) return;
         self.judge_by = 0;
-        self.expire();
+        if (self.expire()) {
+            // More is due: the next lap goes on, behind what has come, and
+            // does not sleep first. It is judged as of the same time.
+            self.judge_by = self.now;
+            return;
+        }
         if (self.draining and self.judged_at >= self.drain_deadline) self.forceClose();
     }
 
     /// For tests that turn no laps: `judge`, with nothing left to come.
     pub fn judgeNow(self: *Worker) void {
         self.judge(0);
-        if (self.judge_by != 0) self.judge(0);
+        while (self.judge_by != 0) self.judge(0);
     }
 
-    /// Look at what the wheels hold for the ticks up to `judged_at`.
-    fn expire(self: *Worker) void {
+    /// Look at what the wheels hold for the ticks up to `judged_at`, but at no
+    /// more than `sessions_per_lap` sessions, so that a flood of short flows
+    /// that end together does not make every other flow of the worker wait.
+    /// Whether more is due.
+    fn expire(self: *Worker) bool {
         self.noteUntaken();
         if (self.has_tcp) {
-            var idx = self.conn_wheel.advance(self.conns.items, self.judged_at);
+            var idx = self.conn_wheel.advance(self.conns.items, self.judged_at, NIL);
             while (idx != NIL) {
                 const next = self.conns.at(idx).wheel_next;
                 tcp.onTimeout(self, idx);
@@ -1511,13 +1527,15 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
-            var idx = self.sess_wheel.advance(self.sessions.items, self.judged_at);
+            var idx = self.sess_wheel.advance(self.sessions.items, self.judged_at, sessions_per_lap);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
                 udp.onTimeout(self, idx);
                 idx = next;
             }
+            return self.sess_wheel.due(self.judged_at);
         }
+        return false;
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -3641,9 +3659,9 @@ fn queuedReplies(w: *Worker, out: *[8]UD) []UD {
 }
 
 // #185. A datagram zl4 sheds is one its peer sent: a flow that only loses
-// datagrams to its own backlog is not silent, and ending it as idle would hand
-// its next datagram to a new flow.
-test "a UDP flow whose datagrams are shed for its backlog does not idle out" {
+// datagrams here is not silent, and ending it as idle would hand its next
+// datagram to a new flow.
+test "a UDP flow whose datagrams are shed does not idle out" {
     try Fixture.inChild(.{ .proto = .udp }, shedIsNotIdle);
 }
 
@@ -3657,20 +3675,20 @@ fn shedIsNotIdle(fx: *Fixture) !void {
     s.asked = true; // the request has been sent; its completion is still out
     const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
 
-    // As if as many sends as a flow may have were in flight: a reply, then
-    // another request, are shed, each 80 ms after the last thing heard.
-    s.inflight = udp.MAX_INFLIGHT;
+    // A reply longer than its buffer, then a request the send buffer has no
+    // room for, are shed, each 80 ms after the last thing heard.
     w.now += 80;
-    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    w.dispatch(posted(recv, @intCast(w.br.bsize + 1), F_MORE | F_BUFFER | (1 << shift)));
     w.now += 80;
     fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 2, client, "more")), F_MORE | F_BUFFER | (2 << shift)));
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.AGAIN), 0));
     w.now += 80;
     fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.backlog));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.backlog));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.oversized));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).failed.get(.send_buffer_full));
 
     // Silent since: it ends on time.
     w.now += 80;
@@ -3708,17 +3726,16 @@ fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
             w.now += 80;
             w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
             w.now += 80;
-            w.sessions.at(0).inflight = udp.MAX_INFLIGHT; // as if so many were out
-            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (2 << shift)));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.backlog));
+            w.dispatch(posted(recv, @intCast(w.br.bsize + 1), F_MORE | F_BUFFER | (2 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.oversized));
             seen = w.now;
         },
         .shed_request => {
             w.now += 80;
-            w.sessions.at(0).inflight = udp.MAX_INFLIGHT;
             const client = try sys.Addr.parse("127.0.0.1:4000");
             w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 1, client, "more")), F_MORE | F_BUFFER | (1 << shift)));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.backlog));
+            w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.AGAIN), 0));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).failed.get(.send_buffer_full));
             w.dispatch(posted(request, 4, 0));
             seen = w.now;
         },
@@ -4367,6 +4384,75 @@ fn sendFindsNoRoom(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+}
+
+// A burst of one flow's replies that arrives in one lap is queued whole. Up to
+// here 64 were, and the rest dropped, from when a send could wait.
+test "a lap queues every reply of one flow's burst" {
+    try Fixture.inChild(.{ .proto = .udp }, burstOfOneFlow);
+}
+
+fn burstOfOneFlow(fx: *Fixture) !void {
+    const w = &fx.w;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    const down = fx.stats.udp(.down);
+    w.sessions.at(0).inflight = 64;
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), 4, 0));
+    w.sessions.at(0).inflight = 0;
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+// Ending an idle flow is several system calls. A flood of short flows had one
+// lap end thousands while every other flow of the worker waited.
+test "a lap ends a bounded number of idle flows, and the laps after it end the rest without sleeping" {
+    try Fixture.inChild(.{ .proto = .udp }, expiryIsSpread);
+}
+
+fn expiryIsSpread(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    // Slots alone: a flow that is closing is not looked at again.
+    const flows = Worker.sessions_per_lap + 3;
+    w.sessions.deinit();
+    try w.sessions.init(flows);
+    var ends: u32 = 0;
+    for (0..flows) |_| {
+        const si = w.sessions.alloc().?;
+        const s = w.sessions.at(si);
+        const gen = s.gen;
+        // Not open, so that the look itself is what is counted: `onTimeout`
+        // leaves it out of the wheel.
+        s.* = .{ .gen = gen, .state = .closing, .refs = 1 };
+        w.sess_wheel.push(w.sessions.items, si, 100);
+    }
+    const inWheel = struct {
+        fn count(x: *Worker) u32 {
+            var n: u32 = 0;
+            for (x.sessions.items) |*s| n += @intFromBool(s.wheel_slot != NIL);
+            return n;
+        }
+    }.count;
+    w.now += 200;
+    w.expiry_due = true;
+    w.judge(0); // due: what has come goes first
+    w.judge(0);
+    ends = flows - inWheel(w);
+    try std.testing.expectEqual(Worker.sessions_per_lap, ends);
+    try std.testing.expect(w.judge_by != 0); // so the next lap does not sleep
+    w.judge(5); // busy or not, the next lap goes on
+    try std.testing.expectEqual(@as(u32, 0), inWheel(w));
+    try std.testing.expectEqual(@as(u64, 0), w.judge_by);
+    for (0..flows) |i| {
+        w.sessions.at(@intCast(i)).state = .free;
+        w.sessions.at(@intCast(i)).refs = 0;
+        w.sessions.free(@intCast(i));
+    }
 }
 
 test "UDP cancellation of a named reply releases the session only at the target completion" {

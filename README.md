@@ -158,11 +158,22 @@ What is not isolated:
 
 Where that is not enough, run separate processes.
 
-The UDP send buffer is what absorbs a burst. The kernel's default
-(`net.core.wmem_default`, 212,992 bytes) holds about 92 datagrams of 1,400
-bytes, and what a burst brings beyond the free room is dropped. `sndbuf` sets
-it for a listener's own socket and its flows' upstream sockets. A very small
-`sndbuf` drops nearly every burst.
+The UDP send buffer is what absorbs a burst; what a burst brings beyond the
+free room is dropped. `sndbuf` sets it for a listener's own sockets and its
+flows' upstream sockets. A UDP listener that does not set it asks for 512 KiB,
+which the kernel doubles: room for about 455 datagrams of 1,200 bytes, where
+the kernel's own default has room for 92. `sndbuf 0` leaves that default.
+
+- **Raise `net.core.wmem_max` to 524288 or more.** It limits what a process may
+  ask, by default to 212,992 bytes: room for 184 such datagrams. The start says
+  so when it cuts the request short. zl4 changes no host setting.
+- **A buffer is time at the link's rate.** It takes up a burst, and under
+  lasting overload it is delay and nothing else: the same bytes arrive. At
+  100 Mbit/s 512 KiB is 45 ms, at 1 Gbit/s 5 ms. For a slow or shaped egress
+  set less, for bursts of more than about 500 datagrams more. A very small
+  `sndbuf` drops nearly every burst.
+- Its memory is used only while datagrams wait in the device's queue, whose own
+  limit bounds what all sockets together can have there.
 
 ### Resource receipts
 
@@ -433,7 +444,7 @@ order, and a ring that takes nothing ends the worker, so this keeps no relay
 for ever. No deadline passes meanwhile, so nothing is counted. For UDP a
 listener's receive left behind counts like one that waits for a buffer.
 
-A UDP datagram that zl4 sheds, for a flow's backlog say, starts the
+A UDP datagram that zl4 sheds, for want of room say, starts the
 clock again like one it relays: its peer was not silent.
 
 The deadline is judged after everything that had arrived by then, however long
@@ -838,8 +849,9 @@ would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
 backend is penalised. A connect the ring has not taken has not asked, so it
 keeps its turn. A backend with ports left is never held for another's.
 
-UDP has no flow control, so the only honest response to a backlog is to drop:
-sessions shed datagrams beyond 64 in flight, and the drops are counted.
+UDP has no flow control, so the only honest response to a backlog is to drop: a
+datagram the socket's send buffer has no room for is dropped whole and counted,
+in either direction. The buffer absorbs bursts (see `sndbuf`).
 
 A datagram is relayed whole or not at all, in both directions, and an empty
 datagram is relayed as an empty datagram. UDP keeps message boundaries, so the
@@ -1993,7 +2005,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. The other peer is reset too (see "How a relay ends"). Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
 | `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). Sustained growth means widen the range or move other port users off it (#168). |
 | `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`), `connect` (the backend's: also in `zl4_connect_failed`), `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, or the run waits after its start because it does not know what an earlier one used; not in `zl4_udp_source_unavailable`; #187) and `source_port_limit` (the listener has as many source ports as its `max_source_ports` allows; #167). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `reuse_distance` and `source_port_limit` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot until its last one; and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
@@ -2032,7 +2044,7 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 
 * `received` counts datagrams taken off a socket, even empty and oversized
   ones. `rejected{direction,reason}` partitions pre-queue losses into
-  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`,
+  `oversized`, `malformed`, `admission`, `closing`, `submission`,
   `early` (`down` only: on the flow's upstream socket before
   its first request was sent). `flows_refused` breaks down `admission`.
   `deferred` is a gauge of datagrams

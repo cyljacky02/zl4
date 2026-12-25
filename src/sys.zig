@@ -288,14 +288,26 @@ pub const PortRange = struct {
 /// kernel picks a source port from for an unbound socket. Null when it
 /// cannot be read. IPv6 sockets draw from the same range.
 pub fn localPortRange() ?PortRange {
-    const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/net/ipv4/ip_local_port_range", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    var buf: [64]u8 = undefined;
+    return parsePortRange(readSetting("/proc/sys/net/ipv4/ip_local_port_range", &buf) orelse return null);
+}
+
+/// The most SO_SNDBUF gives an unprivileged process, before the kernel doubles
+/// it. Null when it cannot be read.
+pub fn sendBufferLimit() ?u32 {
+    var buf: [64]u8 = undefined;
+    const text = readSetting("/proc/sys/net/core/wmem_max", &buf) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, text, " \n"), 10) catch null;
+}
+
+fn readSetting(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
     if (linux.errno(rc) != .SUCCESS) return null;
     const fd: fd_t = @intCast(rc);
     defer closeFd(fd);
-    var buf: [64]u8 = undefined;
-    const got = linux.read(fd, &buf, buf.len);
+    const got = linux.read(fd, buf.ptr, buf.len);
     if (linux.errno(got) != .SUCCESS) return null;
-    return parsePortRange(buf[0..got]);
+    return buf[0..got];
 }
 
 /// The ports the kernel gives a socket that asks for none, in this network
@@ -943,13 +955,8 @@ pub const ListenOpts = struct {
 /// a deviation the log names once, and the socket serves without it.
 pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
     const reach = pktinfo.Reach.of(if (opts.stream) .tcp else .udp, addr);
-    // Only wildcard UDP uses SENDMSG with pktinfo. On the floor, O_NONBLOCK
-    // can turn even io-wq's waiting attempt into a terminal EAGAIN (#186).
-    // The worker uses only ring I/O on these sockets, never synchronous reads
-    // or writes. Keep nonblocking files for TCP and the bound UDP SEND path.
     const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
-    const mode: u32 = if (reach == .bound) linux.SOCK.NONBLOCK else 0;
-    const stype: u32 = base | mode | linux.SOCK.CLOEXEC;
+    const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
     const at = Opening{ .name = opts.name, .addr = addr };
     const rc = linux.socket(addr.family, stype, 0);
     if (linux.errno(rc) != .SUCCESS) return at.refused("socket", linux.errno(rc), "");

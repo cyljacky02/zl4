@@ -86,7 +86,7 @@ pub const UdpRefusals = struct {
 /// further by UdpRefusal, not counted again as separate losses.
 /// `early`: `down` only. It was on the flow's upstream socket before the
 /// flow's first request was sent, so it is no reply (`udp.ask`).
-pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, early };
+pub const UdpRejection = enum { oversized, malformed, admission, closing, submission, early };
 
 /// `send_buffer_full`: a datagram found no room in the send buffer of the
 /// socket it leaves on. It does not wait there (`udp.SEND_FLAGS`), so it was
@@ -1442,7 +1442,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 1088) @compileError("Stats is no longer seventeen cache lines");
+        if (@sizeOf(Stats) != 1024) @compileError("Stats is no longer sixteen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
