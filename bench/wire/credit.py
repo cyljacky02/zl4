@@ -1,23 +1,25 @@
 """Process / Wire: do returned buffer credits give parked receives a turn (#183)?
 
 Run only in a trusted disposable Linux guest, as root inside a fresh network
-namespace (`credit.sh` does this). The driver builds a private veth pair in a
-second namespace, shapes only that veth, and launches the proxy as the calling
-user (SUDO_UID/SUDO_GID, no supplementary groups). Nothing outside the two new
-namespaces is touched.
+namespace (`credit.sh` does this). Everything is on that namespace's loopback.
+The driver launches the proxy as the calling user (SUDO_UID/SUDO_GID, no
+supplementary groups). Nothing outside the namespace is touched.
 
     python3 -IuB credit.py BINARY SCENARIO [--geometry small|default] [...]
 
-One UDP listener A answers a slow client over the shaped veth (1 kbit/s), so
-its replies sit in userspace holding arena buffers: unrelated pressure that
-does not go away during the observation window. Its backend sends replies
-until `zl4_bufs_held` reaches the target, leaving FREE buffers of credit.
+The pressure is H, one TCP relay (144 in the default geometry) whose client
+does not read (held_buffers.py): what its server sends waits in userspace,
+holding arena buffers, and does not go away during the observation window. The
+server sends until `zl4_bufs_held` reaches the target, leaving FREE buffers of
+credit. It was UDP replies that waited for a slow path until no UDP send waited
+for room any more (the owner's decision of 2026-12-25). Every pressed row also
+asks that H's client reads its whole stream, exactly, once it reads.
 
 Scenarios (every one prints one JSON row; see `verdict`):
 
   credit   Quiet listener B gets 12 one-byte requests in one burst (or paced
            3 ms apart with --paced, the no-park control). With FREE > 0
-           credit, all 12 must reach B's backend before A's pressure is
+           credit, all 12 must reach B's backend before H's pressure is
            removed, without another client send.
   fair     W short listeners (6 requests each) and one long listener (150)
            compete for FREE credits; --first picks who parks first. Every
@@ -30,16 +32,19 @@ Scenarios (every one prints one JSON row; see `verdict`):
            require evidence of a park and a socket backlog for each.
   nopress  No pressure at all: the harness negative control.
   strand   What happens to the waiter at the head must not strand the ones
-           behind it. A second listener on its own shaped veth holds FREE
-           buffers (default 3) and A holds the other 64 - FREE, so nothing is
-           free. A's own return receive, idle, parks first; its turn takes
-           no buffer. Then a receive with something to deliver
+           behind it. FREE more such relays (default 3) hold a buffer each,
+           which can so return in one lap, and H holds the other 64 - FREE:
+           nothing is free. The return receive of
+           UDP session A, idle, parks first; its turn takes no buffer. (An
+           empty reply ends it just as H takes the last buffer, so that it is
+           armed again with none free: worker_trace.py holds the worker
+           between the two.) Then a receive with something to deliver
            parks (the head, below), then listeners B0-B2 with one request
            each. Every park is witnessed. Then CAUSE:
              none    nothing more (the partial credit alone)
              retire  the head is the return receive of a UDP session whose
-                     own replies took the last buffer: it waits with nothing
-                     to read, and the session expires
+                     receive, and not A's, parked that way: it waits with
+                     nothing to read, and the session expires
              reset   the heads are both receives of one TCP relay, with a
                      byte waiting each way; its client resets it. zl4 learns
                      that only from the turn it gives the first, and cancels
@@ -72,7 +77,7 @@ Scenarios (every one prints one JSON row; see `verdict`):
                      that do not also wait, for as long as asked. The worker
                      waits every lap, so the queue empties all the same and
                      the refusal must cost the waiters nothing
-           The FREE credits then return and nothing else does: A keeps its
+           The FREE credits then return and nothing else does: H keeps its
            buffers and no client sends again. Every waiter behind the head
            must reach its backend within --bound ms, which is far less than
            the tick (2 s), and the return is timed right after a tick, so a
@@ -86,8 +91,7 @@ Scenarios (every one prints one JSON row; see `verdict`):
            nothing about what saved the waiters.
            `--pressure off` is the control: the same steps with every buffer
            free, nothing parked, each request there within the bound of its
-           send. `--plant withhold` never returns the credit and must fail
-           (not for the refusals: without credit no turn is there to refuse).
+           send.
            No retired UDP source tuple is used again.
   outlast  FREE = 0, for longer than `idle_timeout` (1 s; #185). With nothing
            free a TCP client sends its upload and ends its stream, its server
@@ -114,6 +118,11 @@ Scenarios (every one prints one JSON row; see `verdict`):
            relay must stop short of taking all of it, and a request to a quiet
            listener must be answered as fast as before.
 
+Planted faults, which must fail: `--plant withhold` never returns the credit
+of strand (not for its refusals: without credit no turn is there to refuse),
+and leaves none in credit and fair; `--plant corrupt` loses a byte of H's
+stream, in any scenario with H's pressure.
+
 Every row names the rules it evaluated in `checks`, true only if held.
 Exit status: 0 requirement met, 1 requirement violated with valid
 preconditions, 2 invalid run (precondition or harness failure); `verdict` is
@@ -136,7 +145,8 @@ import threading
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'test' / 'wire'))
-import worker_trace  # noqa: E402  strand: the refused enters' control
+import held_buffers  # noqa: E402  the pressure
+import worker_trace  # noqa: E402  strand: the idle receive that parks, and the refused enters' control
 
 SO_TIMESTAMPNS = 35  # asm-generic/socket.h
 
@@ -159,7 +169,7 @@ ap.add_argument('--pressure', choices=('on', 'off'), default='on', help='strand,
 ap.add_argument('--bound', type=float, default=250, help='strand: ms from the credit to the last waiter')
 ap.add_argument('--refusal', choices=('all', 'submit'), default='all', help='strand refuse_long: which enters')
 ap.add_argument('--refuse-ms', type=int, default=150, help='strand refuse_long: for how long')
-ap.add_argument('--plant', choices=('withhold',), default=None, help='strand: a fault that must fail')
+ap.add_argument('--plant', choices=('withhold', 'corrupt'), default=None, help='a fault that must fail')
 ap.add_argument('--window', type=float, default=1.1, help='seconds observed before relief')
 ap.add_argument('--label', default='')
 args = ap.parse_args()
@@ -196,12 +206,15 @@ if strand and (large or not 0 < args.free < count // 8 or args.tick not in ('2s'
 if not refuse_long and (args.refusal, args.refuse_ms) != ('all', 150) or args.refuse_ms <= 0 \
         or args.refusal == 'all' and args.refuse_ms > 300:
     invalid('--refusal and --refuse-ms are for refuse_long; all of them for 300 ms at most')
-if not strand and (args.cause != 'none' or args.plant) or args.pressure != 'on' and not strand and args.scenario != 'outlast':
-    invalid('--cause and --plant are for strand, --pressure for strand and outlast')
-if args.plant and (args.pressure == 'off' or args.cause.startswith('refuse')):
-    invalid('--plant withhold needs pressure and a turn that is not refused')
+if not strand and args.cause != 'none' or args.pressure != 'on' and not strand and args.scenario != 'outlast':
+    invalid('--cause is for strand, --pressure for strand and outlast')
+if args.plant and (args.pressure == 'off' or args.scenario in ('nopress', 'stuck', 'trickle')):
+    invalid('--plant needs the pressure of H')
+if args.plant == 'withhold' and (args.scenario not in ('strand', 'credit', 'fair') or args.cause.startswith('refuse')):
+    invalid('--plant withhold needs a credit, and a turn that is not refused')
+withheld = args.plant == 'withhold'
 free = args.free
-held_target = count - free
+held_target = count if withheld and not strand else count - free
 if args.scenario == 'zero' and free != 0:
     invalid('zero needs --free 0')
 if args.scenario in ('credit', 'fair') and not 0 < free < count // 8:
@@ -209,15 +222,11 @@ if args.scenario in ('credit', 'fair') and not 0 < free < count // 8:
 host = '127.0.0.1'
 STATS = 28727
 A_PORT = 27901
-# strand's further listeners: the credit's holder, the session that expires,
+# The pressure's listener, and strand's further ones: the session that expires,
 # the pool's fillers and the relay that heads the queue.
-A2_PORT, X_PORT, FILL_PORT, T_PORT = 27890, 27891, 27892, 27893
+H_PORT, X_PORT, FILL_PORT, T_PORT = 27890, 27891, 27892, 27893
 # outlast's further UDP listeners: a request that waits, a session left idle.
 Y_PORT, Z_PORT = 27894, 27895
-
-
-def cmd(line):
-    return sp.check_output(line.split(), text=True).strip()
 
 
 def udp(ip=host, timeout=2):
@@ -250,35 +259,7 @@ def queued(port):
     return int(rows[0][4].split(':')[1], 16), int(rows[0][-1])
 
 
-# --- topology: lo for the quiet side, a private shaped veth for A's clients --
-parent = os.open('/proc/self/ns/net', os.O_RDONLY)
-os.unshare(os.CLONE_NEWNET)
-child = os.open('/proc/self/ns/net', os.O_RDONLY)
-os.setns(parent)
-cmd('ip link set lo up')
-cmd('ip link add slow type veth peer name peer')
-cmd(f'ip link set peer netns /proc/{os.getpid()}/fd/{child}')
-cmd('ip addr add 10.52.1.1/24 dev slow')
-cmd('ip link set slow up')
-os.setns(child)
-cmd('ip addr add 10.52.1.2/24 dev peer')
-cmd('ip link set peer up')
-slow_flows = 144 if large else 1
-slows = [udp('10.52.1.2') for _ in range(slow_flows)]
-for s in slows:
-    s.connect(('10.52.1.1', A_PORT))
-os.setns(parent)
-if strand:
-    cmd('ip link add slow2 type veth peer name peer2')
-    cmd(f'ip link set peer2 netns /proc/{os.getpid()}/fd/{child}')
-    cmd('ip addr add 10.52.2.1/24 dev slow2')
-    cmd('ip link set slow2 up')
-    os.setns(child)
-    cmd('ip addr add 10.52.2.2/24 dev peer2')
-    cmd('ip link set peer2 up')
-    slow2 = udp('10.52.2.2')
-    slow2.connect(('10.52.2.1', A2_PORT))
-    os.setns(parent)
+sp.run(['ip', 'link', 'set', 'lo', 'up'], check=True)
 
 # Listeners after A: the quiet ones (B, or the fair scenario's short ones and
 # the long one), then a control port C that never competes.
@@ -295,7 +276,8 @@ else:
 names_all = names + ['C']
 port = {n: A_PORT + 1 + i for i, n in enumerate(names_all)}
 backend = {n: udp() for n in ['A'] + names_all}
-client = {n: udp() for n in names_all}
+client = {n: udp() for n in ['A'] + names_all}
+client['A'].connect((host, A_PORT))
 for n in names_all:
     client[n].connect((host, port[n]))
 by_backend = {backend[n]: n for n in names}
@@ -304,26 +286,26 @@ for n in names:
 
 # A session that idled out after 1 s has rested by then, so its socket goes with
 # it (#187): the scenarios that end sessions look for exactly that.
-config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\nudp_reuse_after 1s\n'
+# In strand's `retire` it is to be there still, to show what is not read from it.
+REST_S = 3 if args.cause == 'retire' and args.pressure == 'on' else 1
+config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\nudp_reuse_after {REST_S}s\n'
 if not large:
     # strand: 16 is the smallest pool a worker takes; `reuse` fills it.
     pool = {'reuse': 16, 'refuse': 128, 'refuse_long': 128}.get(args.cause, 64)
     config += f'max_conns {pool}\nbuffers 64\nbuffer_size 4096\nsq_entries 128\n'
-config += f'listen udp 0.0.0.0:{A_PORT} {{\n idle_timeout 0\n {"" if large else "sndbuf 1"}\n server {host}:{backend["A"].getsockname()[1]}\n}}\n'
-for n in names_all:
-    config += f'listen udp {host}:{port[n]} {{\n idle_timeout 0\n server {host}:{backend[n].getsockname()[1]}\n}}\n'
+hsrv = socket.create_server((host, 0))
+hsrv.settimeout(5)
+for n in ['A'] + names_all:
+    config += f'listen udp {host}:{port.get(n, A_PORT)} {{\n idle_timeout 0\n server {host}:{backend[n].getsockname()[1]}\n}}\n'
+config += f'listen tcp {host}:{H_PORT} {{\n idle_timeout 0\n sndbuf 4096\n server {host}:{hsrv.getsockname()[1]}\n}}\n'
 
 if strand:
-    backend['A2'], backend['X'] = udp(), udp()
-    os.setns(child)
-    client['X'] = udp('10.52.1.2')   # behind the shaped link: its replies hold buffers
-    os.setns(parent)
-    client['X'].connect(('10.52.1.1', X_PORT))
+    backend['X'], client['X'] = udp(), udp()
+    client['X'].connect((host, X_PORT))
     tsrv = socket.create_server((host, 0), backlog=128)
     tsrv.settimeout(2)
     config += 'drain_timeout 1s\n'
-    config += f'listen udp 0.0.0.0:{A2_PORT} {{\n idle_timeout 0\n sndbuf 1\n server {host}:{backend["A2"].getsockname()[1]}\n}}\n'
-    config += f'listen udp 0.0.0.0:{X_PORT} {{\n idle_timeout 1s\n sndbuf 1\n server {host}:{backend["X"].getsockname()[1]}\n}}\n'
+    config += f'listen udp {host}:{X_PORT} {{\n idle_timeout 1s\n server {host}:{backend["X"].getsockname()[1]}\n}}\n'
     for tport, ends in ((FILL_PORT, '0'), (T_PORT, '1s' if args.cause == 'reuse' else '0')):
         config += f'listen tcp {host}:{tport} {{\n idle_timeout {ends}\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
 
@@ -374,8 +356,8 @@ def rule(name, ok, why):
 got = {n: {} for n in names}   # index -> receipt ms
 sent_at = {n: {} for n in names}
 peer = {}
+dst = {}         # where the backends of A and X answer
 start_ns = time.time_ns()
-sent = 0   # A's replies
 
 
 def rel(ns):
@@ -405,36 +387,48 @@ def send_one(n, j):
     client[n].send(bytes([names.index(n)]) + j.to_bytes(2, 'big'))
 
 
-def press(dev, sock, dsts, target):
-    """Shape `dev`, unless it is None and shaped already, and send replies
-    from `sock` until zl4 holds `target` buffers."""
-    global sent
-    if dev:
-        cmd(f'tc qdisc add dev {dev} root tbf rate 1kbit burst 1540 limit 262144')
-    for turn in range(8):
-        pending = metrics()['bufs_held']
-        # What the last turn sent may still be coming in: no more for it.
-        for _ in range(10 if turn else 0):
-            if pending == target:
-                break
-            was = pending
-            time.sleep(.03)
-            pending = metrics()['bufs_held']
-            if pending == was:
-                break
-        if pending == target:
-            break
-        if not 0 <= pending < target:
-            invalid(f'held {pending} overshot target {target}')
-        for _ in range(target - pending):
-            sock.sendto(bytes([sent % 256]) * 1200, dsts[sent % len(dsts)])
-            sent += 1
-            if large and sent % len(dsts) == 0:
-                time.sleep(.0008)
-        time.sleep(.08 if large else .05)
+def held():
+    return metrics()['bufs_held']
+
+
+def holder(n=1):
+    h = held_buffers.Relays((host, H_PORT), hsrv, held, n)
+    socks.extend(s for c, far, _ in h.pairs for s in (c, far))
+    return h
+
+
+def press(h, target):
+    """The relays `h` take buffers until zl4 holds `target`."""
+    h.stuff()
+    if args.plant == 'corrupt':
+        h.pairs[0][2] += 1   # the server's stream loses a byte here
+    got = h.fill(target)
+    if got > target:
+        invalid(f'held {got} overshot target {target}')
+    if got != target:
+        invalid(f'pressure precondition: held {got}, not {target}')
+
+
+def park_idle(n, h):
+    """With one buffer free: the return receive of session `n` parks with
+    nothing to read, and relay `h` has the last buffer. An empty reply ends the
+    receive, h's next message comes behind it, and the receive is armed again
+    before zl4 has seen the message: the kernel then has no buffer for it."""
+    was = metrics()
+    (tid,) = worker_trace.worker_tids(row['pid'], 1)
+    tracer = worker_trace.WorkerTracer(tid).attach()
+    tracer.hold('entry')
+    backend[n].sendto(b'', dst[n])
+    h.send(0)
+    tracer.hold('exit')
+    tracer.detach()
+    now, ok = reached(lambda m: m['bufs_held'] == count and m['buf_exhausted'] == was['buf_exhausted'] + 1, 1)
+    if not ok:
+        invalid(f'pressure precondition: the idle receive of {n} did not park as the last buffer went: {was} {now}')
 
 
 socks = []       # TCP sockets to close before the stop
+HOLDERS = 1 + free   # strand's relays that hold the buffers
 
 
 def reached(pred, timeout):
@@ -505,44 +499,32 @@ def run_strand():
         w.setdefault('parked', []).append(what)
 
     try:
-        # --- the head's owner, opened while buffers are plenty ---------------
-        backend['A2'].settimeout(2)
-        slow2.send(b'start')
-        frame, a2 = backend['A2'].recvfrom(128)
-        assert frame == b'start'
-        backend['A2'].sendto(b'hello', a2)
-        assert slow2.recv(128) == b'hello'
+        # --- the pressure and the head's owner, opened while buffers are plenty
+        h, h2 = holder(), holder(free)
         next_tick()   # the head expires at the second tick after this, not before
         head = far = None
         fillers = []
         if cause == 'retire':
             client['X'].send(b'start')
-            frame, x_peer = backend['X'].recvfrom(128)
+            frame, dst['X'] = backend['X'].recvfrom(128)
+            x_peer = dst['X']
             assert frame == b'start'
         elif cause == 'reset':
             head, far = relay(T_PORT)
             assert echo(head, far, b'T1')
         elif cause == 'reuse':
-            fillers = [relay(FILL_PORT) for _ in range(pool - 1)]
+            fillers = [relay(FILL_PORT) for _ in range(pool - 1 - HOLDERS)]
         opened = metrics(STRAND_KEYS)
         # --- every buffer held, the head parked, B0-B2 parked behind it -------
         if pressed:
-            # A2 first, with buffers to spare: only then can a build that
-            # gives no turn below the bulk wake (before #183) get here too.
-            press('slow2', backend['A2'], [a2], free)
-            press('slow', backend['A'], a_dst, count - (cause == 'retire'))
-            if cause == 'retire':
-                press(None, backend['X'], [x_peer], count)
-            if metrics()['bufs_held'] != count:
-                invalid(f'pressure precondition: {metrics()}')
-            # Of the sessions with replies pending only the last one's receive
-            # saw the ring empty, and nothing has been free since. It is A's,
-            # the one waiter ahead of the head, or for `retire` X's, the head
-            # itself. It may have parked more than once while the last buffers
-            # filled.
+            # The credit's holder first, with buffers to spare: only then can
+            # a build that gives no turn below the bulk wake (before #183) get
+            # here too. Then the one waiter ahead of the head or, for
+            # `retire`, the head itself.
+            press(h2, free)
+            press(h, count - 1)
+            park_idle('X' if cause == 'retire' else 'A', h)
             w['idle_parks'] = metrics()['buf_exhausted'] - opened['buf_exhausted']
-            if not w['idle_parks']:
-                invalid('the return receive that took the last buffer did not park')
         if cause == 'retire':
             if not pressed:
                 backend['X'].sendto(b'held', x_peer)
@@ -588,7 +570,7 @@ def run_strand():
             if pressed:
                 next_tick()
                 w['relay_open_after_reset'] = metrics(STRAND_KEYS)['conns_live']
-                if w['relay_open_after_reset'] != 1:
+                if w['relay_open_after_reset'] != 1 + HOLDERS:
                     invalid('zl4 saw the reset before it had a buffer to learn it with')
         elif cause == 'reuse':
             until('the expired relay kept its slot', lambda m: m['conns_live'] == pool - 1, .5)
@@ -630,12 +612,13 @@ def run_strand():
         if pressed and any(early.values()):
             invalid(f'progress with nothing free: {early}')
         credit_ms = rel(time.time_ns())
-        if pressed and not args.plant:
-            cmd('tc qdisc del dev slow2 root')
+        if pressed and not withheld:
+            h2.release()
         if tracer:
             def spent_ns():
                 return int(Path(f'/proc/{p.pid}/task/{tid}/schedstat').read_text().split()[0])
 
+            h2.paused()
             tracer.refuse_next = 5 if cause == 'refuse' else None
             tracer.mode = 'refuse_submit' if args.refusal == 'submit' else 'refuse_all'
             tracer.release()
@@ -668,7 +651,8 @@ def run_strand():
             if not w['refused_enters'] or not w['sq_full']:
                 invalid(f'the ring refused nothing: {w}')
         drain(time.monotonic() + args.bound / 1000 + .05, lambda: all(got[n] for n in names))
-        after = metrics(STRAND_KEYS)
+        # The last request's own buffer may still be on its way back.
+        after, _ = reached(lambda m: m['bufs_held'] == (count if withheld else held_target if pressed else 0), .2)
         row['ages_ms'] = {n: round(got[n][0] - (credit_ms if pressed else sent_at[n][0]), 3) if got[n] else None
                           for n in names}
         for n in names:
@@ -694,14 +678,14 @@ def run_strand():
             # When a waiter past the bound came after all.
             row['ages_by_next_tick_ms'] = {n: round(got[n][0] - credit_ms, 3) if got[n] else None for n in names}
         w['held_after'] = after['bufs_held']
-        if pressed and not args.plant and after['bufs_held'] != held_target:
-            invalid(f'A\'s pressure changed: held {after["bufs_held"]}, not {held_target}')
+        if pressed and not withheld and after['bufs_held'] != held_target:
+            invalid(f'H\'s pressure changed: held {after["bufs_held"]}, not {held_target}')
         rule('strand.no_request_sent_again', sum(len(v) for v in sent_at.values()) == client_sends == len(names), 'a client sent again')
         # --- the retired receive delivers nothing, its successor works -----------------
         if cause == 'retire':
             if pressed:
-                # Its replies are still in flight, so its socket is still
-                # there (#187). What reaches it stays unread.
+                # Its port rests, so its socket is still there (#187). What
+                # reaches it stays unread.
                 backend['X'].sendto(b'late', x_peer)
                 waits = queued(x_peer[1])
                 rule('strand.retired_session_reads_nothing', waits and waits[0] > 0, f'the late reply was read: {waits}')
@@ -709,12 +693,12 @@ def run_strand():
                 rule('strand.retired_session_socket_closed', udp_closes(x_peer[1], tick_s + .5), 'the expired session still has its socket')
                 heard = select.select([client['X']], [], [], .1)[0] and client['X'].recv(64)
                 rule('strand.control_reply_relayed', heard == b'held', f'control: the reply was {heard}, not relayed')
-        elif cause == 'reset' and not args.plant:
-            m, ended = reached(lambda m: m['conns_live'] == 0, 1)
+        elif cause == 'reset' and not withheld:
+            m, ended = reached(lambda m: m['conns_live'] == HOLDERS, 1)
             data, how = rest(far)
             rule('strand.reset_relay_ends', ended and how in ('eof', 'reset') and data in (b'', b'u'),
-                 f'{m["conns_live"]} relays live after the reset; its server read {data} {how}')
-        elif cause == 'reuse' and not args.plant:
+                 f'{m["conns_live"] - HOLDERS} relays live after the reset; its server read {data} {how}')
+        elif cause == 'reuse' and not withheld:
             data, how = rest(far)
             rule('strand.retired_receive_delivers_nothing', (data, how) == (b'', 'eof'),
                  f'the expired relay\'s server read {data} {how}')
@@ -727,14 +711,16 @@ def run_strand():
                  else metrics(STRAND_KEYS)['conns_live'] == pool, 'a filler relay ended: the slot need not be the retired one')
         # --- relief ---------------------------------------------------------------------
         if pressed:
-            cmd('tc qdisc del dev slow root')
-            if args.plant:
-                cmd('tc qdisc del dev slow2 root')
+            h.release()
+            if withheld:
+                h2.release()
         drain(time.monotonic() + 1, lambda: all(got[n] for n in names))
         rule('strand.all_arrive_after_relief', all(got[n] for n in names), f'after relief: {got}')
         if fillers and pressed:
             rule('strand.fillers_still_relay', all(echo(c, f, b'fill%d' % i) for i, (c, f) in enumerate(fillers)),
                  'a filler relay does not echo after relief')
+        if pressed:
+            rule('held_streams_exact_after_relief', h.released() and h2.released(), f'the held relays: {h.wrong} {h.left}, {h2.wrong} {h2.left}')
         final = until('buffers still held after relief', lambda m: m['bufs_held'] == 0, 3)
         if cause == 'retire' and pressed:
             # What X's backend sent before the session expired, and no more.
@@ -742,10 +728,11 @@ def run_strand():
             while select.select([client['X']], [], [], .2)[0]:
                 told.append(client['X'].recv(4096))
             w['retired_session_relayed'] = len(told)
-            rule('strand.retired_receive_delivers_nothing', told and all(len(x) == 1200 for x in told),
-                 f'the expired session relayed {[len(x) for x in told]} bytes')
-            # The late reply started its port's rest: 1 s, and up to a tick.
-            rule('strand.retired_session_socket_closed', udp_closes(x_peer[1], 1.5 + tick_s), 'the expired session still has its socket')
+            rule('strand.retired_receive_delivers_nothing', told == [b''],
+                 f'the expired session relayed {[len(x) for x in told]} bytes, not its one empty reply')
+            # The late reply is found when the port has rested, and starts its
+            # rest again; each end is seen up to a tick later.
+            rule('strand.retired_session_socket_closed', udp_closes(x_peer[1], 2 * (REST_S + tick_s) + .5), 'the expired session still has its socket')
         w['parks'] = final['buf_exhausted'] - opened['buf_exhausted']
         if not pressed:
             rule('strand.control_nothing_parked', w['parks'] == 0 and final['sq_full'] == 0, f'control parked: {w}')
@@ -815,9 +802,8 @@ def run_outlast():
     last['udp'] = time.monotonic()
     head, far = relay(T_PORT)
     if pressed:
-        press('slow', backend['A'], a_dst, count)
-        if metrics()['bufs_held'] != count:
-            invalid(f'pressure precondition: {metrics()}')
+        h = holder()
+        press(h, count)
     # Opened with nothing free, its receives wait for buffers from the start.
     silent, _ = relay(T_PORT)
     last['tcp'] = time.monotonic()
@@ -858,7 +844,7 @@ def run_outlast():
     w['still_open'] = {n: udp_open(flow[n][1]) for n in ('X', 'Y', 'Z')}
     # --- the credit ------------------------------------------------------------
     if pressed:
-        cmd('tc qdisc del dev slow root')
+        h.release()
     credit = time.monotonic()
     heard = {}
     for n, s, want in (('X', client['X'], b'reply'), ('Y', backend['Y'], b'request')):
@@ -871,6 +857,8 @@ def run_outlast():
             heard[n] = None
     for t in readers:
         t.join(7)
+    if pressed:
+        rule('held_streams_exact_after_relief', h.released(), f'the held relay: {h.wrong} {h.left}')
     w['heard'] = heard
     w['stream'] = {n: dict(bytes=len(d), ended=how) for n, (d, how) in got.items()}
     rule('outlast.upload_exact_to_its_end', got.get('up') == (up, 'eof'), f'the server read {w["stream"].get("up")} of {len(up)}')
@@ -1023,21 +1011,17 @@ with tempfile.TemporaryDirectory() as root:
             if p.poll() is not None or time.monotonic() > deadline:
                 invalid('proxy did not start: ' + log.read_text()[:800])
             time.sleep(.005)
-        # Open every session first: A's (one per slow flow), each quiet
+        # Open every session first: A's, each quiet
         # listener's and C's. Sessions are opened while buffers are plenty.
         for n in names_all:
             client[n].send(b'start')
             frame, peer[n] = backend[n].recvfrom(128)
             assert frame == b'start'
-        a_dst = []
-        for s in slows:
-            s.send(b'start')
-            frame, dst = backend['A'].recvfrom(128)
-            assert frame == b'start'
-            a_dst.append(dst)
-        assert len(set(a_dst)) == len(slows)
-        backend['A'].sendto(b'hello', a_dst[0])
-        assert slows[0].recv(128) == b'hello'
+        client['A'].send(b'start')
+        frame, dst['A'] = backend['A'].recvfrom(128)
+        assert frame == b'start'
+        backend['A'].sendto(b'hello', dst['A'])
+        assert client['A'].recv(128) == b'hello'
 
         if strand or idle:
             row['pid'] = p.pid
@@ -1046,9 +1030,11 @@ with tempfile.TemporaryDirectory() as root:
             status = 1 if bad else 0
             raise StopIteration
 
-        # --- pressure: A's replies queue behind a 1 kbit/s link ------------
+        # --- pressure: H's clients do not read -----------------------------
+        h = None
         if args.scenario != 'nopress':
-            press('slow', backend['A'], a_dst, held_target)
+            h = holder(144 if large else 1)
+            press(h, held_target)
         before = metrics()
         if before['bufs_held'] != (held_target if args.scenario != 'nopress' else 0):
             invalid(f'pressure precondition: held {before["bufs_held"]} != {held_target}')
@@ -1139,10 +1125,8 @@ with tempfile.TemporaryDirectory() as root:
         at_ms = rel(time.time_ns())
         after = metrics()
         backlog = {n: queued(port[n]) for n in names}
-        a_received = 0
-        slows[0].setblocking(False)
         row.update(before_held=before['bufs_held'], after_held=after['bufs_held'], at_ms=at_ms, control=ctl,
-                   pressure_sent=sent, backlog=backlog,
+                   pressure_sent=h.sent if h else 0, backlog=backlog,
                    delta={k: after[k] - before[k] for k in KEYS})
         pre = {n: dict(got[n]) for n in names}
         row['before_relief'] = {n: len(pre[n]) for n in names}
@@ -1156,19 +1140,21 @@ with tempfile.TemporaryDirectory() as root:
         row['offered'] = {n: len(sent_at[n]) for n in names}
         row['aggregate_before_relief'] = sum(len(pre[n]) for n in names)
 
-        # --- relief: remove A's pressure, send nothing more to the quiet side
+        # --- relief: remove H's pressure, send nothing more to the quiet side
         if bulk:
             # C is the additional blocked control sent just above.
             if row['delta']['buf_exhausted'] < len(names) + 1 or any(not b for b, _ in backlog.values()):
                 invalid(f'not all listeners parked: {row["delta"]} {backlog}')
             row['relief_start_ms'] = rel(time.time_ns())
-        if args.scenario != 'nopress':
-            cmd('tc qdisc del dev slow root')
+        if h:
+            h.release()
         drain(time.monotonic() + 3, lambda: all(len(got[n]) == sizes[n] for n in names))
         if bulk:
             row['recovery_ms'] = {n: round(got[n][0] - row['relief_start_ms'], 3) if got[n] else None
                                   for n in names}
         row['after_relief'] = {n: len(got[n]) for n in names}
+        if h:
+            rule('held_streams_exact_after_relief', h.released(), f'the held relays: {h.wrong} {h.left}')
         final = metrics()
         row['final'] = {k: final[k] for k in ('bufs_held', 'udp_dropped', 'io_errors', 'sq_full', 'cq_overflow',
                                               'stale_gen', 'stale_free', 'bundle_desync')}

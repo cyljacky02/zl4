@@ -29,8 +29,8 @@ wire_shape=(--fields 'arch binary boot_id cmdline gate_sha256 gid kernel kernel_
   --details 'accept_dad anyip arrived asymmetric at bad:empty bad_total:empty buffer_size client
     client_socket_drops counted counted_errors delta destinations dropped_on_wire elapsed_s exact
     expected extra:empty forwarding got have limits listener log log_tail metrics missing:empty
-    offered other port_free prefix qdisc_drops reached reason replies reply_limit request_limit
-    rp_filter sampled_bufs_held sent size socket_drops src status tag taken_in tracked_by
+    not_arrived offered other owed port_free prefix qdisc_drops reached reason replies reply_limit request_limit
+    rp_filter sent size socket_drops src status tag taken_in tracked_by
     unicast_verdict upstream_copies upstreams want want_at want_src')
 phases=wire,refusal,pressure  # udp_reply_identity.py's default
 args=("$@")

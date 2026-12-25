@@ -22,7 +22,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 wire_shape=(--fields 'kernel machine boot_id netns range sha driver_sha version exit log idle_ended_after_s offered opened
     could least_gap_s ports_reused first_ms start_ms end_ms turned_down resting descriptors
     tries'
-  --details 'held strays at refused ledger silent_s port early wrong offered opened could served first_ms taken said asked
+  --details 'held strays at refused ledger silent_s port early wrong offered opened could served first_ms taken said seen asked
     resting active allocatable descriptors stop_ms exit waited_ms')
 driver="$here/udp_port_reuse.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
@@ -42,11 +42,11 @@ for c in "${cases[@]}"; do
       ip link set lo up
       case $4 in
         late|silent|heard-*) sysctl -q -w net.ipv4.ip_local_port_range="40000 40000" ;;
-        distance|restart|killed|beside|cell) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
+        distance|restart|killed|beside|limit) sysctl -q -w net.ipv4.ip_local_port_range="40000 40063" ;;
       esac
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
-    ' "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
+    ' "$driver" --bin "$bin" --case "$c" --label "$label" ${FAULT:+--fault "$FAULT"} > "$raw" 2>> "$out/stderr.log" || rc=$?
   wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
 wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1

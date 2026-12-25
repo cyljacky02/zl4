@@ -38,7 +38,6 @@ The checks each required row must carry, no fewer and no others, are in
 process-wire-checks.json. A driver that gains, loses or renames a check fails
 its lane until `checks` has made that file again from the lane's own rows.
 
-A suite marked laboratory only is in no lane of test.yml: it runs by name.
 For a lab guest, `run` and `verify` also take --only SUITE,... and
 --lab-suffix TEXT, what the lab's own build prints after its commit. Both
 print LAB, neither verdict passes for the other's, and test.yml may use
@@ -106,9 +105,8 @@ def declared(runner):
 
 class Suite:
     def __init__(self, files, rows, steps, adapter=None, ident='case', minutes=10, lists=None,
-                 fails=False, shape=None, own='', lab=False, readings=False):
+                 fails=False, shape=None, own='', readings=False):
         self.fails = fails  # a negative: its runners must fail, which its adapter judges
-        self.lab = lab      # only a laboratory guest runs it, by --only
         self.readings = readings  # its checks' names hold what was read: see `check_names`
         self.given, self.own = shape, {'case', ident, *own.split()}
         self.files, self.rows, self.steps = files.split(), rows.split(), steps
@@ -194,14 +192,9 @@ CREDIT_ROWS = {  # the merge checkpoint's rows of #183, and #185's
 }
 # The refusals under a 2 s tick are red on 1f48e6f: each lap of one spent a
 # waiter's turn, and only the tick brought it back (#183).
-RETIRING_ROWS = [f'repeat:{r}' for r in (
-    'control:spare=1:variant=fresh:rate=256', 'control:spare=2:variant=fresh:rate=256', 'capped:spare=1:variant=fresh:rate=256',
-    'capped:spare=2:variant=fresh:rate=256', 'capped:spare=2:variant=standard:rate=256', 'capped:spare=2:variant=quiet:rate=256',
-    'control:spare=2:variant=quiet:rate=256', 'capped:spare=2:variant=standard:rate=0', 'control:spare=2:variant=standard:rate=0')] + [
-    f'simul:{m}:order={o}-first' for m in ('control', 'capped') for o in (0, 1)]
 RETIREMENT = '''idle traffic window refuse delay withhold window_long short short_control short_starved held
     held_early held_closed'''.split()
-OWNERSHIP = 'mixed-FU mixed-UF wait-FU wait-UF precede-listener precede-stats precede-both stats-emfile'.split()
+OWNERSHIP = 'mixed-AB mixed-BA wait-AB wait-BA precede-listener precede-stats precede-both stats-emfile'.split()
 PLANTS = 'clean truncate wrong-source wrong-recipient duplicate foreign drop-counted prefix-request'.split()
 # policy_update.py's own controlled faults: the case, and what the judged row
 # must say, so that a fault caught for another reason does not count.
@@ -220,8 +213,8 @@ POLICY_FAULTS = {
 # each group, in their order there.
 TOGETHER_FAULTS = {f: ('together', reason) for f, reason in {
     'port_left': r'admission\.every_new_flow_refused', 'no_outage': r'health\.outage_seen',
-    'worked_twice': r'movement\.under_the_limit', 'second_serves': r'startup\.second_start_refused',
-    'update_withheld': r'updates\.to_b', 'no_budget': r'isolation\.shed_in_its_cell',
+    'worked_twice': r'pinned\.through_the_outage', 'second_serves': r'startup\.second_start_refused',
+    'update_withheld': r'updates\.to_b', 'no_overload': r'isolation\.dropped_for_want_of_room',
     'cut_reply': r'wire\.busy_replies_whole', 'squatter': r'shutdown\.successor_serves',
     'other_digest': r'evidence\.image_is_the_named_binary'}.items()}
 SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'
@@ -229,7 +222,7 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start listener_withdrawal au
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_retiring
-    udp_move_transactional udp_move_refusals udp_reply_identity udp_blocked udp_isolation udp_port_limit credit'''
+    udp_reply_identity udp_blocked udp_isolation udp_port_limit credit'''
 # The two UDP drivers' own faults, by case. Which checks each turns red, and
 # that it turns no other, is the driver's to say (--faults); that there is
 # such a fault, this table's.
@@ -239,13 +232,12 @@ ISOLATION_FAULTS = dict(
 PORT_LIMIT_FAULTS = dict(
     flood_2w='one_more no_flood stranger swallow late alter uncounted linger killed no_route', flood_unlimited='wide_range',
     cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young fewer', refused_config='valid')
-ADAPTER_PATCH = 'test/wire/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
 POLICY_FAULT_ROW = wv.Shape(fields='policy_case said')
 PLANTED_ROW = wv.Shape(fields='driver_case said')
-OWNERSHIP_ROW = wv.Shape(fields='''uid net pid exit stop_ms fds limit warm pressure silent_before silent_after
+OWNERSHIP_ROW = wv.Shape(fields='''uid net pid exit stop_ms fds limit warm pressure gaps_ms
     held_at_start held_after listener_pids stats_pids metrics_start metrics_after check_sources relays cpu_s
     busiest_thread_s window_s answer_after_release_ms queued_at_stop''')
 LEDGER_ROW = wv.Shape(fields='phases records kernel boot_id sha256 version arch')
@@ -276,7 +268,7 @@ SUITES = {
     'endpoint_claim': runner('endpoint_claim.sh', '''alias_mapped alias_scoped6 alias_specific_over_wild alias_wild4
         alias_wild6 conservative_other_addr same_port_udp same_port_tcp stats_port final_claim_fails other_port cross_proto
         simultaneous withdrawal residual_socket residual_transparent limit_after_start'''),
-    'staged_start': runner('staged_start.sh', '''fixed_partial_init fixed_partial_spawn steer_attach_refused steer_unpinned
+    'staged_start': runner('staged_start.sh', '''fixed_partial_spawn steer_attach_refused steer_unpinned
         steer_worker_init_failed valid partial_spawn incumbent fixed_full incumbent_signal receipt signal_staging
         degraded_init''',
                            minutes=12),
@@ -325,10 +317,8 @@ SUITES = {
         stop-fwd-QB stop-rev-B late-fwd-BQ cutoff-fwd-BQ paused-fwd-BQ greeting-fwd-BQ''', lists=False, labelled=False,
                            own='scenario servers listeners'),
     'control_capacity': runner('control_capacity.sh', ' '.join(
-        [f'{s}-{o}-{r}-{m}' for r in ('small', 'actual') for o in ('AB', 'BA')
-         for s, m in (('saturate', 'funded'), ('saturate', 'unfunded'), ('shortfall', 'funded'))]
-        + ['saturate-AB-small-enforced', 'saturate-BA-actual-enforced']), lists=False, labelled=False, minutes=15,
-                               own='scenario order range mode'),
+        f'{s}-{o}-{r}' for r in ('small', 'actual') for o in ('AB', 'BA') for s in ('saturate', 'shortfall')),
+                               lists=False, labelled=False, minutes=15, own='scenario order range'),
     'control_ownership': Suite('control_ownership.py', ' '.join(OWNERSHIP), [
         (r, in_netns(20, '40000 40031', 'test/wire/control_ownership.py', '@BIN@', r, '@OUT@', script=NETNS_ARG), {})
         for r in OWNERSHIP], adapter='ownership', ident='row', shape=OWNERSHIP_ROW),
@@ -346,7 +336,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry bound at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
-    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait limit stop'),
     'relay_end': runner('relay_end.sh', '''abort_held-down abort_held-up abort_unread-down abort_unread-up abort_empty-down
         abort_empty-up abort_reader-down abort_reader-up drain_held-down drain_held-up
         half_close_off-down half_close_off-up half_close_race-down half_close_race-up
@@ -356,14 +346,8 @@ SUITES = {
         idle_held-down idle_held-up drain_empty idle_empty half_close_off_empty''', minutes=8),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
-        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')], readings=True),
-    # The product moves no flow, so #172's driver runs its pinned mode: its
-    # move cases need the movement adapter (`adapter_moves`).
-    'udp_move_pinned': appended('udp_move_transactional.sh', [('pinned', ['@BIN@', ROWS, '--wildcard', '--pinned'])],
-                                rows='full-first nonfull-first', own='order', readings=True),
-    # #187's: a binding also retires without a move. Its rows repeat:* and
-    # simul:* need the movement adapter too (`adapter_retiring`).
-    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='pinned:control pinned:control:rate=0',
+        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'ring_full', 'kernel', 'unknown')], readings=True),
+    'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='in_hand idle',
                              lists='udp_retiring.py'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [
         (None, ['bash', 'test/wire/udp_reply_identity.sh', '@BIN@', '@OUT@/ledger.jsonl', '--expect-sha256', '@SHA@',
@@ -371,7 +355,7 @@ SUITES = {
     'udp_reply_identity_controls': Suite('udp_reply_identity_selftest.py udp_reply_identity_reference.py', ' '.join(PLANTS), [
         (None, ['python3', 'test/wire/udp_reply_identity_selftest.py', '@OUT@/work'], {})],
         adapter='plants', ident='plant', shape=PLANT_ROW, minutes=20),
-    'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release expire stop cutoff cutoff_control',
+    'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release release_up expire stop cutoff cutoff_control',
                             lists='udp_blocked.py'),
     # #167: what keeps services of one process apart without cells.
     'udp_isolation': appended('udp_isolation.sh', [('all', ['@BIN@', ROWS])], rows='replies requests_deep requests_small two_listeners both_mixed stuck_tcp burst',
@@ -389,18 +373,6 @@ SUITES = {
     'credit': Suite('../../bench/wire/credit.sh', ' '.join(CREDIT_ROWS), [
         (i, ['bash', 'bench/wire/credit.sh', ROWS, '@BIN@', *a.split(), '--label', i], {})
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
-
-    # Moves. The product makes none: these need #172's labelled adapter build
-    # (movement-test-adapter.diff in test/wire) and are run by name with
-    # its --lab-suffix, `together` beside them.
-    'adapter_moves': appended('udp_move_transactional.sh', [('moves', ['@BIN@', ROWS, '--wildcard', 'full-first', 'nonfull-first',
-                                                                       'connect-failure'])],
-                              rows='full-first nonfull-first connect-failure', own='order', lab=True, readings=True),
-    'adapter_refusals': appended('udp_move_refusals.sh', [('refusals', ['@BIN@', ROWS])],
-                                 rows='socket memory descriptors submission pending', lab=True),
-    # #187's bindings retired by a move.
-    'adapter_retiring': appended('udp_retiring.sh', [('moves', ['@BIN@', ROWS, *RETIRING_ROWS])], rows=' '.join(RETIRING_ROWS),
-                                 lists='udp_retiring.py --list-adapter', minutes=20, lab=True),
 }
 
 # Runners that are not a suite of this lane, and why.
@@ -537,17 +509,16 @@ def adapt_pktinfo(steps, out):
 # The checks each row must carry
 # ---------------------------------------------------------------------------
 # CHECKS is made by `checks` and by nothing else. A case has one entry, or one
-# for each kernel line, architecture or build on which its checks differ, which
+# for each kernel line or architecture on which its checks differ, which
 # names that. Repetitions (#0, #1 ...) are one case.
 
 CHECKS = Path(__file__).resolve().parent / 'process-wire-checks.json'
-VARIES = 'kernel', 'arch', 'build'
+VARIES = 'kernel', 'arch'
 
 
 def environment(ident):
     """What a case's checks may depend on, of a lane's identity."""
-    return dict(kernel='.'.join(ident['kernel'].split('.')[:2]), arch=ident['arch'],
-                build='adapter' if ' TEST-ADAPTER-' in ident['version'] else 'product')
+    return dict(kernel='.'.join(ident['kernel'].split('.')[:2]), arch=ident['arch'])
 
 
 def check_names(s, row):
@@ -629,7 +600,7 @@ def made_checks(paths):
             if not by:
                 bad.append(f'{name}: {case}: no passing row in this evidence')
                 continue
-            # The fewest of kernel, architecture and build that tell its lists apart.
+            # The fewest of kernel and architecture that tell its lists apart.
             for keys in (k for n in range(len(VARIES) + 1) for k in itertools.combinations(range(len(VARIES)), n)):
                 lists = {}
                 for env, names in by.items():
@@ -797,10 +768,6 @@ def tree_problems():
                 bad.append(f'{TIME.name}: {suite}: no driver gives up for: {what}')
         elif suite and (why not in ('time', 'setup') or (suite, what) not in named):
             bad.append(f'{TIME.name}: {suite}: no listed check is {what}')
-    # The adapter suites' binary is this source with this patch.
-    got = sp.run(['patch', '-p1', '--dry-run', '--force', '-d', str(ROOT), '-i', str(ROOT / ADAPTER_PATCH)], capture_output=True, text=True)
-    if got.returncode != 0:
-        bad.append(f'{ADAPTER_PATCH} does not apply: ' + '; '.join(ln for ln in got.stdout.splitlines() if 'FAILED' in ln or 'failed' in ln))
     # The guest is the VM lanes' guest: the same steps, their condition aside.
     guest = re.findall(r'^      - name: KVM, QEMU and virtme-ng\n.*?^          ls -l [^\n]*/boot\n',
                        (ROOT / '.github/workflows/test.yml').read_text(), re.M | re.S)
@@ -1054,7 +1021,7 @@ def suite_problems(lane, name, st, ident):
 
 
 def chosen(only):
-    names = only.split(',') if only else [n for n, s in SUITES.items() if not s.lab]
+    names = only.split(',') if only else list(SUITES)
     for n in names:
         if n not in SUITES:
             raise SystemExit(f'no suite {n}')
@@ -1146,7 +1113,7 @@ def main():
         for b in bad:
             print(f'::error::process-wire plan: {b}')
         for name, s in SUITES.items():
-            print(f'{name:28} {len(s.rows):3} required rows{", laboratory only" if s.lab else ""}')
+            print(f'{name:28} {len(s.rows):3} required rows')
         for name, why in EXCLUDED.items():
             print(f'{name:28} excluded: {why}')
         return 1 if bad else 0

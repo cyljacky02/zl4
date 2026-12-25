@@ -21,7 +21,8 @@ first):
           that is starved); the quiet listener must keep its cadence, and a
           settled probe must be released at once.
   scarce  one listener, three silent and three responsive backends, and one
-          free descriptor (RLIMIT_NOFILE lowered on the running process). No
+          free descriptor (RLIMIT_NOFILE lowered on the running process), and
+          no check slot, which would be a second (no_check_slot.py). No
           backend may be starved by its position; turns that run late are
           counted; nothing the prober did not see is reported.
   late    a real TCP handshake finishes only after timeout while the proxy
@@ -68,6 +69,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import health_judge as hj  # noqa: E402  the rules, shown to fail offline
+import no_check_slot  # noqa: E402
 import wire_verdict as wv  # noqa: E402  strict /metrics
 
 if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
@@ -498,9 +500,12 @@ def scenario_scarce():
     # Responsive while the descriptor table is measured, so that no probe
     # is in flight long enough to be mistaken for a persistent descriptor.
     peers = [Responsive(BASE + i) for i in range(len(kinds))]
-    proc = launch(config([listener_block(BUSY, [p.port for p in peers], INT, TO)]))
+    none = no_check_slot.NoCheckSlot()
+    proc = launch(config([listener_block(BUSY, [p.port for p in peers], INT, TO)]), none.preexec)
+    none.start()
     t0 = started()
     wait(lambda: all(len(p.probes) >= 2 for p in peers), 3, 'every backend probed twice unconstrained')
+    check('precondition: there is no check slot', none.refused > 0 and lines('no check slot for ipv4: no source port'))
     fds = persistent_fds(proc.pid)
     lim = one_free_limit(fds)
     for i, k in enumerate(kinds):
@@ -824,12 +829,12 @@ def scenario_stop():
 
 # --- main -----------------------------------------------------------------
 
-def launch(text):
+def launch(text, preexec=None):
     global proc
     cfg = Path(TD) / 'cfg'
     cfg.write_text(text)
     with log_path.open('w') as out:
-        proc = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out)
+        proc = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out, preexec_fn=preexec)
         return proc
 
 

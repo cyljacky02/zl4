@@ -29,9 +29,9 @@ import analyse  # noqa: E402
 
 COMMIT = pwt.REV
 TRIPLE = ' -Dtarget=aarch64-linux.5.10...7.2-musl -Dcpu=generic+lse'
-REQUIRED = q.PRODUCT, q.LAB
-KEPT = [n for n in q.PRODUCT if n in pw.SUITES], {k: [n for n in s if n in pw.SUITES] for k, s in q.LAB.items()}
-ABSENT = sorted({*q.PRODUCT, *sum(q.LAB.values(), [])} - set(pw.SUITES))
+REQUIRED = q.PRODUCT
+KEPT = [n for n in q.PRODUCT if n in pw.SUITES]
+ABSENT = sorted({*q.PRODUCT} - set(pw.SUITES))
 
 
 def write(path, value):
@@ -274,7 +274,7 @@ def pack(d, lane_dir):
 def evidence(e):
     """Everything the contract asks for."""
     binary = {}
-    for name, path in dict(x86='ci/process-wire-binary-1/zl4', product='bin/aarch64/zl4', adapter='bin/aarch64/zl4-adapter').items():
+    for name, path in dict(x86='ci/process-wire-binary-1/zl4', product='bin/aarch64/zl4').items():
         data = b'\x7fELF' + name.encode() + COMMIT.encode()
         (e / path).parent.mkdir(parents=True, exist_ok=True)
         (e / path).write_bytes(data)
@@ -289,7 +289,6 @@ def evidence(e):
     for kernel in q.ARM_KERNELS:
         d = e / 'arm64' / kernel
         lane(d / 'product/1', kernel, binary['product'], 'aarch64', names, TRIPLE)
-        lane(d / 'adapter/1', kernel, binary['adapter'], 'aarch64', q.only('adapter').split(','), ' TEST-ADAPTER-172-movement' + TRIPLE, q.only('adapter'))
     comparison(e / 'comparison/1', binary['product'])
 
 
@@ -467,18 +466,18 @@ CASES = {
                                      pwt.drop_status(e / 'arm64/6.12.115/product/1/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
     'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/6.18.60/6.18.60/together'),
                                               pwt.drop_status(e / 'x86/6.18.60/6.18.60', 'together')), ('missing', 'together')),
-    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
+    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
-    'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.shed_in_its_cell': {'ok': False}})),
+    'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.dropped_for_want_of_room': {'ok': False}})),
                                        ('failed', 'together: error')),
     'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
                              ('failed', 'port_left: fail')),
     'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/6.18.68'), ('missing', 'no evidence of this environment')),
-    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', '2 boots')),
+    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', 'ran with boot_id')),
     'a run of another commit': (lambda e: write(e / 'ci/run.json', dict(headSha='f' * 40, conclusion='success')), ('failed', 'the run is of ' + 'f' * 40)),
     'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 6.12.115: ')),
     'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
@@ -540,11 +539,10 @@ lifecycle_receipts|overflow_pipe|overflowed|
 lifecycle_receipts|upstream_refused|injected_as_planned|
 policy_update|health_delay|health_delay.s1_up_again|
 together|together|health.outage_seen|
-together|together|isolation.shed_in_its_cell|
+together|together|isolation.dropped_for_want_of_room|
 health_turns|*|age: every responsive backend's last-result age matches its peer's last probe (+-60 ms)|
-control_capacity|saturate-AB-small-funded|saturated: both fresh passes, nothing unissued in the window|
+control_capacity|saturate-AB-small|saturated: both fresh passes, nothing unissued in the window|
 credit|strand-reuse|strand.pool_was_full|
-adapter_moves|*|[peer] A: wrong probe sequence or pressure not between probes|
 negative_policy_faults|vip_spoof|for_the_planted_reason|
 plan_wire|deadline|deadline_window|no_earlier_than_its_deadline
 aux_startup|valid|stop_within_4_5s|stop_status_0
@@ -565,18 +563,19 @@ health_evidence|sendres-AB|stale: the log says A went stale once, just past the 
 health_turns|*|turns: every responsive backend past position 256 probed at least twice|turns: every responsive backend is probed, the quiet listener's too (peer witness)
 health_turns|*|metrics: the busy listener reports its longest turn wait, within the bound|metrics: both listeners report their longest turn wait
 health_turns|*|rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)|rotation: every backend is probed during scarcity (its own witness)
-control_capacity|saturate-AB-small-funded|saturated: each peer accepted at least 6 checks in 2 s (peer witness)|saturated: each peer is checked (peer witness)
-control_capacity|saturate-AB-small-funded|outage: A kept its checks during it (peer witness)|outage: A is checked during it (peer witness)
-control_capacity|saturate-AB-small-funded|outage: B DOWN within fall x interval + timeout + slack, a fresh fail|outage: B is DOWN by a fresh fail
-control_capacity|saturate-AB-small-funded|recovery: B UP after 2 answered checks under the pressure (peer witness)|recovery: B is UP by 2 answered checks, no fewer (peer witness)
-control_capacity|shortfall-AB-small-funded|partial: both peers received checks through the one slot (peer witness)|partial: each peer is checked through the one slot (peer witness)
-control_ownership|mixed-FU|62101 at least 7, no gap over 240ms|each funded peer is checked under the pressure
+control_capacity|saturate-AB-small|saturated: each peer accepted at least 6 checks in 2 s (peer witness)|saturated: each peer is checked (peer witness)
+control_capacity|saturate-AB-small|outage: A kept its checks during it (peer witness)|outage: A is checked during it (peer witness)
+control_capacity|saturate-AB-small|outage: B DOWN within fall x round + timeout, and two ticks|outage: B is DOWN by a fresh fail
+control_capacity|saturate-AB-small|recovery: B UP after 2 answered checks under the pressure (peer witness)|recovery: B is UP by 2 answered checks, no fewer (peer witness)
+control_capacity|shortfall-AB-small|partial: both peers received checks through the one slot (peer witness)|partial: each peer is checked through the one slot (peer witness)
+control_ownership|mixed-AB|62101 has its turn within 800 ms|every backend that answers is checked under the pressure
 control_ownership|stats-emfile|queued scrape answered within 1 s of release|queued scrape answered
 udp_admission_pressure|held_actual|the first new flow opens within the bound once ports return|a new flow opens once ports return
 udp_admission_pressure|held_actual|the returned ports are used, and used again|every flow opened on a returned port reached the backend
 udp_admission_pressure|churn_actual|admission goes on while ports return|some flow opens at every rate while ports return
 udp_admission_pressure|tcp_held_actual|connections reach the backend again once ports return|a connection reaches the backend once ports return
 udp_admission_pressure|workers2_actual|no established flow is left behind|every established flow goes on
+udp_blocked|stop|stop_waits_for_nothing|exit_0
 udp_port_reuse|restart|the successor serves new clients at once|the successor serves every new client, each its own reply once
 udp_port_reuse|beside|the other run serves new clients at once|the other run serves every new client, each its own reply once
 udp_local_refusals|udp_local_refusals|active checks kept reaching both backends|active checks reach both backends
@@ -612,7 +611,7 @@ def main():
         if not ok:
             failed.append(name)
             print('    ', detail)
-    q.PRODUCT, q.LAB = KEPT
+    q.PRODUCT = KEPT
     real = q.candidate
     q.candidate = lambda v, commit: v.add('candidate', 'stand-in')
     real_accounted, known = q.accounted, {}
@@ -647,7 +646,7 @@ def main():
         v = q.Verdict()
         q.candidate(v, 'f' * 40)
         say('an unknown commit fails', [p[2] for p in v.pieces] == ['failed'], v.pieces)
-        q.PRODUCT, q.LAB = REQUIRED
+        q.PRODUCT = REQUIRED
         v, _ = q.verdict(COMMIT, whole)
         lost = {p[1] for p in v.pieces if p[2] == 'missing' and 'no such suite in this tree' in p[3]}
         say(f'every suite not merged yet is missing: {", ".join(ABSENT) or "none"}', lost == set(ABSENT) and not v.go, sorted(lost))
@@ -656,7 +655,7 @@ def main():
     bad = [f'{s}: {rx.pattern}' for s, _, rx in pw.of_time() if '.*' in rx.pattern.replace('\\.', '') and why_of(s, rx) != 'gave up' or s == '*']
     say('every check of the list of time checks is there by its own name', not bad, bad)
     text = (q.ROOT / q.CONTRACT).read_text()
-    lost = [n for n in dict.fromkeys(q.PRODUCT + sum(q.LAB.values(), [])) if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
+    lost = [n for n in q.PRODUCT if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
     say('the contract names every suite required', not lost, lost)
     asked = [tuple(shlex.split(x.replace('\\\n', ' ').replace('$expected', '21'))) for x in re.findall(
         r'account-lane\.sh required "\$log"((?:[^;\\]|\\\n)*); then', (HERE / 'workflows/test.yml').read_text())]

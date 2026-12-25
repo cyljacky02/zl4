@@ -33,7 +33,7 @@ Modes (`mode`), read at each entry stop:
 
 `hold('entry')` stops the worker before its next enter runs, `hold('exit')`
 after its next enter has run and before the worker sees the result;
-`release()` lets it go. `calls` keeps what the kernel really answered.
+`release()` lets it go, and the end of its process does. `calls` keeps what the kernel really answered.
 
 aarch64 and x86_64. Only the aarch64 path has been run.
 """
@@ -239,8 +239,12 @@ class WorkerTracer(threading.Thread):
         self._hold = None
         self._go.clear()
         self.held.set()
-        while not self._go.wait(.05):
-            pass
+        while not self._go.wait(.002):
+            # Held for good, it ends only with its process, which nobody could
+            # reap before this thread has.
+            pid, status = os.waitpid(self.tid, WALL | os.WNOHANG)
+            if pid and (os.WIFEXITED(status) or os.WIFSIGNALED(status)):
+                raise OSError(errno.ESRCH, 'the worker ended while it was held')
 
     def _syscall(self, pending):
         """One syscall stop. Returns what the matching exit stop needs."""

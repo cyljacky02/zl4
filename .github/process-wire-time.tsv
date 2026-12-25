@@ -52,6 +52,9 @@ stop_deadline	setup	a probe was unanswered when the stop came
 stop_deadline	setup	health probes reached the responsive peer before the stop
 stop_deadline	setup	submissions were refused
 stop_deadline	setup	completions were delayed
+stop_deadline	setup	a relay holds buffers when the stop comes
+stop_deadline	setup	the path was blocked to the end
+stop_deadline	setup	the worker is stopped with a relay, sessions and 24 replies in hand
 lifecycle_receipts	setup	pipe_full_before
 lifecycle_receipts	setup	pipe_full
 lifecycle_receipts	setup	stalled
@@ -73,6 +76,7 @@ together	time	shutdown.exit_in_time
 together	time	isolation.protected_on_time
 together	time	shutdown.listeners_withdrawn
 together	time	shutdown.successor_serves_at_once
+together	setup	isolation.overloaded_meanwhile
 together	setup	isolation.overloaded_through_every_update
 together	setup	updates.traffic_inside_every_update
 policy_send_refusal	setup	refusal.rule_in_place
@@ -121,7 +125,7 @@ health_turns	setup	precondition: greeting sent after the deadline, proxy still p
 control_capacity	time	saturated: each peer accepted at least 6 checks in 2 s (peer witness)
 control_capacity	time	saturated: no peer waited more than two intervals for a check (peer witness)
 control_capacity	time	outage: A kept its checks during it (peer witness)
-control_capacity	time	outage: B DOWN within fall x interval + timeout + slack, a fresh fail
+control_capacity	time	outage: B DOWN within fall x round + timeout, and two ticks
 control_capacity	time	recovery: B UP after 2 answered checks under the pressure (peer witness)
 control_capacity	time	partial: both peers received checks through the one slot (peer witness)
 control_capacity	time	stop: within 2 s
@@ -130,9 +134,15 @@ control_capacity	setup	recovery: pressure still held
 control_capacity	setup	precondition: B is silent (an unanswered SYN)
 control_capacity	setup	precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held
 control_capacity	setup	precondition: every automatic TCP port held before the start
-control_ownership	time	62101 at least 7, no gap over 240ms
-control_ownership	time	62102 at least 7, no gap over 240ms
-control_ownership	time	62103 at least 7, no gap over 240ms
+control_ownership	time	62101 has its turn within 800 ms
+control_ownership	time	62102 has its turn within 800 ms
+control_ownership	time	62103 has its turn within 800 ms
+control_ownership	time	62104 has its turn within 800 ms
+control_ownership	time	62101 has its turn within 1150 ms
+control_ownership	time	62102 has its turn within 1150 ms
+control_ownership	time	62103 has its turn within 1150 ms
+control_ownership	time	62104 has its turn within 1150 ms
+control_ownership	time	62106 has its turn within 160 ms
 control_ownership	time	queued scrape answered within 1 s of release
 control_retirement	time	failstop.within_bound
 control_retirement	gave up	setup overran the phase by * s
@@ -164,6 +174,7 @@ relay_end	gave up	zl4 has it all unread*
 relay_end	gave up	zl4 has read all the sender sent*
 relay_end	gave up	the bytes were sent before the drain deadline
 udp_local_refusals	time	active checks kept reaching both backends
+udp_blocked	time	stop_waits_for_nothing
 udp_isolation	time	quiet_udp_on_time.quiet
 udp_isolation	time	quiet_udp_on_time.overload
 udp_isolation	time	quiet_udp_on_time.blocked
@@ -245,7 +256,7 @@ credit	gave up	held * overshot target *
 credit	gave up	pressure precondition: *
 credit	gave up	the head expired before the others had parked
 credit	gave up	the ring refused nothing: *
-credit	gave up	A's pressure changed: held *, not *
+credit	gave up	H's pressure changed: held *, not *
 credit	gave up	the pressure took * s: the sessions were idle before anything waited
 credit	gave up	the client wrote only * bytes
 credit	gave up	pressure changed during the window: held *

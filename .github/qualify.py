@@ -4,8 +4,6 @@ docs/research/2026-12-22-issue193-contract.md.
 
     qualify.py list
         Every required piece of evidence, and where `verdict` looks for it.
-    qualify.py suites adapter
-        The suites of a laboratory set, for process_wire.py's --only.
     qualify.py fetch --run ID --evidence DIR
         Downloads one test.yml run with its artifacts into DIR/ci.
     qualify.py verdict --commit C --evidence DIR [--json FILE]
@@ -20,8 +18,8 @@ docs/research/2026-12-22-issue193-contract.md.
 
 DIR holds:
     ci/run.json, ci/<artifact>/                     `fetch`
-    bin/aarch64/zl4, bin/aarch64/zl4-adapter        build.sh of the comparison
-    arm64/<kernel>/{product,adapter}/N/<kernel>/ process_wire.py's --out,
+    bin/aarch64/zl4                                 build.sh of the comparison
+    arm64/<kernel>/product/N/<kernel>/              process_wire.py's --out,
                                                     or that packed as product.tar.gz ...
     comparison/N/rows.jsonl.gz, comparison/N/SESSION.json
 N is 1, 2 ...: every attempt at a set has a place of its own, and in it
@@ -56,14 +54,12 @@ REPO = 'cyljacky02/zl4'
 X86_KERNELS, ARM_KERNELS = ('6.12.115', '6.18.60'), ('6.12.115', '6.18.68')
 # What the lane's builds print after version and commit.
 TRIPLE = r' -Dtarget=aarch64-linux\S* -Dcpu=generic\+lse'
-SUFFIX = dict(product=TRIPLE, adapter=' TEST-ADAPTER-172-movement' + TRIPLE)
 
 # The contract's table: which suites decide each group. Named here and not
 # taken from process_wire.py, so that one lost there is missing here.
 GROUPS = {
     '1 no phantom sessions': 'udp_source_exhaustion udp_admission_pressure udp_local_refusals',
     '2 health and recovery': 'control_capacity control_ownership health_turns health_evidence',
-    '3 movement and overload': 'udp_move_pinned',
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
     '6 isolation': 'credit',
@@ -74,7 +70,6 @@ GROUPS = {
     'in the same lanes': 'runner_check udp_retiring',
 }
 PRODUCT = ' '.join(GROUPS.values()).split()
-LAB = dict(adapter='adapter_moves adapter_refusals adapter_retiring together'.split())
 # test.yml's Required steps: the log each keeps, and what it asks of it with
 # `account-lane.sh required`. qualify_test.py holds the two together.
 MASK = ('--exactly', 'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line',
@@ -87,10 +82,6 @@ UNIT_LOGS = {'worker-4': (), 'worker-8': (), 'slot-mask-4': MASK, 'slot-mask-8':
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
-
-
-def only(kind):
-    return ','.join(n for n in LAB.get(kind, ()) if n in pw.SUITES)
 
 
 class Verdict:
@@ -372,37 +363,31 @@ def built(v, where, path, commit, what):
 
 
 def arm64(v, root, commit, work):
-    digests = {k: built(v, 'arm64', root / 'bin/aarch64' / n, commit, n) for k, n in (('product', 'zl4'), ('adapter', 'zl4-adapter'))}
+    digest = built(v, 'arm64', root / 'bin/aarch64/zl4', commit, 'zl4')
     for kernel in ARM_KERNELS:
-        boots = {}
-        for kind in ('product', 'adapter'):
-            where = f'arm64 {kernel} {kind}'
+        where = f'arm64 {kernel} product'
 
-            def opened(d):
-                return d if (d / kernel).is_dir() else unpacked(d / f'{kind}.tar.gz', work / f'arm64-{kernel}-{kind}-{d.name}')
+        def opened(d):
+            return d if (d / kernel).is_dir() else unpacked(d / 'product.tar.gz', work / f'arm64-{kernel}-{d.name}')
 
-            def ran(d):
-                status = [json.loads(ln) for ln in (opened(d) / kernel / 'status.jsonl').read_text().splitlines()]
-                return min(st['began'] for st in status), max(st['ended'] for st in status)
+        def ran(d):
+            status = [json.loads(ln) for ln in (opened(d) / kernel / 'status.jsonl').read_text().splitlines()]
+            return min(st['began'] for st in status), max(st['ended'] for st in status)
 
-            def reading(d):
-                red, wrong = pw.void_reading(opened(d) / kernel)
-                return red if (opened(d) / kernel).is_dir() else ['it kept no rows'], wrong
-            d = the_set(v, where, root / 'arm64' / kernel / kind, 'set', ran, lambda d: (opened(d) / kernel / 'complete.json').exists(), reading)
-            d = opened(d) if d else work / 'none'
-            suffix, ident = '', d / kernel / 'identity.json'
-            try:
-                # The suffix is the build's own word; its form is the contract's.
-                i = json.loads(ident.read_text())
-                got = re.fullmatch(re.escape(pw.identity_line(Namespace(revision=commit, lab_suffix=''))) + f'({SUFFIX[kind]})', i['version'])
-                suffix = got[1] if got else f'{SUFFIX[kind]} (as a pattern)'
-                boots[kind] = i['boot_id']
-            except (OSError, ValueError, KeyError, TypeError):
-                pass  # `lane` says what is missing or wrong
-            lane(v, where, d, kernel, dict(sha256=digests[kind], revision=commit, arch='aarch64', only=only(kind), lab_suffix=suffix),
-                 LAB.get(kind, PRODUCT))
-        if boots:
-            v.add(f'arm64 {kernel}', 'one boot', [] if len(set(boots.values())) == 1 else [f'{len(set(boots.values()))} boots: {boots}'])
+        def reading(d):
+            red, wrong = pw.void_reading(opened(d) / kernel)
+            return red if (opened(d) / kernel).is_dir() else ['it kept no rows'], wrong
+        d = the_set(v, where, root / 'arm64' / kernel / 'product', 'set', ran, lambda d: (opened(d) / kernel / 'complete.json').exists(), reading)
+        d = opened(d) if d else work / 'none'
+        suffix = ''
+        try:
+            # The suffix is the build's own word; its form is the contract's.
+            i = json.loads((d / kernel / 'identity.json').read_text())
+            got = re.fullmatch(re.escape(pw.identity_line(Namespace(revision=commit, lab_suffix=''))) + f'({TRIPLE})', i['version'])
+            suffix = got[1] if got else f'{TRIPLE} (as a pattern)'
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # `lane` says what is missing or wrong
+        lane(v, where, d, kernel, dict(sha256=digest, revision=commit, arch='aarch64', only='', lab_suffix=suffix), PRODUCT)
 
 
 # A cell of the comparison that ended without a result because it took too long.
@@ -505,7 +490,6 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
     sub.add_parser('list')
-    sub.add_parser('suites').add_argument('kind', choices=sorted(LAB))
     sub.add_parser('load').add_argument('log', type=Path)
     f, g = sub.add_parser('fetch'), sub.add_parser('verdict')
     f.add_argument('--run', required=True)
@@ -514,9 +498,6 @@ def main():
     for p in (f, g):
         p.add_argument('--evidence', type=Path, required=True)
     a = ap.parse_args()
-    if a.cmd == 'suites':
-        print(only(a.kind))
-        return 0
     if a.cmd == 'load':
         try:
             samples, how = sealed(a.log)
@@ -532,10 +513,9 @@ def main():
     if a.cmd == 'list':
         print('\n'.join([f'x86_64 {", ".join(X86_KERNELS)} (ci/), arm64 {", ".join(ARM_KERNELS)} (arm64/<kernel>/product/):']
                         + [f'  {g}: {s}' for g, s in GROUPS.items()]
-                        + [f'arm64 {", ".join(ARM_KERNELS)} (arm64/<kernel>/{k}/): {" ".join(s)}' for k, s in LAB.items()]
                         + [f'x86_64 runner, {", ".join(X86_KERNELS)}, debug and fast (ci/): unit suites',
                            'arm64 6.18.68 (comparison/): the comparison']
-                        + [f'not in this tree yet: {n}' for n in dict.fromkeys(PRODUCT + sum(LAB.values(), [])) if n not in pw.SUITES]))
+                        + [f'not in this tree yet: {n}' for n in PRODUCT if n not in pw.SUITES]))
         return 0
     v, said = verdict(a.commit, a.evidence)
     show(v, said, a.commit)

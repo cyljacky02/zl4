@@ -44,8 +44,8 @@ Cases (one JSON row each):
                           rollback): exact backends, upstream tuples, payloads
                           and both TCP streams in both directions; then B
                           goes away: B's flows get the documented outcome
-                          (TCP ended by B, UDP unanswered, never moved to A,
-                          nothing counted as moved) while A's cohorts and the
+                          (TCP ended by B, UDP unanswered, never moved to A)
+                          while A's cohorts and the
                           unrelated listener keep working; /metrics states
                           the generation and update outcomes, and every error
                           series' change across the outage is accounted for
@@ -97,7 +97,7 @@ Cases (one JSON row each):
                           the route control (WRAPPED_CASES).
   together                #193: the nine acceptance groups of #167 in one run
                           of one process (`Together`): no free source port
-                          and an overloaded enforced cell while an update, a
+                          and an overloaded UDP listener while an update, a
                           rejected one and a rollback happen, a health outage
                           and its recovery, a refused second start beside it,
                           then a stop with work pending, both half-close
@@ -316,14 +316,16 @@ class UdpBackend(threading.Thread):
 class CheckTarget(threading.Thread):
     """A health-check target that can stop accepting: with its one-slot
     accept queue full, the kernel drops further SYNs, so a check hangs until
-    zl4's health_timeout."""
+    zl4's health_timeout. Two listeners that check it at once need a longer
+    `queue`, or the second check finds it full while this thread is on its way
+    to the first."""
 
-    def __init__(self, port):
+    def __init__(self, port, queue=0):
         super().__init__(daemon=True)
         self.s = socket.socket()
         self.s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.s.bind((H, port))
-        self.s.listen(0)
+        self.s.listen(queue)
         self.frozen, self.gone = threading.Event(), threading.Event()
 
     def outage(self):
@@ -996,7 +998,7 @@ def steady_updates(r, kind):
     r.check(f'{tag}.metrics', pm.get('zl4_policy_generation') == 1 and pm.get('zl4_policy_updates{outcome="applied"}') == 0
             and pm.get('zl4_policy_updates{outcome="unchanged"}') == want['unchanged']
             and pm.get('zl4_policy_updates{outcome="rejected"}') == want['rejected']
-            and pm.get('zl4_policy_updates{outcome="busy"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+            and pm.get('zl4_policy_updates{outcome="busy"}') == 0, metrics=pm)
     word = 'unchanged' if kind == 'identical' else 'rejected'
     r.check(f'{tag}.logged', px.text().count(f'policy update: {word} generation=1') == len(todo)
             and 'policy update: applied' not in px.text())
@@ -1307,7 +1309,7 @@ def metrics():
 
 def policy_metrics():
     m = metrics()
-    return {k: v for k, v in m.items() if k.startswith('zl4_policy') or k == 'zl4_udp_sessions_moved'}
+    return {k: v for k, v in m.items() if k.startswith('zl4_policy')}
 
 
 ERROR_SERIES = re.compile(r'error|fail|refus|reset|drop|reject')
@@ -1340,21 +1342,18 @@ def _each(name, label, values, directions=('down', 'up')):
 # naming any difference) and what the proxy publishes (`counter_deltas`
 # refuses a snapshot with one missing, which is no account, not a zero, or
 # with one more that this set does not name).
-FLOW_REASONS = ('cell_flows', 'connect', 'descriptors', 'draining', 'memory', 'no_backend', 'reuse_distance', 'sessions',
-                'socket', 'source')
-OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped', 'zl4_udp_moves_failed')
-                 + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'short', 'socket'))
+FLOW_REASONS = ('connect', 'descriptors', 'draining', 'memory', 'no_backend', 'reuse_distance', 'sessions', 'socket', 'source',
+                'source_port_limit')
+OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped')
+                 + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'send_buffer_full', 'short', 'socket'))
                  + _each('zl4_udp_receive_errors', 'reason', ('buffers', 'interrupted', 'refused', 'socket'))
-                 + _each('zl4_udp_rejected', 'reason', ('admission', 'backlog', 'budget', 'closing', 'early', 'malformed', 'move', 'oversized', 'submission'))
+                 + _each('zl4_udp_rejected', 'reason', ('admission', 'closing', 'early', 'malformed', 'oversized', 'submission'))
                  + _each('zl4_udp_flows_refused', 'reason', FLOW_REASONS, None)
-                 + _each('zl4_udp_moves_refused', 'reason', FLOW_REASONS + ('budget', 'buffers', 'recovery', 'retiring', 'submission'), None)
                  + tuple(f'zl4_udp_kernel_drop_sample_errors{{direction="{d}"}}' for d in ('down', 'up')))
 
 
 # Error series the README names that these cases' proxies never publish.
-NOT_PUBLISHED_HERE = {'zl4_cell_flows_refused': 'only with an enforced cell', 'zl4_control_acquire_refused': 'only with control slots',
-                      'zl4_recovery_acquire_refused': 'only with Recovery reservations, which the product refuses',
-                      'zl4_listener_fail_open': 'only with health checks'}
+NOT_PUBLISHED_HERE = {'zl4_listener_fail_open': 'only with health checks'}
 
 
 def readme_outage_series(text):
@@ -1362,7 +1361,7 @@ def readme_outage_series(text):
     them. Families: every `zl4_...` name `error_counters` would select, and
     the accounting section's kernel_drop ones. Reasons: that section's
     lists and the series table's, and every reason named in full elsewhere
-    (`zl4_udp_rejected{direction,reason="budget"}`). MetricsEvidence if a
+    (`zl4_udp_rejected{direction="down",reason="early"}`). MetricsEvidence if a
     list is not found where it is expected, once."""
     flat = ' '.join(text.split())
 
@@ -1372,17 +1371,14 @@ def readme_outage_series(text):
             raise MetricsEvidence(f'README: {len(found)} lists of the reasons of {what}, want 1: reworded? see readme_outage_series')
         return set(re.findall(r'`([a-z_]+)`', re.sub(r'\([^()]*\)', '', found[0])))
 
-    flows = listed('zl4_udp_flows_refused', r'one series per bounded reason: (.*?)\. The reasons are disjoint')
     reasons = {
         'zl4_udp_rejected': listed('zl4_udp_rejected', r'`rejected\{direction,reason\}` partitions pre-queue losses into (.*?)\.'),
         'zl4_udp_failed': listed('zl4_udp_failed', r'`failed\{direction,reason\}` partitions terminal send failures into (.*?)\.'),
         'zl4_udp_receive_errors': listed('zl4_udp_receive_errors', r'`receive_errors\{direction,reason\}` \((.*?)\)'),
-        'zl4_udp_flows_refused': flows,
-        'zl4_udp_moves_refused': listed('zl4_udp_moves_refused', r'the new-flow reasons of `zl4_udp_flows_refused`, [^,]*, plus (.*?)\. Only'),
+        'zl4_udp_flows_refused': listed('zl4_udp_flows_refused', r'one series per bounded reason: (.*?)\. The reasons are disjoint'),
     }
     for name, reason in re.findall(r'`(zl4_[a-z_]+)\{[^}`]*reason="([a-z_]+)"[^}`]*\}`', flat):
         reasons.setdefault(name, set()).add(reason)
-    reasons['zl4_udp_moves_refused'] |= flows
     families = {n for n in re.findall(r'`(zl4_[a-z_]+)[`{]', flat) if ERROR_SERIES.search(n)}
     families |= {'zl4_udp_' + n for n in re.findall(r'`(kernel_drop[a-z_]*)`', flat)}
     out = set()
@@ -1636,7 +1632,7 @@ def rollback_setup(r, workers=2):
 
 def udp_sessions():
     m = metrics()
-    want = {k: f'zl4_udp_sessions_{k}' for k in ('opened', 'active', 'moved')}
+    want = {k: f'zl4_udp_sessions_{k}' for k in ('opened', 'active')}
     if not all(type(m.get(s)) is int and m[s] >= 0 for s in want.values()):
         raise MetricsEvidence(f'session series {[[s, m.get(s)] for s in want.values()]}')
     return {k: m[s] for k, s in want.items()}
@@ -1673,7 +1669,7 @@ def case_rollback_cohorts(r):
     r.new_keys('after_rollback', 's1', 'b1')
     pm = policy_metrics()
     r.check('metrics.after_rollback', pm.get('zl4_policy_generation') == 3 and pm.get('zl4_policy_updates{outcome="applied"}') == 2
-            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0, metrics=pm)
     # B's receipts: each new_b member's admission and later payloads reached
     # b2 from the tuple it was admitted with; none of them reached b1.
     b1p = [d for _, d in r.peers['b1'].receipts]
@@ -1698,7 +1694,7 @@ def case_rollback_cohorts(r):
     r.check('b_outage.udp_unanswered', all(v == 'timeout' for v in lost.values()), seen=lost)
     time.sleep(0.5)
     s1 = sessions()
-    r.check('b_outage.refusal_opens_and_moves_nothing', s1['opened'] == s0['opened'] and s1['moved'] == s0['moved'] == 0
+    r.check('b_outage.refusal_opens_nothing', s1['opened'] == s0['opened']
             and s0['active'] - 3 <= s1['active'] <= s0['active'], before=s0, after_refusal=s1)
     # The documented outcome: the port-unreachable ends B's flow once it
     # reaches the flow's receive (a refusal reported to a send fails only
@@ -1732,7 +1728,7 @@ def case_rollback_cohorts(r):
     r.check('b_outage.lost_datagrams_never_replayed', not any(d.startswith(b'new_b-outage') or (d.startswith(b'new_b-retry') and d not in answered)
                                                             for _, d in r.peers['b1'].receipts[n_b1:]))
     s2 = sessions()
-    r.check('b_outage.retry_opens_one_flow_each_moves_none', s2['opened'] - s0['opened'] == len(newb.udp) and s2['moved'] == 0
+    r.check('b_outage.retry_opens_one_flow_each', s2['opened'] - s0['opened'] == len(newb.udp)
             and s2['active'] == s0['active'], before=s0, after_refusal=s1, after_retry=s2)
     newb.tcp.settimeout(3)
     try:
@@ -1750,7 +1746,7 @@ def case_rollback_cohorts(r):
     unrelated(r, 'during_b_outage')
     r.new_keys('during_b_outage', 's1', 'b1')
     pm = policy_metrics()
-    r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_udp_sessions_moved') == 0 and pm.get('zl4_policy_generation') == 3, metrics=pm)
+    r.check('metrics.b_outage_not_reported_recovered', pm.get('zl4_policy_generation') == 3, metrics=pm)
     outage_directions(r, e0, error_counters(), flows=len(newb.udp),
                       lost_sends=sum(t.count('timeout') for t in tries.values()))
     for c in (old, post):
@@ -1827,7 +1823,7 @@ def case_held_retirement(r):
     unrelated(r, 'after_reapply')
     pm = policy_metrics()
     r.check('final.metrics', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
-            and pm.get('zl4_policy_updates{outcome="busy"}') == (1 if adapter else 0) and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+            and pm.get('zl4_policy_updates{outcome="busy"}') == (1 if adapter else 0), metrics=pm)
     for c in (old, newb, post):
         c.reconcile('end')
     r.final()
@@ -1908,10 +1904,10 @@ def case_send_refusal(r):
     d2 = {k: v for k, v in counter_deltas(e1, e2).items() if v}
     r.check('refusal.counted_once_as_an_upstream_send_failure', d1 == {SEND_SOCKET % 'up': 1, 'zl4_io_errors': 1}, deltas=d1)
     r.check('refusal.nothing_counted_after_relief', not d2, deltas=d2)
-    # The refusal opens, ends and moves nothing; afterwards only the new
+    # The refusal opens and ends nothing; afterwards only the new
     # keys opened sessions.
     grown = dict(s_refused, opened=s_refused['opened'] + new, active=s_refused['active'] + new)
-    r.check('refusal.flow_kept_nothing_opened_ended_or_moved', s0 == s_refused and s1 == s2 == grown and s0['moved'] == 0,
+    r.check('refusal.flow_kept_nothing_opened_or_ended', s0 == s_refused and s1 == s2 == grown,
             before=s0, refused=s_refused, during=s1, after=s2, new_keys=new)
     r.check('refusal.lost_datagram_never_replayed', not any(d == lost for p in r.peers.values() if isinstance(p, UdpBackend)
                                                              for _, d in p.receipts))
@@ -1919,7 +1915,7 @@ def case_send_refusal(r):
         c.still('end')
     unrelated(r, 'end')
     pm = policy_metrics()
-    r.check('metrics.end', pm.get('zl4_policy_generation') == 3 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+    r.check('metrics.end', pm.get('zl4_policy_generation') == 3, metrics=pm)
     for c in (old, newb, post):
         c.reconcile('end')
     r.final()
@@ -2457,8 +2453,7 @@ def case_held_borrow(r):
     unrelated(r, 'after_release')
     pm = policy_metrics()
     r.check('final.metrics', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
-            and pm.get('zl4_policy_updates{outcome="busy"}') == 1 and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0
-            and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+            and pm.get('zl4_policy_updates{outcome="busy"}') == 1 and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0, metrics=pm)
     old.reconcile('end')
     r.final()
     old.eofs()
@@ -2576,7 +2571,7 @@ def case_rollback_late(r):
     r.new_keys('repeat_a', 's1', 'b1', n=4)
     pm = policy_metrics()
     r.check('metrics.final', pm.get('zl4_policy_generation') == 5 and pm.get('zl4_policy_updates{outcome="applied"}') == 4
-            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0 and pm.get('zl4_udp_sessions_moved') == 0, metrics=pm)
+            and pm.get('zl4_policy_borrowers{generation="retiring"}') == 0, metrics=pm)
     old.still('end')
     post.still('end')
     # B's client after everything: its flow is still b2's, on its tuple.
@@ -2597,25 +2592,29 @@ def case_rollback_late(r):
 
 # --- #193: the acceptance groups of #167 together ----------------------------
 
-BUSY, CTL, WEB, MOVE = 7801, 7411, 7451, 7461  # an overloaded cell; both ends the driver's; two checked listeners
+BUSY, CTL, WEB, MOVE = 7801, 7411, 7451, 7461  # an overloaded listener; both ends the driver's; two checked listeners
 BUSY_B, CTL_B, G1, G2, M1, M2 = 9801, 9411, 9451, 9452, 9461, 9462
 WITHIN_MS, SHARE, RECOVER_S, QUIET_S = 50, 0.999, 1.0, 10.0  # docs/research/2026-12-22-issue193-contract.md
 TOGETHER_FAULTS = {  # group: the check that must go red, and what is planted
     'port_left': (r'admission\.every_new_flow_refused', 'the port holder leaves one port free: one of the flows is admitted'),
     'no_outage': (r'health\.outage_seen', 'the checked backend never goes away'),
-    'worked_twice': (r'movement\.under_the_limit', "a pinned flow's datagram also reaches the other backend, as a move that kept "
+    'worked_twice': (r'pinned\.through_the_outage', "a pinned flow's datagram also reaches the other backend, as a move that kept "
                      'its old binding would'),
     'second_serves': (r'startup\.second_start_refused', 'the second start is given ports of its own, and serves'),
     'update_withheld': (r'updates\.to_b', 'policy A is submitted again in place of B'),
-    'no_budget': (r'isolation\.shed_in_its_cell', 'the busy cell has no budget'),
-    'cut_reply': (r'wire\.busy_replies_whole', 'the busy backend answers one request with a prefix'),
+    'no_overload': (r'isolation\.dropped_for_want_of_room', 'the busy clients ask for what their path carries'),
+    'cut_reply': (r'wire\.busy_replies_whole', 'the busy backend answers every fifth request with a prefix: most replies are dropped, and one must arrive'),
     'squatter': (r'shutdown\.successor_serves', 'another program binds the UDP port between the two runs'),
     'other_digest': (r'evidence\.image_is_the_named_binary', 'the digest expected is not the binary\'s'),
 }
 
 
+FULL = 'zl4_udp_failed{direction="down",reason="send_buffer_full"}'
+
+
 class Caught(Exception):
-    """A planted fault was seen: the rest of the run says nothing more."""
+    """A check failed that the rest of the run stands on, or for which its
+    fault was planted: the rest says nothing more."""
 
 
 def tcp_key(port, payload, held=None):
@@ -2666,13 +2665,14 @@ class Beat(Steady):
 
 
 class Busy(threading.Thread):
-    """The overloaded enforced cell: eight clients behind a path that carries
-    a tenth of what they ask for. Every datagram is numbered, so each is
-    received whole, or lost to a reason that zl4 or the kernel counts."""
+    """The overloaded listener: eight clients behind a path that carries a
+    tenth of what they ask for. No reply waits for room there: each is received
+    whole, or dropped and counted. Every datagram is numbered."""
     SIZE, RATE = 1200, 300
 
-    def __init__(self, cut):
+    def __init__(self, cut, rate):
         super().__init__(daemon=True, name='busy')
+        self.rate = rate
         self.cut, self.on, self.halt = cut, threading.Event(), threading.Event()
         self.sent, self.worked, self.got = [], [], []
         self.socks = []
@@ -2697,13 +2697,13 @@ class Busy(threading.Thread):
                 d, a = s.recvfrom(65536)
                 if s is self.b:
                     self.worked.append(d)
-                    s.sendto(d[:600] if self.cut and len(self.worked) == 5 else d, a)
+                    s.sendto(d[:600] if self.cut and len(self.worked) % 5 == 0 else d, a)
                 else:
                     self.got.append((s.getsockname()[1] - 5801, d, a))
             due = max(due, time.monotonic() - 0.02)
             while self.on.is_set() and time.monotonic() >= due:
                 self.ask()
-                due += 1 / self.RATE
+                due += 1 / self.rate
 
     def bad(self):
         """Replies that are not the whole answer, once, to the client that
@@ -2733,14 +2733,11 @@ class Together:
 
     def __init__(self, r):
         self.r, self.fault = r, r.fault
-        self.adapter = 'TEST-ADAPTER-172-movement' in sp.run([r.binary, '-V'], capture_output=True, timeout=10).stdout.decode()
         self.claims_time = platform.machine() == 'aarch64'
         r.timed = dict(claimed=self.claims_time)
-        budget = '' if self.fault == 'no_budget' else '  guarantee enforced\n  overload shed\n  max_buffers 40\n'
         checked = '  health on\n  health_interval 100ms\n  health_timeout 300ms\n  health_rise 2\n  health_fall 2\n'
         self.extra = (
-            f'cell busy {{\n  protect data\n{budget}}}\n'
-            f'listen udp 0.0.0.0:{BUSY} {{\n  cell busy\n  sndbuf 1\n  server {H}:{BUSY_B}\n}}\n'
+            f'listen udp 0.0.0.0:{BUSY} {{\n  sndbuf 1\n  server {H}:{BUSY_B}\n}}\n'
             f'listen tcp {H}:{CTL} {{\n  server {H}:{CTL_B}\n}}\nlisten udp {H}:{CTL} {{\n  server {H}:{CTL_B}\n}}\n'
             f'listen tcp {H}:{WEB} {{\n{checked}  server {H}:{G1} check={H}:{CHK1}\n  server {H}:{G2} check={H}:{CHK2}\n}}\n'
             f'listen udp {H}:{MOVE} {{\n{checked}  server {H}:{M1} check={H}:{CHK1}\n  server {H}:{M2} check={H}:{CHK2}\n}}\n')
@@ -2749,7 +2746,7 @@ class Together:
         for p in more.values():
             p.start()
         r.peers.update(more)
-        self.chk = [CheckTarget(CHK1), CheckTarget(CHK2)]
+        self.chk = [CheckTarget(CHK1, 8), CheckTarget(CHK2, 8)]
         for t in self.chk:
             t.start()
         self.tl = socket.create_server((H, CTL_B), backlog=8)
@@ -2780,8 +2777,7 @@ class Together:
         u = update(self.r.binary, self.r.d, conf(self.r.sock, a=a, **self.kw) if isinstance(a, bool) else a, self.r.sock, name)
         self.windows[name] = (t0, time.monotonic())
         m = metrics()
-        self.shed.append(sum(changed('zl4_cell_shed', self.m0, m).values()))
-        self.level.append(m['zl4_cell_buffers_held{cell="busy"}'])
+        self.shed.append(m[FULL] - self.m0[FULL])
         self.check(f'updates.{name}', u['rc'] == rc and says in u['out'], want=says, **u)
 
     def tcp_keys(self, name, port, want, n=6):
@@ -2847,7 +2843,7 @@ class Together:
             d, up = self.ul.recvfrom(100)
             require(d == b'owed-%d' % i, 'a request whose reply the driver owes')
             self.owed.append((c, up))
-        self.windows, self.shed, self.level = {}, [0], []
+        self.windows, self.shed = {}, [0]
         self.beat = Beat('beat', r, {p: v['upstream'] for p, v in self.before.items()}, self.bx['upstream'])
         self.switch = sys.getswitchinterval()
         sys.setswitchinterval(0.0002)
@@ -2856,15 +2852,30 @@ class Together:
     def overload(self):
         m0 = metrics()
         self.m0 = m0
-        self.busy = Busy(self.fault == 'cut_reply')
+        self.busy = Busy(self.fault == 'cut_reply', Busy.RATE / 100 if self.fault == 'no_overload' else Busy.RATE)
         self.busy.on.set()
         self.busy.start()
-        shed = until(lambda: changed('zl4_cell_shed{cell="busy"', m0, metrics()), 5)
-        self.check('isolation.shed_in_its_cell', shed is not None, seen=changed('zl4_cell_', m0, metrics()))
+        # Before `limit` takes the ports that these flows need.
+        require(until(lambda: len({int(d[5:11]) % 8 for d in list(self.busy.worked)}) == 8, 5) is not None, 'every busy client has its flow')
+        full = until(lambda: metrics()[FULL] > m0[FULL], 1)
+        self.check('isolation.dropped_for_want_of_room', full is not None, seen=changed('zl4_udp_failed', m0, metrics()))
+        # A datagram on its way through holds a buffer for a moment: not every
+        # time that one looks.
+        was = metrics()[FULL]
+        none = [not any(self.holds().values()) for _ in range(20)].count(True)
+        self.check('isolation.the_overload_holds_nothing', none >= 10, count=none, seen=self.holds())
+        if none < 10:
+            raise Caught('what follows needs the buffers that the overload holds')
+        self.check('isolation.overloaded_meanwhile', until(lambda: metrics()[FULL] > was, 1) is not None)
+
+    @staticmethod
+    def holds():
+        m = metrics()
+        return {k: m[k] for k in ('zl4_bufs_held', 'zl4_udp_pending{direction="down"}')}
 
     def refuse(self, when):
         """New flows on two listeners with no source port left: refused under
-        that name, and nothing opened, moved or worked."""
+        that name, and nothing opened or worked."""
         m0 = metrics()
         asked = []
         for vip in (U, X) * 6:
@@ -2873,7 +2884,7 @@ class Together:
         time.sleep(0.2)
         m1 = metrics()
         why = changed('zl4_udp_flows_refused', m0, m1)
-        moved = {k: m1[k] - m0[k] for k in ('zl4_udp_sessions_opened', 'zl4_udp_sessions_active', 'zl4_udp_sessions_moved', 'zl4_connect_failed')}
+        moved = {k: m1[k] - m0[k] for k in ('zl4_udp_sessions_opened', 'zl4_udp_sessions_active', 'zl4_connect_failed')}
         answers = [LEDGER.udp_recv(s, 0.001) for s, _ in asked]
         named = sum(why.values()) == len(asked) and all('"source"' in k or '"reuse_distance"' in k for k in why)
         self.check(f'admission.every_new_flow_refused.{when}', named and not any(moved.values()) and not any(answers), want=len(asked), seen=[why, moved],
@@ -2913,14 +2924,12 @@ class Together:
 
     def outage(self):
         """The first check target goes away: seen, new work elsewhere, and
-        what is bound stays bound (or, on the labelled adapter, asks to move
-        and waits, because no port is left for its replacement)."""
-        m0 = metrics()
+        what is bound stays bound."""
         if self.fault != 'no_outage':
             self.chk[0].outage()
         took = until(lambda: metrics().get(self.up[0]) == 0 and metrics().get(self.up[2]) == 0, 2)
         self.check('health.outage_seen', took is not None, seen=series(metrics(), 'zl4_backend_'))
-        self.bound('health.outage_seen_in_time', took, took <= 2 * 0.1 + 0.3 + 0.3)
+        self.bound('health.outage_seen_in_time', took, took is not None and took <= 2 * 0.1 + 0.3 + 0.3)
         self.tcp_keys('health.new_work_elsewhere', WEB, {'g2'})
         t = tcp_ask(self.web, b'web-during-outage')
         self.check('health.established_stream_kept', t['backend'] == 'g1' and t['echo_ok'], seen=t)
@@ -2935,17 +2944,11 @@ class Together:
                 f.sendto(payload, (H, M2))
                 until(lambda: any(d == payload for _, d in self.r.peers['m2'].receipts), 1)
             seen[-1] = [seen[-1], [sum(d == payload for _, d in self.r.peers[m].receipts) for m in ('m1', 'm2')]]
-        m1 = metrics()
-        moves = {k: m1.get(k, 0) - m0.get(k, 0) for k in ('zl4_udp_moves_attempted', 'zl4_udp_moves_deferred', 'zl4_udp_sessions_moved')}
-        if self.adapter:
-            ok = seen == [[None, [0, 0]]] * 2 and list(moves.values()) == [2, 2, 0]
-        else:
-            ok = seen == [[['m1', True, True], [1, 0]]] * 2 and not any(moves.values())
-        self.check('movement.under_the_limit', ok, seen=seen, counts=moves, mode='adapter' if self.adapter else 'product')
+        self.check('pinned.through_the_outage', seen == [[['m1', True, True], [1, 0]]] * 2, seen=seen)
 
     def release(self):
         """The ports come back: admission within the bound, no refused
-        datagram replayed; the adapter's flows move now, the product's never."""
+        datagram replayed; the flows there were stay where they are."""
         for s in self.held:
             s.close()
         # A worker that found no port may refuse a little longer without
@@ -2967,61 +2970,52 @@ class Together:
         lost = sum(LEDGER.udp_recv(s, 0.001) is None for s in lost)
         why = changed('zl4_udp_flows_refused', m0, metrics())
         self.check('admission.recovered', row >= 8 and sum(why.values()) == lost, seen=why, count=lost, tries=tries)
-        self.bound('admission.recovered_in_time', since, since <= RECOVER_S)
+        self.bound('admission.recovered_in_time', since, since is not None and since <= RECOVER_S)
         seen = []
         for k in range(6):
             for vip, want in ((U, 'b1'), (X, 'c1')):
                 a = udp_ask(self.client(), vip, f'recovered-{k}-{vip}'.encode(), want=want)
                 seen.append([a['backend'] == want, a['echo_ok'], a['reply_from'] == [H, vip]])
         self.check('admission.new_flows_serve_again', all(all(x) for x in seen), seen=seen)
-        m0, seen = metrics(), []
+        seen = []
         for name in ('m1', 'm2'):
             for i, (s, up) in enumerate(self.flows[name]):
                 got = [udp_ask(s, MOVE, f'move-after-{name}-{i}-{j}'.encode()) for j in range(2)]
-                moves = self.adapter and name == 'm1'
-                seen.append([name, *[a['backend'] for a in got], got[0]['upstream'] == got[1]['upstream'], got[0]['upstream'] != up,
-                             all(a['echo_ok'] and a['reply_from'] == [H, MOVE] for a in got)])
-                if seen[-1] != [name, *['m2' if moves else name] * 2, True, moves, True]:
-                    seen[-1].append('WRONG')
-        n = metrics()['zl4_udp_sessions_moved'] - m0['zl4_udp_sessions_moved']
-        self.check('movement.after_the_limit', n == (2 if self.adapter else 0) and not any('WRONG' in x for x in seen), count=n, seen=seen,
-                   mode='adapter' if self.adapter else 'product')
+                seen.append([name, *[a['backend'] == name and a['upstream'] == up and a['echo_ok'] and a['reply_from'] == [H, MOVE] for a in got]])
+        self.check('pinned.once_ports_return', all(x[1] and x[2] for x in seen), seen=seen)
 
     def recover_health(self):
-        self.chk[0] = CheckTarget(CHK1)
+        self.chk[0] = CheckTarget(CHK1, 8)
         self.chk[0].start()
+        m0 = metrics()
         took = until(lambda: metrics().get(self.up[0]) == 1 and metrics().get(self.up[2]) == 1, 5)
         self.check('health.recovery_seen', took is not None, seen=series(metrics(), 'zl4_backend_'))
-        self.bound('health.recovery_seen_in_time', took, took <= RECOVER_S)
+        self.bound('health.recovery_seen_in_time', took, took is not None and took <= RECOVER_S,
+                   counts=changed('zl4_health_checks', m0, metrics()))
         self.tcp_keys('health.both_take_new_work', WEB, {'g1', 'g2'})
 
     def relieve(self):
-        """The offers stop: nothing held or pending, the cell serves again,
-        and every datagram of the overload is accounted for."""
+        """The offers stop: nothing held or pending, the listener serves
+        again, and every datagram of the overload is accounted for."""
         b = self.busy
         b.on.clear()
-        level = ('zl4_cell_buffers_held{cell="busy"}', 'zl4_cell_pending{cell="busy"}')
-        took = until(lambda: not any(metrics().get(k, 1) for k in level), 15)
-        self.check('isolation.backlog_gone', took is not None, seen=series(metrics(), 'zl4_cell_'))
-        self.bound('isolation.backlog_gone_in_time', took, took <= QUIET_S)
+        took = until(lambda: not any(self.holds().values()), 15)
+        self.check('isolation.backlog_gone', took is not None, seen=self.holds())
+        self.bound('isolation.backlog_gone_in_time', took, took is not None and took <= QUIET_S)
         until(lambda: False, 0.5)  # what the slow path still carries
         n = len(b.sent)
         b.ask()
-        self.check('isolation.cell_serves_again', until(lambda: any(d == b.sent[n] for _, d, _ in list(b.got)), 5) is not None)
+        self.check('isolation.busy_listener_serves_again', until(lambda: any(d == b.sent[n] for _, d, _ in list(b.got)), 5) is not None)
         m = metrics()
         lost = {k: v for p in ('zl4_udp_rejected', 'zl4_udp_failed', 'zl4_udp_cancelled') for k, v in changed(p, self.m0, m).items()
                 if '"admission"' not in k and '"move"' not in k}
         up, down = (sum(v for k, v in lost.items() if f'"{d}"' in k) for d in ('up', 'down'))
-        shed = changed('zl4_cell_shed', self.m0, m)
         counts = dict(offered=len(b.sent), worked=len(b.worked), received=len(b.got), lost_up=up, lost_down=down)
         self.check('wire.busy_replies_whole', not b.bad(), bad=b.bad())
         self.check('isolation.every_datagram_received_or_named', len(b.sent) == len(b.worked) + up and len(b.worked) == len(b.got) + down,
                    counts=counts, seen=lost)
-        self.check('isolation.shed_only_in_its_cell', shed and all('cell="busy"' in k for k in shed)
-                   and sum(shed.values()) == sum(lost.values()) and all('"budget"' in k for k in lost), seen=shed)
-        self.check('isolation.overloaded_through_every_update', len(self.shed) == 4 and 0 < self.shed[1] < self.shed[3]
-                   and all(h >= 30 for h in self.level), seen=[self.shed, self.level])
-        self.check('isolation.within_its_budget', m['zl4_cell_buffers_peak{cell="busy"}'] <= 40, seen=m['zl4_cell_buffers_peak{cell="busy"}'], want=40)
+        self.check('isolation.lost_only_for_want_of_room', list(lost) == [FULL], seen=lost)
+        self.check('isolation.overloaded_through_every_update', len(self.shed) == 4 and 0 < self.shed[1] < self.shed[3], seen=self.shed)
         # The reply owed since before the pressure, to the client that asked.
         c, up = self.owed[0]
         self.ul.sendto(b'reply-0', up)
@@ -3048,17 +3042,17 @@ class Together:
         r.after_warm('updates.pinned', self.before, self.bx, self.bt)
 
     def stop(self):
-        """SIGTERM with the cell's replies pending, two relays open, a UDP
-        reply owed and an established stream."""
+        """SIGTERM in the middle of the overload, two relays open, a UDP reply
+        owed and an established stream."""
         r, b = self.r, self.busy
         b.on.set()
-        pending = 'zl4_udp_pending{direction="down"}'
-        require(until(lambda: metrics()[pending] >= 8, 5) is not None, 'replies are pending')
-        b.on.clear()
+        was = metrics()[FULL]
+        require(until(lambda: metrics()[FULL] > was + 8, 5) is not None, 'the overload is back')
         text = self.px.text()
         mark, t0 = len(text), time.monotonic()
         self.px.p.send_signal(signal.SIGTERM)
         gone = until(lambda: self.px.text()[mark:].count('listeners withdrawn') == 2, 1)
+        b.on.clear()
         self.check('shutdown.listeners_withdrawn', gone is not None)
         self.ul.sendto(b'reply-1', self.owed[1][1])
 
@@ -3137,9 +3131,7 @@ class Together:
 
 def case_together(r):
     """What no other suite shows: the groups' demands on one process at once
-    (docs/research/2026-12-22-issue193-contract.md). The same case runs on
-    the product, which moves no flow, and on #172's labelled movement
-    adapter, where the flows of the lost backend move once ports return."""
+    (docs/research/2026-12-22-issue193-contract.md)."""
     g = Together(r)
     try:
         g.start()
@@ -3289,9 +3281,9 @@ def selftest():
         readme = ''  # the check above has failed and says why
     into = 'partitions pre-queue losses into '
     for name, refused, text in (
-            ('budget_in_the_rejected_list_too', False, readme.replace(into, into + '`budget`, ')),
+            ('early_in_the_rejected_list_twice', False, readme.replace(into, into + '`early`, ')),
             ('new_reason', True, readme.replace(into, into + '`novel`, ')),
-            ('reason_dropped', True, readme.replace('`backlog`,', '')),
+            ('reason_dropped', True, readme.replace('`closing`,', '')),
             ('new_error_series', True, readme + ' `zl4_novel_failed`'),
             ('list_reworded', True, readme.replace(into, 'splits losses into ')),
             ('series_dropped', True, readme.replace('`zl4_peer_resets`', 'resets'))):

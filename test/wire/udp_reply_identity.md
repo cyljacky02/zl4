@@ -12,7 +12,7 @@ datagram.
 | `udp_reply_identity.py` | The driver. Phases `wire`, `refusal`, `pressure`. One JSON record per check. |
 | `udp_reply_identity_reference.py` | A second, independent relay (Python, `IP_PKTINFO`/`IPV6_PKTINFO`) that the gate must pass. `--plant NAME` injects one defect. Not a product. |
 | `udp_reply_identity_selftest.py WORKDIR` | The gate's own controls: the clean relay must pass; each of seven plants must fail for its stated reason. |
-| `udp_blocked.sh ZL4 OUT.jsonl [CASE...]` | A supplement, judged on its own: replies blocked on the return path at relief, session expiry and SIGTERM, and the documented UDP cutoff at a stop (#190). `FAULT=` plants a fault that must fail. |
+| `udp_blocked.sh ZL4 OUT.jsonl [CASE...]` | A supplement, judged on its own: a blocked path, for replies and for requests, at relief, session expiry and SIGTERM, and the documented UDP cutoff at a stop (#190). `FAULT=` plants a fault that must fail. |
 
 Lab scripts and the original counterexamples: `docs/research/data/2026-12-20-issue186-wire-gate/`.
 The [integrated candidate record](../../docs/research/data/2026-12-20-issue186-wire-gate/candidate/README.md)
@@ -38,9 +38,9 @@ an address on net B whose return route leaves by net A, an AnyIP prefix, and
 
 **refusal** (#150): `proxy_protocol v1|v2` on a UDP listener must exit 2 and leave its port free; a control without it must start.
 
-**pressure**: the supported-kernel comparison of `docs/research/2026-12-19-udp-contracts.md` (c24d70a), rebuilt: `small` (6 clients × 54 × 1,200 B, `sndbuf 1`, 1 Mbit/s TBF), `vip` (one client × 6 VIPs), `bound` (a bound listener), `defaults` (128 × 60, default knobs, 10 Mbit/s). Each runs first unshaped (the no-pressure control), then shaped. A missing, altered, misdirected or duplicated reply fails **even when the counters account for it**.
+**pressure**: more replies than their path takes, on the four shapes of `docs/research/2026-12-19-udp-contracts.md` (c24d70a): `small` (6 clients × 54 × 1,200 B, `sndbuf 1`), `vip` (one client × 6 VIPs), `bound` (a bound listener), `defaults` (128 × 60, default knobs). Each runs first unshaped (the no-pressure control), where a missing, altered, misdirected or duplicated reply fails **even when the counters account for it**, then behind a TBF that is still blocked when the burst has been taken in. No reply waits for room there (the owner's decision of 2026-12-25): within 0.5 s, the path still blocked, the proxy holds no buffer and owes no send. What arrives is exact, from the right source, to the right client and once, and exactly as many as `local_completed`. Every other reply is counted `send_buffer_full` and dropped, and nothing is an I/O error. Afterwards every flow is served over the session it had.
 
-**Preconditions make a run invalid (exit 2), never a pass**: binary digest, `-V` commit, kernel release and boot id; every routing path proven by plain sockets first; observers dropped nothing (`/proc/net/udp` drops); pressure engaged (`bufs_held` sampled), whole burst taken in, no qdisc loss; `sch_tbf` already loaded (the driver never loads a module unless `--allow-module-autoload`). A phase not run is named, and the status is then invalid. No check infers UDP ordering.
+**Preconditions make a run invalid (exit 2), never a pass**: binary digest, `-V` commit, kernel release and boot id; every routing path proven by plain sockets first; observers dropped nothing (`/proc/net/udp` drops); pressure engaged (replies found the send buffer full, or a wrong proxy holds them, with the path still blocked), whole burst taken in, no qdisc loss; `sch_tbf` already loaded (the driver never loads a module unless `--allow-module-autoload`). A phase not run is named, and the status is then invalid. No check infers UDP ordering.
 
 Root is needed only to build the namespaces; the proxy runs as `$SUDO_UID`
 with no supplementary groups. Nothing outside the namespaces changes.

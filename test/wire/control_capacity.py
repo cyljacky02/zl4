@@ -1,33 +1,36 @@
-"""Process / Wire acceptance for #171: the checks of a cell keep the Control
-capacity the operator declared while ordinary UDP Data fills the process.
+"""Process / Wire acceptance for #171: health checks go on while ordinary UDP
+Data or another program has every descriptor or source port.
+
+zl4 holds one check slot for each address family that it checks, a TCP socket
+bound to a source port of its own, without a setting (src/control.zig). A check
+uses it only when no other socket is to be had, and due checks take turns on it.
 
 Runs the real zl4 binary, unprivileged, in a fresh network namespace made by
 `control_capacity.sh`. Backends are real loopback sockets. Each backend's own
-accepts are the independent witness that a check left this host; zl4's
-/metrics, log and descriptor table are compared against them, never trusted
-alone.
+accepts are the independent witness that a check left this host, and from which
+port; zl4's /metrics, log and descriptor table are compared against them, never
+trusted alone.
 
-    python3 -IuB control_capacity.py <zl4> <scenario> <order> <range> <mode>
+    python3 -IuB control_capacity.py <zl4> <scenario> <order> <range>
 
   scenario  saturate   UDP data flows take every descriptor zl4 may open,
                        and an unrelated process holds every free automatic
                        TCP source port; then an outage of one peer, its
                        recovery, release of the pressure and a stop.
             shortfall  the unrelated process holds every automatic TCP port
-                       before zl4 starts, so the declared capacity cannot be
-                       acquired; then it gives the ports back, one first.
+                       before zl4 starts, so there is no slot: the control,
+                       in which the shortage does starve the checks and
+                       nothing is guessed. Then it gives one port back, which
+                       must be the slot's and serve both peers, and then all.
   order     AB | BA    declaration order of the two backends
   range     small      the namespace's automatic range is 40000-40031
             actual     the namespace's default range (32768-60999)
-  mode      funded     the cell declares `protect control` and `min_checks 2`
-            unfunded   the same cell with `protect control` alone (the
-                       counterexample: nothing pays for the checks)
 
-A funded row passes only if the promised checks were kept. An unfunded row
-passes only if the pressure starved the checks it did not pay for: it is the
-baseline counterexample and the negative control, not a success. Prints one
-JSON row and exits 1 if any check failed. A missing metric, a timeout or an
-unexpected exit is a failed check, never a skip.
+`FAULT=roomy` leaves zl4 free descriptors in saturate, whose checks must then
+fail: no check needs the slot.
+
+Prints one JSON row and exits 1 if any check failed. A missing metric, a
+timeout or an unexpected exit is a failed check, never a skip.
 """
 import errno
 import hashlib
@@ -53,11 +56,9 @@ if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
     raise SystemExit('nonroot isolated loopback required')
 
 EXE = Path(sys.argv[1]).resolve(strict=True)
-SCENARIO, ORDER, RANGE, MODE = sys.argv[2:6]
+SCENARIO, ORDER, RANGE = sys.argv[2:5]
 assert SCENARIO in ('saturate', 'shortfall') and ORDER in ('AB', 'BA')
-assert RANGE in ('small', 'actual') and MODE in ('funded', 'unfunded', 'enforced')
-# `enforced`: the funded cell also opts into #182's budgets (they compose).
-FUNDED = MODE in ('funded', 'enforced')
+assert RANGE in ('small', 'actual')
 LO, HI = map(int, Path('/proc/sys/net/ipv4/ip_local_port_range').read_text().split())
 assert (LO, HI) == ((40000, 40031) if RANGE == 'small' else (32768, 60999)), (LO, HI)
 ADDR = '127.0.0.1'
@@ -65,9 +66,11 @@ LISTEN, STATS = 62000, 62004
 NOBODY = 62150
 PORT = {'A': 62101, 'B': 62102}
 INTERVAL, TIMEOUT, FALL, RISE, IDLE = 250, 100, 2, 2, 3000
-SLOTS = 2
-BOUND = 2 * INTERVAL + TIMEOUT
 TICK = 50
+# The README's bound: a backend's turns on the slot are its interval and the
+# other's timeout apart, and FALL of them and its own timeout make an outage.
+ROUND = INTERVAL + TIMEOUT
+DOWN_WITHIN = FALL * ROUND + TIMEOUT + 2 * TICK
 # Every harness socket that needs a source port names one outside the range.
 CLIENT_BASE, SCRAPE_BASE, FILL_BASE = 20000, 23000, 24000
 resource.setrlimit(resource.RLIMIT_NOFILE, (65536, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
@@ -103,6 +106,7 @@ class Peer:
         self.lsock, self.mode = None, 'closed'
         self.conns = {}
         self.probes = []   # accept times of connections that ended without data
+        self.sources = []  # and the ports they came from
         self.fill = []
         self.udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.udp.bind((ADDR, self.port))
@@ -164,17 +168,17 @@ class Peer:
             return
         if s is self.lsock:
             try:
-                c, _ = s.accept()
+                c, a = s.accept()
             except BlockingIOError:
                 return
             c.setblocking(False)
-            self.conns[c] = [time.monotonic(), False]
+            self.conns[c] = [time.monotonic(), False, a[1]]
             return
         try:
             data = s.recv(4096)
         except (ConnectionResetError, BlockingIOError):
             data = b''
-        at, got = self.conns[s]
+        at, got, port = self.conns[s]
         if data:
             self.conns[s][1] = True
             return
@@ -182,6 +186,7 @@ class Peer:
         s.close()
         if not got:
             self.probes.append(at)
+            self.sources.append(port)
 
 
 peers = {k: Peer(k) for k in 'AB'}
@@ -299,23 +304,18 @@ def evidence_of(series, k):
     return e
 
 
-def control_of(series):
-    """The cell's control ledger on /metrics, or {} when there is none."""
-    c = {'slots': {}, 'unavailable': None, 'refused': {}}
-    for name, lab, v in series:
-        if lab.get('cell') != 'ctl':
-            continue
-        if name == 'zl4_control_slots':
-            c['slots'][lab.get('state')] = v
-        elif name == 'zl4_control_unavailable' and v == 1:
-            c['unavailable'] = lab.get('reason')
-        elif name == 'zl4_control_granted':
-            c['granted'] = v
-        elif name == 'zl4_control_returned':
-            c['returned'] = v
-        elif name == 'zl4_control_acquire_refused':
-            c['refused'][lab.get('reason')] = v
-    return c
+def slot_of(series):
+    """The IPv4 check slot on /metrics: whether it is held, and how many
+    checks ran on it. No other family is checked here."""
+    got = {name.removeprefix('zl4_health_slot_'): v for name, lab, v in series if name.startswith('zl4_health_slot_') and lab == {'family': 'ipv4'}}
+    if set(got) != {'held', 'checks'} or sum(name.startswith('zl4_health_slot_') for name, _, _ in series) != 2:
+        raise RuntimeError(f'the slot series are not held and checks, of IPv4 alone: {got}')
+    return got
+
+
+def slot_said():
+    """The ports the log says the slot was held on, in order."""
+    return [int(p) for p in re.findall(r'a check slot is held for ipv4, on TCP source port (\d+)', log())]
 
 
 HARD = [None]
@@ -392,8 +392,8 @@ def tcp_bound_by(inodes):
 
 
 def held_ports(want):
-    """`tcp_bound_by` for zl4's sockets. A funded check that ends between its
-    two queries is in neither: read again, five times at most, while fewer
+    """`tcp_bound_by` for zl4's sockets. A check on the slot that ends between
+    its two queries is in neither: read again, five times at most, while fewer
     than `want` ports are seen."""
     for again in range(5):
         if again:
@@ -499,10 +499,6 @@ def gaps(times, start, end):
 
 def config():
     servers = ''.join(f' server {addr(k)}\n' for k in ORDER)
-    fund = ' min_checks 2\n' if FUNDED else ''
-    if MODE == 'enforced':
-        # #182's budgets on the same cell, none binding before the descriptors.
-        fund += ' guarantee enforced\n overload shed\n max_flows 64\n max_pending 64\n'
     return f'''workers 1
 affinity off
 max_conns 512
@@ -510,11 +506,7 @@ buffers 256
 buffer_size 4096
 sq_entries 256
 stats {ADDR}:{STATS}
-cell ctl {{
- protect control
-{fund}}}
 listen udp {ADDR}:{LISTEN} {{
- cell ctl
  balance round_robin
  idle_timeout {IDLE}ms
  health on
@@ -553,19 +545,13 @@ def promised(window_s, label, also):
 def scenario_saturate():
     A, B = peers['A'], peers['B']
     m0 = healthy()
-    ctl0 = control_of(m0)
-    held_by_zl4 = held_ports(SLOTS if FUNDED else 0)
-    if FUNDED:
-        check('acquired: requested 2, acquired 2, nothing unavailable, none in use beyond the checks',
-              ctl0['slots'].get('requested') == SLOTS and ctl0['slots'].get('acquired') == SLOTS
-              and ctl0.get('unavailable') == 'none', ctl0)
-        check('acquired (OS): zl4 holds two TCP ports of the automatic range',
-              len(held_by_zl4) == SLOTS, held_by_zl4)
-        check('acquired (log): the cell holds 2 of 2 check slots',
-              len(lines(r'control: cell ctl ipv4 holds 2 of 2 check slots')) == 1)
-    else:
-        check('unfunded: no control ledger for the cell, and the log says nothing is funded',
-              not ctl0['slots'] and not lines(r'control: cell ctl .* holds'), ctl0)
+    slot0, said = slot_of(m0), slot_said()
+    check('acquired: the slot is held, and no check ran on it while sockets were to be had',
+          slot0 == {'held': 1, 'checks': 0}, slot0)
+    check('acquired (log): held once, on a port of the automatic range', len(said) == 1 and LO <= said[0] <= HI, said)
+    port = said[0] if said else None
+    check('acquired (OS): zl4 holds that port', port in [p for p, _ in held_ports(1)], {'said': said, 'zl4': held_ports(1)})
+    check('acquired: no check came from it (peer witness)', port not in A.sources + B.sources)
     # --- an established flow, before any pressure ---------------------------
     est = data_flow(0, b'est-0')
     check('established: a data flow before the pressure gets its exact echo', est is not None)
@@ -573,16 +559,15 @@ def scenario_saturate():
         clients.append((est, b'est-0'))
     # --- an unrelated process holds every free automatic TCP source port ----
     holder = Holder().take()
-    ok_ports = holder.exhausted()
     # --- UDP data takes every descriptor zl4 may open ------------------------
     # While the table is full the stats endpoint cannot accept either, so
     # nothing here scrapes then except `scrape_full`, which lends the stats
-    # thread one descriptor for one scrape (funded rows only: an unfunded
-    # checker could take it). Data opens no new flow meanwhile.
+    # thread one descriptor for one scrape: a check may have it instead, so
+    # nothing that a check does while it is lent is judged. Data opens no new
+    # flow meanwhile.
     n0 = nfd()
-    limit = n0 + 8
+    limit = n0 + 8 + (100 if os.environ.get('FAULT') == 'roomy' else 0)
     r0 = refused(scrape(), 'descriptors')
-    u0 = {k: evidence_of(scrape(), k)['unissued'].get('descriptor', 0) for k in 'AB'}
     # The soft limit only: raising a hard limit again would need privilege.
     HARD[0] = resource.prlimit(proc.pid, resource.RLIMIT_NOFILE)[1]
     resource.prlimit(proc.pid, resource.RLIMIT_NOFILE, (limit, HARD[0]))
@@ -597,84 +582,69 @@ def scenario_saturate():
         if extra is not None:
             clients.append((extra, b'd%d' % i))
         return extra is not None
-    offered = health_judge.fill(offer, nfd, limit, lambda: run_for(.01, refresh_data))
-    run_for(.2, refresh_data)
-    run_for(2 * INTERVAL / 1000 + .1, refresh_data)
+    offered = 0 if os.environ.get('FAULT') == 'roomy' else health_judge.fill(offer, nfd, limit, lambda: run_for(.01, refresh_data))
+    run_for(2 * INTERVAL / 1000 + .3, refresh_data)
     full = nfd() >= limit
-    ports_gone = (ok_ports and holder.exhausted()) if FUNDED else True
-    # Unfunded checks close with a FIN, so their TIME_WAIT tuples are not the
-    # holder's to take, and loopback tcp_tw_reuse may hand one back after a
-    # second: there the descriptor table is what starves them. A funded check
-    # ends with a reset and leaves no TIME_WAIT, so every port is held.
+    # Checks on sockets of their own end with a FIN, so the ports of the last
+    # ones wait out TIME_WAIT, which is nobody's to take. The descriptor table
+    # is what leaves a check no socket here; `shortfall` has the ports alone.
     check('precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held',
-          full and extra is None and ports_gone,
-          {'nfd': nfd(), 'limit': limit, 'held_ports': len(holder.socks), 'zl4_ports': held_by_zl4,
-           'flows': len(clients), 'exhausted': [ok_ports, holder.exhausted()]})
+          full and extra is None and len(holder.socks) + len(holder.busy) == HI - LO + 1,
+          {'nfd': nfd(), 'limit': limit, 'held_ports': len(holder.socks), 'busy': holder.busy[:40], 'flows': len(clients)})
     marks['pressure'] = {'nfd': nfd(), 'limit': limit, 'flows': len(clients), 'held_tcp_ports': len(holder.socks),
                          'offered': offered}
     log_mark = len(log())
-    # --- the promised checks under saturation --------------------------------
+    # --- the checks under saturation -----------------------------------------
+    s0 = {k: len(p.sources) for k, p in peers.items()}
     got, gap, t0, t1 = promised(2.0, 'saturated', refresh_data)
-    still = nfd() >= limit and (holder.exhausted() or not FUNDED)
+    under = {k: p.sources[s0[k]:] for k, p in peers.items()}
     marks['saturated'] = {'probes': got, 'max_gap_ms': gap, 'nfd': nfd()}
-    check('saturated: the pressure held through the window', still, nfd())
+    check('saturated: the pressure held through the window', nfd() >= limit, nfd())
     check('saturated: established flow still exact', exchange(est, b'est-1'))
-    if FUNDED:
-        m2 = scrape_full(limit)
-        ev = {k: evidence_of(m2, k) for k in 'AB'}
-        marks['saturated']['evidence'] = ev
-        want = int(2000 / INTERVAL) - 2
-        check('saturated: each peer is checked (peer witness)', all(v >= 1 for v in got.values()), got)
-        check(f'saturated: each peer accepted at least {want} checks in 2 s (peer witness)',
-              all(v >= want for v in got.values()), got)
-        check('saturated: no peer waited more than two intervals for a check (peer witness)',
-              all(v <= 2 * INTERVAL + TICK for v in gap.values()), gap)
-        check('saturated: both fresh passes, nothing unissued in the window',
-              all(e.get('result') == 'pass' and e.get('stale') == 0 and e.get('unavailable') == 'none'
-                  and e.get('up') == 1 for e in ev.values()), ev)
-        check('saturated: no check refused for a descriptor or port in the log',
-              not lines(r'health check not issued', log()[log_mark:]))
-    else:
-        text = log()
-        check('counterexample: neither peer received a check under the pressure (peer witness)',
-              all(v == 0 for v in got.values()), got)
-        check('counterexample (log): both not issued for want of a descriptor, both stale, no false DOWN',
-              all(lines(rf'backend {addr(k)} health check not issued: no descriptor', text)
-                  and lines(rf'backend {addr(k)} health evidence is stale', text) for k in 'AB')
-              and not lines(r' is DOWN', text))
+    m2 = scrape_full(limit)
+    ev = {k: evidence_of(m2, k) for k in 'AB'}
+    slot2 = slot_of(m2)
+    marks['saturated']['evidence'] = ev
+    want = int(2000 / INTERVAL) - 2
+    check('saturated: each peer is checked (peer witness)', all(v >= 1 for v in got.values()), got)
+    check(f'saturated: each peer accepted at least {want} checks in 2 s (peer witness)',
+          all(v >= want for v in got.values()), got)
+    check('saturated: no peer waited more than two intervals for a check (peer witness)',
+          all(v <= 2 * INTERVAL + TICK for v in gap.values()), gap)
+    check('saturated: every check came from the slot\'s port (peer witness)',
+          all(v and set(v) == {port} for v in under.values()), {k: sorted(set(v)) for k, v in under.items()})
+    check('saturated: the slot counts every check that a peer saw',
+          slot2['held'] == 1 and slot2['checks'] >= sum(map(len, under.values())), {**slot2, 'witnessed': {k: len(v) for k, v in under.items()}})
+    check('saturated: both fresh passes, nothing unissued in the window',
+          all(e.get('result') == 'pass' and e.get('stale') == 0 and e.get('unavailable') == 'none'
+              and e.get('up') == 1 for e in ev.values()), ev)
+    check('saturated: no check refused for a descriptor or port in the log',
+          not lines(r'health check not issued', log()[log_mark:]))
     # --- an outage of B, observed under the pressure --------------------------
-    if FUNDED:
-        check('precondition: B is silent (an unanswered SYN)', B.silence())
-        t_out = time.monotonic()
-        wait(lambda: lines(rf'backend {addr("B")} is DOWN'), 3, 'B DOWN under pressure', refresh_data)
-        took = round(1000 * (time.monotonic() - t_out))
-        a0 = len(A.probes)
-        run_for(1.0, refresh_data)
-        m3 = scrape_full(limit)
-        eb, ea = evidence_of(m3, 'B'), evidence_of(m3, 'A')
-        check('outage: B is DOWN by a fresh fail', eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('stale') == 0, eb)
-        check('outage: B DOWN within fall x interval + timeout + slack, a fresh fail',
-              took <= FALL * INTERVAL + TIMEOUT + 300 and eb.get('up') == 0 and eb.get('result') == 'fail'
-              and eb.get('stale') == 0, {'ms': took, 'B': eb})
-        check('outage: A is checked during it (peer witness)', len(A.probes) > a0, len(A.probes) - a0)
-        check('outage: A kept its checks during it (peer witness)', len(A.probes) - a0 >= 2, len(A.probes) - a0)
-        check('outage: A up, fresh', ea.get('up') == 1 and ea.get('stale') == 0, ea)
-        b0 = len(B.probes)
-        B.respond()
-        t_rec = time.monotonic()
-        wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP under pressure', refresh_data)
-        run_for(INTERVAL / 2500, refresh_data)
-        check(f'recovery: B is UP by {RISE} answered checks, no fewer (peer witness)', len(B.probes) - b0 >= RISE, len(B.probes) - b0)
-        check(f'recovery: B UP after {RISE} answered checks under the pressure (peer witness)',
-              len(B.probes) - b0 >= RISE and time.monotonic() - t_rec < 2, len(B.probes) - b0)
-        m4 = scrape_full(limit)
-        check('recovery: pressure still held', nfd() >= limit and holder.exhausted(), nfd())
-        c4 = control_of(m4)
-        inuse = c4['slots'].get('in_use')
-        check('reconcile: granted - returned == in use <= acquired; granted covers every peer-witnessed check',
-              c4.get('granted') is not None and c4['granted'] - c4['returned'] == inuse
-              and 0 <= inuse <= c4['slots'].get('acquired', -1)
-              and c4['granted'] >= len(A.probes) + len(B.probes), {**c4, 'witnessed': len(A.probes) + len(B.probes)})
+    check('precondition: B is silent (an unanswered SYN)', B.silence())
+    t_out = time.monotonic()
+    wait(lambda: lines(rf'backend {addr("B")} is DOWN'), 3, 'B DOWN under pressure', refresh_data)
+    took = round(1000 * (time.monotonic() - t_out))
+    a0 = len(A.probes)
+    run_for(1.0, refresh_data)
+    a1 = len(A.probes)
+    m3 = scrape_full(limit)
+    eb, ea = evidence_of(m3, 'B'), evidence_of(m3, 'A')
+    check('outage: B is DOWN by a fresh fail', eb.get('up') == 0 and eb.get('result') == 'fail' and eb.get('stale') == 0, eb)
+    check('outage: B DOWN within fall x round + timeout, and two ticks',
+          took <= DOWN_WITHIN, {'ms': took, 'bound': DOWN_WITHIN})
+    check('outage: A is checked during it (peer witness)', a1 > a0, a1 - a0)
+    check('outage: A kept its checks during it (peer witness)', a1 - a0 >= 2, a1 - a0)
+    check('outage: A up, fresh', ea.get('up') == 1 and ea.get('stale') == 0, ea)
+    b0 = len(B.probes)
+    B.respond()
+    t_rec = time.monotonic()
+    wait(lambda: lines(rf'backend {addr("B")} is UP'), 3, 'B UP under pressure', refresh_data)
+    run_for(INTERVAL / 2500, refresh_data)
+    check(f'recovery: B is UP by {RISE} answered checks, no fewer (peer witness)', len(B.probes) - b0 >= RISE, len(B.probes) - b0)
+    check(f'recovery: B UP after {RISE} answered checks under the pressure (peer witness)',
+          len(B.probes) - b0 >= RISE and time.monotonic() - t_rec < 2, len(B.probes) - b0)
+    check('recovery: pressure still held', nfd() >= limit, nfd())
     # --- release the pressure: data admission resumes, same process ----------
     pid = proc.pid
     for c, _ in clients:
@@ -684,27 +654,28 @@ def scenario_saturate():
     holder.give()
     wait(lambda: nfd() < limit - 4, IDLE / 1000 + 4, 'descriptors return after idle expiry')
     fresh = data_flow(200, b'after-release')
-    m5 = scrape()
     check('released: a new data flow gets its exact echo from the same process, without a restart',
           fresh is not None and proc.pid == pid and proc.poll() is None, nfd())
     if fresh:
         fresh.close()
-    run_for(.6)
+    run_for(.3)
+    slot4 = slot_of(scrape())
+    s1 = {k: len(p.sources) for k, p in peers.items()}
+    run_for(.8)
     m5 = scrape()
+    slot5 = slot_of(m5)
+    after = {k: p.sources[s1[k]:] for k, p in peers.items()}
+    check('released: the slot is still held, and checks use sockets of their own again',
+          slot5 == slot4 and slot5['held'] == 1 and slot5['checks'] > 0 and all(v and port not in v for v in after.values()), [slot4, slot5, after])
+    check('released (OS): zl4 still holds the same port, and never said that it lost it',
+          port in [p for p, _ in held_ports(1)] and slot_said() == said, slot_said())
     for k in 'AB':
         e = evidence_of(m5, k)
         check(f'released: {k} up with a fresh pass', e.get('up') == 1 and e.get('result') == 'pass'
               and e.get('stale') == 0, e)
     r5 = refused(m5, 'descriptors')
     check('released: zl4 counted the refused data flows as descriptor refusals', r5 is not None and r5 > (r0 or 0), [r0, r5])
-    if not FUNDED:
-        u5 = {k: evidence_of(m5, k)['unissued'].get('descriptor', 0) - u0[k] for k in 'AB'}
-        check('counterexample: the checks it could not issue were counted unknown (descriptor)',
-              all(v >= 4 for v in u5.values()), u5)
-    if FUNDED:
-        c5 = control_of(m5)
-        check('released: still 2 of 2 acquired, ledger balanced',
-              c5['slots'].get('acquired') == SLOTS and c5['granted'] - c5['returned'] == c5['slots'].get('in_use'), c5)
+    marks['ran_on_slot'] = slot5['checks']
     est.close()
 
 
@@ -714,48 +685,49 @@ def scenario_shortfall():
     a0, b0 = len(A.probes), len(B.probes)
     run_for(1.5)
     m = scrape()
-    ctl = control_of(m)
+    slot = slot_of(m)
     ev = {k: evidence_of(m, k) for k in 'AB'}
-    marks['short'] = {'control': ctl, 'evidence': ev}
-    check('short: no peer received a check while no slot could be acquired (peer witness)',
+    marks['short'] = {'slot': slot, 'evidence': ev}
+    check('short: no peer received a check while there was no port and no slot (peer witness)',
           len(A.probes) == a0 and len(B.probes) == b0, [len(A.probes) - a0, len(B.probes) - b0])
-    check('short: requested 2, acquired 0, unavailable for want of a source port',
-          ctl['slots'].get('requested') == SLOTS and ctl['slots'].get('acquired') == 0
-          and ctl.get('unavailable') == 'source_port' and ctl['refused'].get('source_port', 0) >= 1, ctl)
-    check('short (log): the cell holds 0 of 2 check slots, unavailable: no source port',
-          lines(r'control: cell ctl ipv4 holds 0 of 2 check slots.*no source port'))
+    check('short: the slot is not held, and no check ran on it', slot == {'held': 0, 'checks': 0}, slot)
+    check('short (log): said once, with the reason: no source port',
+          len(lines(r'no check slot for ipv4: no source port')) == 1 and not slot_said())
     check('short: no false evidence: no pass, no fail, no DOWN, stale with the reason',
           all(e.get('result') == 'none' and e.get('checks', {}).get('pass', 0) == 0
               and e.get('checks', {}).get('fail', 0) == 0 and e.get('up') == 1
               and e.get('unavailable') == 'source_port' and e.get('stale') == 1 for e in ev.values())
           and not lines(r' is DOWN'), ev)
-    # One port back: one slot, and both peers get turns through it.
+    check('short: the checks it could not issue were counted unknown (source port)',
+          all(e['unissued'].get('source_port', 0) >= 2 for e in ev.values()), {k: e['unissued'] for k, e in ev.items()})
+    # One port back: it is the slot's, and both peers get turns on it.
     given = HOLD.give(1)
-    wait(lambda: lines(r'control: cell ctl ipv4 holds 1 of 2 check slots'), 2, 'one slot acquired')
+    wait(slot_said, 2, 'the slot is acquired')
     a1, b1 = len(A.probes), len(B.probes)
     run_for(1.5)
     m = scrape()
-    ctl = control_of(m)
-    check('partial: one slot acquired, the other still unavailable',
-          ctl['slots'].get('acquired') == 1 and ctl.get('unavailable') == 'source_port', ctl)
-    check('partial: each peer is checked through the one slot (peer witness)', len(A.probes) > a1 and len(B.probes) > b1,
-          [len(A.probes) - a1, len(B.probes) - b1])
-    check('partial: both peers received checks through the one slot (peer witness)',
-          len(A.probes) - a1 >= 3 and len(B.probes) - b1 >= 3, [len(A.probes) - a1, len(B.probes) - b1])
+    slot = slot_of(m)
+    new = [A.sources[a1:], B.sources[b1:]]
+    check('partial: the slot is held, on the port that came back', slot['held'] == 1 and slot_said() == given, [slot, slot_said(), given])
+    check('partial: each peer is checked through the one slot (peer witness)', all(new), [len(x) for x in new])
+    check('partial: both peers received checks through the one slot (peer witness)', all(len(x) >= 3 for x in new), [len(x) for x in new])
+    check('partial: every check came from the slot\'s port (peer witness)', set(new[0] + new[1]) == set(given), [given, new])
+    check('partial: the slot counts every check that a peer saw', slot['checks'] >= len(new[0]) + len(new[1]), slot)
     held = held_ports(1)
     check('partial (OS): zl4 holds the returned port itself', [p for p, _ in held] == given, {'given': given, 'zl4': held})
     HOLD.give()
-    wait(lambda: lines(r'control: cell ctl ipv4 holds 2 of 2 check slots'), 2, 'both slots acquired')
     run_for(.6)
+    slot, a2, b2 = slot_of(scrape()), len(A.probes), len(B.probes)
+    run_for(.8)
     m = scrape()
-    ctl = control_of(m)
-    check('restored: 2 of 2 acquired, nothing unavailable, ledger balanced',
-          ctl['slots'].get('acquired') == SLOTS and ctl.get('unavailable') == 'none'
-          and ctl['granted'] - ctl['returned'] == ctl['slots'].get('in_use'), ctl)
+    new = A.sources[a2:] + B.sources[b2:]
+    check('restored: the slot is still held, and checks use sockets of their own again',
+          slot_of(m) == slot and slot['held'] == 1 and new and not set(new) & set(given), [slot, new])
     for k in 'AB':
         e = evidence_of(m, k)
         check(f'restored: {k} up with a fresh pass', e.get('up') == 1 and e.get('result') == 'pass'
               and e.get('stale') == 0, e)
+    marks['ran_on_slot'] = slot['checks']
 
 
 HOLD = None
@@ -776,12 +748,7 @@ def main():
         with log_path.open('w') as out:
             proc = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out)
         try:
-            if SCENARIO == 'shortfall' and FUNDED:
-                scenario_shortfall()
-            elif SCENARIO == 'saturate':
-                scenario_saturate()
-            else:
-                check('shortfall needs a funded cell', False)
+            {'shortfall': scenario_shortfall, 'saturate': scenario_saturate}[SCENARIO]()
         except Exception as e:  # a failed wait or a missing series fails the row
             check('scenario ran to completion', False, repr(e))
         finally:
@@ -797,22 +764,19 @@ def main():
             stop_ms = round(1000 * (time.monotonic() - t_stop))
             text = log()
     if os.environ.get('RUN_DIR'):
-        Path(os.environ['RUN_DIR'], f'{SCENARIO}-{ORDER}-{RANGE}-{MODE}.zl4.log').write_text(text)
+        Path(os.environ['RUN_DIR'], f'{SCENARIO}-{ORDER}-{RANGE}.zl4.log').write_text(text)
     check('proxy exited 0 on SIGTERM', exit_code == 0, exit_code)
-    if FUNDED and exit_code == 0:
-        tail = text[stop_mark:]
-        led = re.findall(r'control: cell ctl ipv4 returned (\d+) of (\d+) check slots at stop; granted=(\d+) returned=(\d+)', tail)
-        check('stop: every slot returned and closed, granted == returned', len(led) == 1
-              and led[0][0] == led[0][1] and led[0][2] == led[0][3], led)
+    closed = re.findall(r'the check slot for ipv4 is closed; (\d+) checks ran on it', text[stop_mark:])
+    check('stop: the slot is closed once, with the count of its checks', closed == [str(marks.get('ran_on_slot'))], [closed, marks.get('ran_on_slot')])
     check('stop: within 2 s', stop_ms <= 2000, stop_ms)
-    row = dict(scenario=SCENARIO, order=ORDER, range=RANGE, mode=MODE, ports=[LO, HI],
+    row = dict(scenario=SCENARIO, order=ORDER, range=RANGE, ports=[LO, HI],
                kernel=os.uname().release, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                sha256=hashlib.sha256(EXE.read_bytes()).hexdigest(),
                driver=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                version_line=text.splitlines()[0] if text else '',
                ok=all(c['ok'] for c in checks), failed=[c['check'] for c in checks if not c['ok']],
                checks=checks, marks=marks, probes={k: len(p.probes) for k, p in peers.items()},
-               control=[s for s in text.splitlines() if 'control:' in s or 'min_checks' in s],
+               control=[s for s in text.splitlines() if 'check slot' in s],
                transitions=[s for s in text.splitlines() if re.search(r' is (UP|DOWN)|not issued|stale|fresh again|error|refused', s)])
     print(json.dumps(row, default=repr))
     sys.exit(0 if row['ok'] else 1)

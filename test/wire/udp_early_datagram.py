@@ -32,7 +32,10 @@ Run it through udp_early_datagram.sh: a fresh network namespace with only
   empty_first  as submitted, the first of three empty: it ends a receive
   many         as submitted, a hundred of them: more than one receive takes
   dry          as submitted, with every relay buffer held, so that the flow's
-               receive finds none and sees no datagram before the request
+               receive finds none and sees no datagram before the request. A
+               TCP relay whose client does not read holds all but one, and the
+               request takes that. `--fault undry` leaves out the relay, and
+               the case must fail
   bound        where a search for a port took long, the next flow binds the
                port behind the one it found before it connects (#171). strace,
                under which every search takes long, holds the worker between
@@ -63,7 +66,7 @@ import time
 
 CASES = ('stranger', 'connected', 'submitted', 'empty_first', 'many', 'dry', 'bound', 'at_once')
 H = '127.0.0.1'
-VIP, STATS, BACK, HOLD_CLIENT = (H, 2801), (H, 2802), (H, 2803), (H, 2901)
+VIP, STATS, BACK, HOLD_VIP, HOLD_BACK = (H, 2801), (H, 2802), (H, 2803), (H, 2804), (H, 2805)
 STRAYS = dict(connected=[b'stray0', b'', b'stray2'], submitted=[b'stray0', b'', b'stray2'],
               empty_first=[b'', b'stray1', b'stray2'], many=[b'stray%d' % i for i in range(100)],
               dry=[b'stray0', b'stray1', b'stray2'])
@@ -142,10 +145,10 @@ def drain(s, wait):
     return out
 
 
-def new_sockets(known=()):
+def new_sockets():
     """Local ports of sockets connected to the backend."""
     rows = [ln.split() for ln in Path('/proc/net/udp').read_text().splitlines()[1:]]
-    return [p for p in (int(f[1].split(':')[1], 16) for f in rows if int(f[2].split(':')[1], 16) == BACK[1]) if p not in known]
+    return [p for p in (int(f[1].split(':')[1], 16) for f in rows if int(f[2].split(':')[1], 16) == BACK[1])]
 
 
 def flood(conn, lo, hi):
@@ -210,31 +213,37 @@ def child(fn, *a):
     return here
 
 
+def hold_buffers(row):
+    """A TCP relay whose client does not read, once it holds all of zl4's 64
+    relay buffers but one."""
+    with socket.create_server(HOLD_BACK) as srv:
+        srv.settimeout(5)
+        client = socket.socket()
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        client.settimeout(5)
+        client.connect(HOLD_VIP)
+        far, _ = srv.accept()
+    far.settimeout(5)
+    end = now() + 40
+    # Each 2,048 bytes take a buffer once the sockets on the way are full. The
+    # last few one by one: a stream may be read in other pieces than it was sent.
+    while (have := scrape()['bufs_held']) != 63:
+        require(have < 63 and now() < end, f'63 of 64 buffers are held: {have}')
+        far.sendall(b'h' * 2048 * (max(1, 60 - have) if have < 60 else 1))
+        time.sleep(3.2 * HELD_MS / 1e3)
+    row['buffers_held'] = have
+    return client, far
+
+
 def held_case(a, row, check, pid_text):
     """One flow, its worker held in one system call while the backend sends
     datagrams nobody asked for to the port it just took."""
     back, c = udp(BACK[1]), udp(2900)
-    held = []
-    if a.case == 'dry':
-        # Replies to another flow, stuck behind the shaped path, hold every
-        # relay buffer but one: the new flow's request takes that.
-        other = udp(HOLD_CLIENT[1])
-        other.sendto(b'open', VIP)
-        back.settimeout(5)
-        d, up = back.recvfrom(99)
-        require(d == b'open', 'the holding flow opens')
-        held = [up[1]]
-        end = now() + 40
-        while (have := scrape()['bufs_held']) != 63:
-            require(have < 63 and now() < end, f'63 of 64 buffers are held: {have}')
-            for _ in range(63 - have):
-                back.sendto(b'h' * 1000, up)
-            time.sleep(3.2 * HELD_MS / 1e3)
-        row['buffers_held'] = have
+    keep = hold_buffers(row) if a.case == 'dry' and a.fault != 'undry' else ()
     before = scrape() if a.case == 'dry' else None
     c.sendto(b'request', VIP)
     end = now() + 5
-    while not (ports := new_sockets(held)):
+    while not (ports := new_sockets()):
         require(now() < end, 'the flow takes a port')
     require(not select.select([back], [], [], 0)[0], 'no request has left when the strays are sent')
     for d in STRAYS[a.case]:
@@ -242,19 +251,18 @@ def held_case(a, row, check, pid_text):
     sent = now()
     require(not select.select([back], [], [], 0)[0], 'no request has left once the strays are sent')
     row.update(strays_sent=len(STRAYS[a.case]))
-    slow = a.case == 'dry'  # a buffer comes back about once a second
-    back.settimeout(15 if slow else 5)
+    back.settimeout(5)
     d, up = back.recvfrom(99)
     row['request_after_strays_ms'] = round((now() - sent) * 1e3, 1)
     require(d == b'request' and up[1] == ports[0], f'the request comes from the port the strays were sent to: {d!r} {up}')
     back.sendto(b'reply', up)
-    got = drain(c, 10 if slow else 1.5)
+    got = drain(c, 1.5)
     again = []
     if got != ['reply']:  # the flow was given up: a UDP client asks once more
         c.sendto(b'again', VIP)
         d, up2 = back.recvfrom(99)
         back.sendto(b'reply2', up2)
-        again = drain(c, 15 if slow else 3)
+        again = drain(c, 3)
     m = settled(20)
     acc = account(m)
     row.update(client_got=got, client_got_again=again, ledger=acc)
@@ -266,6 +274,9 @@ def held_case(a, row, check, pid_text):
     check('every rejection is in udp_dropped', m['udp_dropped'] == sum(acc['rejected'].values()), dropped=m['udp_dropped'])
     if before is not None:
         check('the buffers were all held: a receive found none', m['buf_exhausted'] > before['buf_exhausted'])
+        check('the relay kept what it held, and nothing else did', m['bufs_held'] == 63, held=m['bufs_held'])
+    for s in keep:
+        s.close()
 
 
 def unconnected(port):
@@ -420,10 +431,10 @@ buffer_size 2048
 max_conns 40000
 tick 10ms
 drain_timeout 500ms
-{reuse}listen udp {'0.0.0.0' if a.case == 'dry' else H}:{VIP[1]} {{ idle_timeout {idle}
- {'sndbuf 1' if a.case == 'dry' else ''}
+{reuse}listen udp {H}:{VIP[1]} {{ idle_timeout {idle}
  server {BACK[0]}:{BACK[1]} }}
-''' + ''.join(f'listen udp {v[0]}:{v[1]} {{ idle_timeout 0\n server [{b[0]}]:{b[1]} }}\n' for v, b, _ in BOUND[1:] if a.case == 'bound'))
+''' + ''.join(f'listen udp {v[0]}:{v[1]} {{ idle_timeout 0\n server [{b[0]}]:{b[1]} }}\n' for v, b, _ in BOUND[1:] if a.case == 'bound')
+            + (f'listen tcp {H}:{HOLD_VIP[1]} {{ idle_timeout 0\n sndbuf 4096\n server {H}:{HOLD_BACK[1]} }}\n' if a.case == 'dry' else ''))
         wrap = ()
         if strace:
             wrap = ('strace', '-f', '-qq', '-o', '/dev/null', '-e', f'trace={strace[0]}',
@@ -461,6 +472,7 @@ def main():
     ap.add_argument('--case', choices=CASES)
     ap.add_argument('--label', default='')
     ap.add_argument('--secs', type=float, default=15, help='at_once only')
+    ap.add_argument('--fault', choices=('undry',), help='dry only')
     ap.add_argument('--list', action='store_true')
     a = ap.parse_args()
     if a.list:

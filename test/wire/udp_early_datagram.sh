@@ -5,12 +5,12 @@
 #   udp_early_datagram.sh ZL4 NEW_OUT_DIR [LABEL] [CASE ...]
 #
 # Run in a trusted, disposable Linux guest as a non-root user with
-# passwordless sudo; needs strace and tc. Each case gets a fresh network
-# namespace under a watchdog. What is written there is the namespace's own:
-# twenty automatic ports (`stranger`) or a slow path to one client (`dry`). Every
-# case takes the guest's timing lock exclusively; ZL4_TIMING_LOCK=none when
-# the caller holds it. Rows go to <dir>/rows.jsonl, each judged by wire_verdict.py. Exit 1
-# unless every row passes.
+# passwordless sudo; needs strace. Each case gets a fresh network namespace
+# under a watchdog. What is written there is the namespace's own: twenty
+# automatic ports (`stranger`). Every case takes the guest's timing lock
+# exclusively; ZL4_TIMING_LOCK=none when the caller holds it. FAULT=undry plants
+# the fault of `dry`. Rows go to <dir>/rows.jsonl, each judged by
+# wire_verdict.py. Exit 1 unless every row passes.
 set -euo pipefail
 bin=$(realpath "$1")
 out=$2
@@ -23,7 +23,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 wire_shape=(--fields 'kernel machine nproc boot_id netns sha driver_sha version held_at buffers_held strays_sent backends
     request_after_strays_ms client_got client_got_again ledger asked requests_at_backend replies strays_at_client
     sessions flows unanswered refused listener_drops log tries'
-  --details 'got again rejected ledger dropped strays other replies opened wrong unanswered exit')
+  --details 'got again rejected ledger dropped held strays other replies opened wrong unanswered exit')
 driver="$here/udp_early_datagram.py"
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 mkdir "$out"
@@ -42,15 +42,10 @@ for c in "${cases[@]}"; do
       ip link set lo up
       case $4 in
         stranger) sysctl -q -w net.ipv4.ip_local_port_range="40000 40019" ;;
-        dry)
-          bash "$(dirname "$0")/lo_steer.sh"
-          tc qdisc add dev lo root handle 1: prio
-          tc qdisc add dev lo parent 1:3 handle 30: tbf rate 8kbit burst 1600 limit 4000000
-          tc filter add dev lo protocol ip parent 1: prio 1 u32 match ip protocol 17 0xff match ip dport 2901 0xffff flowid 1:3 ;;
       esac
       exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
         python3 -IuB "$0" "$@"
-    ' "$driver" --bin "$bin" --case "$c" --label "$label" > "$raw" 2>> "$out/stderr.log" || rc=$?
+    ' "$driver" --bin "$bin" --case "$c" --label "$label" ${FAULT:+--fault "$FAULT"} > "$raw" 2>> "$out/stderr.log" || rc=$?
   wire_judge "$out/rows.jsonl" "$out/raw-$c.out" "$c" "$label" "$rc" "$raw" || fail=1
 done
 wire_rows "$out/rows.jsonl" ${#cases[@]} || fail=1

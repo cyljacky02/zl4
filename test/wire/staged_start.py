@@ -52,12 +52,12 @@ Contract (#178, one activation decision):
   never `workers running`, no tag reaches either backend, no client is
   answered, every listener it bound is closed before it exits, the port is
   free afterwards.
-- fixed_partial_spawn / fixed_partial_init: a plan with an enforced cell
-  (per-worker budgets) needs every configured worker; worker 1's thread
-  refused, or its `init` failing, refuses the start with the reject
-  contract above. fixed_full is the positive control: the same plan with
-  every worker serves 2/2; partial_spawn stays the control without a fixed
-  entitlement.
+- fixed_partial_spawn: a plan with `reuseport_steer cpu` gives each worker a
+  fixed slot, so it needs every configured worker; worker 1's thread refused
+  refuses the start with the reject contract above. Its `init` failing is
+  steer_worker_init_failed. fixed_full is the positive control: the same plan
+  with every worker serves 2/2; partial_spawn stays the control of a plan that
+  needs no worker in particular.
 - receipt: with health and stats configured, exactly one `serving:` line,
   naming the workers serving against the configured, the health checks,
   the stats endpoint, the stop signals and the kernel's ingress while
@@ -588,10 +588,6 @@ STEER_HEAD = 'workers 2\naffinity on\nreuseport_steer cpu\n'
 HOLD_SPAWN = f'inject=clone:delay_enter={int(HOLD * 1e6)}:when=2'
 # Held as long, then refused: worker 1's thread is never created.
 HOLD_REFUSE_SPAWN = f'inject=clone:delay_enter={int(HOLD * 1e6)}:error=EAGAIN:when=2'
-# A plan that depends on fixed capacity: an enforced UDP cell whose budgets
-# bind on each worker (#182), the TCP listener in the implicit cell.
-FIXED_HEAD = VALID_HEAD + 'cell fixed {\n  guarantee enforced\n  overload shed\n  max_buffers 128\n  max_pending 64\n}\n'
-FIXED = [CANDIDATE[0], CANDIDATE[1] + ('cell fixed',)]
 
 
 def selfexec(*args):
@@ -623,17 +619,14 @@ REJECT = {
                              selfexec('--seccomp-exec', 'setsockopt', str(EPERM),
                                       f'1={SOL_SOCKET}', f'2={SO_ATTACH_REUSEPORT_CBPF}'),
                              ['SO_ATTACH_REUSEPORT_CBPF'], None),
-    # Worker 1 fails `init` after binding: `reuseport_steer cpu` needs every
-    # worker that bound a socket, so this partial start is refused.
-    'steer_worker_init_failed': (STEER_HEAD, [HOLD_SPAWN], [], ['every worker'], starve_descriptors),
-    # #178: a plan with an enforced cell needs every configured worker.
-    'fixed_partial_spawn': (FIXED_HEAD, [HOLD_REFUSE_SPAWN], [], ['every worker'], None),
-    'fixed_partial_init': (FIXED_HEAD, [HOLD_SPAWN], [], ['every worker'], starve_descriptors),
+    # #178: a plan that steers needs every configured worker. Worker 1 fails
+    # `init` after binding, or gets no thread at all.
+    'steer_worker_init_failed': (STEER_HEAD, [HOLD_SPAWN], [], ['every worker it configured'], starve_descriptors),
+    'fixed_partial_spawn': (STEER_HEAD, [HOLD_REFUSE_SPAWN], [], ['every worker it configured'], None),
 }
-LISTENERS = {'fixed_partial_spawn': FIXED, 'fixed_partial_init': FIXED}
 # Rings a refused two-worker start makes: one where worker 1 got no thread or
 # failed `init`. Both workers' sockets, TCP and UDP each, are always bound.
-RINGS = {'steer_worker_init_failed': 1, 'fixed_partial_spawn': 1, 'fixed_partial_init': 1}
+RINGS = {'steer_worker_init_failed': 1, 'fixed_partial_spawn': 1}
 
 
 def identity(exe, driver):
@@ -658,7 +651,7 @@ def reject_once(exe, root, name, tag_prefix, a, b):
     tagger = Tagger(tag_prefix, P)
     tagger.start()
     time.sleep(0.1)  # clients already trying before the proxy exists
-    px = Proxy(exe, root, conf(head, LISTENERS.get(name, CANDIDATE)), tag_prefix)
+    px = Proxy(exe, root, conf(head, CANDIDATE), tag_prefix)
     px.launch(inject, wrap)
     fault = during(px) if during else {}
     rc = px.wait_exit(HOLD + 6)
@@ -947,7 +940,7 @@ def run_signal_staging(exe, root):
 def run_fixed_full(exe, root):
     """Positive control: the fixed-capacity plan with every worker serves."""
     a, b = TcpBackend('A', A), UdpBackend('B', B)
-    obs, _ = serve_staged(exe, root, 'fixed', FIXED_HEAD, [HOLD_SPAWN], a, b, FIXED)
+    obs, _ = serve_staged(exe, root, 'fixed', STEER_HEAD, [HOLD_SPAWN], a, b)
     checks = dict(
         held_window=obs['serving_after'] is not None and obs['serving_after'] >= HOLD,
         serving_line_full=obs['serving_line'] == '2/2 workers running',

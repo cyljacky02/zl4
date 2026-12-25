@@ -49,7 +49,7 @@ if [ -n "$fault" ]; then
 fi
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
-  wire_cases "$driver" 13 || exit 2
+  wire_cases "$driver" 12 || exit 2
 fi
 [ ${#cases[@]} -gt 0 ] || { echo "no cases" >&2; exit 2; }
 fail=0 raw=$out/raw.now

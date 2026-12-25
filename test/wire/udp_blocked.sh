@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Process / Wire cases of udp_blocked.py (#186, #190), each in a fresh network
+# Process / Wire cases of udp_blocked.py (#167, #186, #190), each in a fresh network
 # namespace. Trusted disposable Linux guest only; needs passwordless sudo for
 # `unshare -n`, plus ip and tc.
 #
@@ -16,10 +16,10 @@ here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--fields 'at_term blocked boot dir driver_sha256 exact_ids exit expired fault final kernel nonblocking
-    qdisc qdisc_at_exit received sha256 stop_ms uid unsettled')
+wire_shape=(--fields 'at_term blocked boot dir driver_sha256 exact_ids exit expired fault final kernel others
+    path_blocked qdisc qdisc_at_exit received retired settled_ms sha256 stop_ms uid wrong:empty')
 cases=("$@")
-[ $# -gt 0 ] || wire_cases "$here/udp_blocked.py" 5 || exit 2
+[ $# -gt 0 ] || wire_cases "$here/udp_blocked.py" 6 || exit 2
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()
