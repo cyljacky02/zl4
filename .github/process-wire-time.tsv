@@ -125,7 +125,7 @@ health_turns	setup	precondition: greeting sent after the deadline, proxy still p
 control_capacity	time	saturated: each peer accepted at least 6 checks in 2 s (peer witness)
 control_capacity	time	saturated: no peer waited more than two intervals for a check (peer witness)
 control_capacity	time	outage: A kept its checks during it (peer witness)
-control_capacity	time	outage: B DOWN within fall x interval + timeout + slack, a fresh fail
+control_capacity	time	outage: B DOWN within fall x round + timeout, and two ticks
 control_capacity	time	recovery: B UP after 2 answered checks under the pressure (peer witness)
 control_capacity	time	partial: both peers received checks through the one slot (peer witness)
 control_capacity	time	stop: within 2 s
@@ -134,9 +134,15 @@ control_capacity	setup	recovery: pressure still held
 control_capacity	setup	precondition: B is silent (an unanswered SYN)
 control_capacity	setup	precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held
 control_capacity	setup	precondition: every automatic TCP port held before the start
-control_ownership	time	62101 at least 7, no gap over 240ms
-control_ownership	time	62102 at least 7, no gap over 240ms
-control_ownership	time	62103 at least 7, no gap over 240ms
+control_ownership	time	62101 has its turn within 800 ms
+control_ownership	time	62102 has its turn within 800 ms
+control_ownership	time	62103 has its turn within 800 ms
+control_ownership	time	62104 has its turn within 800 ms
+control_ownership	time	62101 has its turn within 1150 ms
+control_ownership	time	62102 has its turn within 1150 ms
+control_ownership	time	62103 has its turn within 1150 ms
+control_ownership	time	62104 has its turn within 1150 ms
+control_ownership	time	62106 has its turn within 160 ms
 control_ownership	time	queued scrape answered within 1 s of release
 control_retirement	time	failstop.within_bound
 control_retirement	gave up	setup overran the phase by * s

@@ -318,7 +318,7 @@ SUITES = {
         control contended''', minutes=15),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry bound at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
-    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait cell stop'),
+    'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait limit stop'),
     'relay_end': runner('relay_end.sh', '''abort_held-down abort_held-up abort_unread-down abort_unread-up abort_empty-down
         abort_empty-up abort_reader-down abort_reader-up drain_held-down drain_held-up
         half_close_off-down half_close_off-up half_close_race-down half_close_race-up
@@ -328,7 +328,7 @@ SUITES = {
         idle_held-down idle_held-up drain_empty idle_empty half_close_off_empty''', minutes=8),
     'udp_local_refusals': appended('udp_local_refusals.sh', [('udp_local_refusals', ['@BIN@', ROWS])]),
     'udp_accounting': appended('udp_accounting.sh', [(c, ['@BIN@', ROWS, c]) for c in (
-        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'kernel', 'unknown')], readings=True),
+        'cohort', 'fail_up', 'fail_down', 'unreachable', 'local_connect', 'delayed', 'ring_full', 'kernel', 'unknown')], readings=True),
     'udp_retiring': appended('udp_retiring.sh', [('all', ['@BIN@', ROWS])], rows='in_hand idle',
                              lists='udp_retiring.py'),
     'udp_reply_identity': Suite('udp_reply_identity.sh', 'udp_reply_identity', [

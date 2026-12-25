@@ -541,7 +541,7 @@ policy_update|health_delay|health_delay.s1_up_again|
 together|together|health.outage_seen|
 together|together|isolation.dropped_for_want_of_room|
 health_turns|*|age: every responsive backend's last-result age matches its peer's last probe (+-60 ms)|
-control_capacity|saturate-AB-small-funded|saturated: both fresh passes, nothing unissued in the window|
+control_capacity|saturate-AB-small|saturated: both fresh passes, nothing unissued in the window|
 credit|strand-reuse|strand.pool_was_full|
 negative_policy_faults|vip_spoof|for_the_planted_reason|
 plan_wire|deadline|deadline_window|no_earlier_than_its_deadline
@@ -563,12 +563,12 @@ health_evidence|sendres-AB|stale: the log says A went stale once, just past the 
 health_turns|*|turns: every responsive backend past position 256 probed at least twice|turns: every responsive backend is probed, the quiet listener's too (peer witness)
 health_turns|*|metrics: the busy listener reports its longest turn wait, within the bound|metrics: both listeners report their longest turn wait
 health_turns|*|rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)|rotation: every backend is probed during scarcity (its own witness)
-control_capacity|saturate-AB-small-funded|saturated: each peer accepted at least 6 checks in 2 s (peer witness)|saturated: each peer is checked (peer witness)
-control_capacity|saturate-AB-small-funded|outage: A kept its checks during it (peer witness)|outage: A is checked during it (peer witness)
-control_capacity|saturate-AB-small-funded|outage: B DOWN within fall x interval + timeout + slack, a fresh fail|outage: B is DOWN by a fresh fail
-control_capacity|saturate-AB-small-funded|recovery: B UP after 2 answered checks under the pressure (peer witness)|recovery: B is UP by 2 answered checks, no fewer (peer witness)
-control_capacity|shortfall-AB-small-funded|partial: both peers received checks through the one slot (peer witness)|partial: each peer is checked through the one slot (peer witness)
-control_ownership|mixed-FU|62101 at least 7, no gap over 240ms|each funded peer is checked under the pressure
+control_capacity|saturate-AB-small|saturated: each peer accepted at least 6 checks in 2 s (peer witness)|saturated: each peer is checked (peer witness)
+control_capacity|saturate-AB-small|outage: A kept its checks during it (peer witness)|outage: A is checked during it (peer witness)
+control_capacity|saturate-AB-small|outage: B DOWN within fall x round + timeout, and two ticks|outage: B is DOWN by a fresh fail
+control_capacity|saturate-AB-small|recovery: B UP after 2 answered checks under the pressure (peer witness)|recovery: B is UP by 2 answered checks, no fewer (peer witness)
+control_capacity|shortfall-AB-small|partial: both peers received checks through the one slot (peer witness)|partial: each peer is checked through the one slot (peer witness)
+control_ownership|mixed-AB|62101 has its turn within 800 ms|every backend that answers is checked under the pressure
 control_ownership|stats-emfile|queued scrape answered within 1 s of release|queued scrape answered
 udp_admission_pressure|held_actual|the first new flow opens within the bound once ports return|a new flow opens once ports return
 udp_admission_pressure|held_actual|the returned ports are used, and used again|every flow opened on a returned port reached the backend
