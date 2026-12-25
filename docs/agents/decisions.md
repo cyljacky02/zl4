@@ -262,3 +262,12 @@ already supports.
   Past verdicts and Issue 77's decisions stand.
 - **Reopen when** 7.3 leaves backports, a fault of 7.3 hits zl4, or a
   measurement on the owner's hardware contradicts it.
+- **Amended the same day: the version is 7.3.11.** Debian's own build of it
+  from sid, those four kernel packages alone, on an otherwise unchanged Debian
+  13; the 7.3.8 of backports stays installed to fall back on. Between them lie
+  fixes that matter here for stability: a ring freed too early at its end
+  (7.3.9), `XDP_PASS` on `ice` and AF_XDP on virtio (7.3.10), AF_XDP zero-copy
+  (7.3.11). Not sid as a source: it will move to another major version. Once
+  backports has 7.3.11 or later, that is used. No kernel of our own for now:
+  only a profile-guided build could make it faster, and that is unmeasured
+  for zl4.
