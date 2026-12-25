@@ -72,8 +72,10 @@ const BIND_TRIES = 4;
 /// stats thread reads `held` and `checks`.
 pub const Slot = struct {
     family: Family,
-    /// Some checked backend has a check address of this family.
+    /// Some checked backend has a check address of this family. Not written
+    /// once the threads run: the stats thread reads it.
     wanted: bool = false,
+    cfg: *const config.Config,
     fd: sys.fd_t = -1,
     port: u16 = 0,
     busy: bool = false,
@@ -90,7 +92,7 @@ pub const Slot = struct {
         if (!self.wanted or self.fd >= 0 or now < self.next_try_ms) return;
         self.next_try_ms = now + RETRY_MS;
         const name = @tagName(self.family);
-        switch (acquireOne(self.family)) {
+        switch (acquireOne(self.family, self.cfg)) {
             .held => |h| {
                 self.fd = h.fd;
                 self.port = h.port;
@@ -114,12 +116,19 @@ pub const Slot = struct {
         return self.fd;
     }
 
-    /// Ends the slot's check and keeps its socket for the next. A socket
-    /// that cannot be returned to its unconnected state is closed and asked
-    /// for again.
-    pub fn give(self: *Slot) void {
+    /// Ends the slot's check of `target` and keeps its socket for the next. A
+    /// socket that cannot be returned to its unconnected state is closed and
+    /// asked for again. So is one that was connected over a named interface
+    /// (`fe80::1%eth0`): a disconnect leaves it on that interface, and only
+    /// CAP_NET_RAW takes it off.
+    pub fn give(self: *Slot, target: sys.Addr) void {
         std.debug.assert(self.busy);
         self.busy = false;
+        if (target.scope != 0) {
+            self.drop();
+            self.next_try_ms = 0;
+            return self.acquire();
+        }
         if (disconnect(self.fd)) return;
         sys.warn("health checks: the check slot for {s} on port {d} could not be reset to unconnected; closed, and asked for again", .{ @tagName(self.family), self.port });
         self.drop();
@@ -137,7 +146,7 @@ pub const Slots = [2]Slot;
 
 /// The slots that the configured checks want; none is held yet.
 pub fn wantedBy(cfg: *const config.Config) Slots {
-    var slots = Slots{ .{ .family = .ipv4 }, .{ .family = .ipv6 } };
+    var slots = Slots{ .{ .family = .ipv4, .cfg = cfg }, .{ .family = .ipv6, .cfg = cfg } };
     for (cfg.listeners) |*l| {
         if (!l.health.enabled) continue;
         for (l.servers) |srv| slots[@backingInt(Family.of(srv.check_addr))].wanted = true;
@@ -160,7 +169,6 @@ pub fn count(slots: *const Slots) u32 {
 /// Closes every held slot; no check is on one any more.
 pub fn close(slots: *Slots) void {
     for (slots) |*s| {
-        s.wanted = false;
         if (s.fd < 0) continue;
         std.debug.assert(!s.busy);
         s.drop();
@@ -189,8 +197,10 @@ const Acquired = union(enum) {
 /// One slot: bind(0) finds a free automatic port, then a second socket binds
 /// that port by number, which is what keeps it through every disconnect
 /// (the kernel releases a port bound as 0 when its connection ends). Another
-/// socket may take the port between the two; then the next is asked for.
-fn acquireOne(family: Family) Acquired {
+/// socket may take the port between the two; then the next is asked for, and
+/// for one that the configuration names: the slot would keep a local backend
+/// from its port for the whole run, and a check of it would connect to itself.
+fn acquireOne(family: Family, cfg: *const config.Config) Acquired {
     var tries: usize = 0;
     while (tries < BIND_TRIES) : (tries += 1) {
         const probe = open(family) catch |why| return .{ .refused = reason(why) };
@@ -199,6 +209,7 @@ fn acquireOne(family: Family) Acquired {
             return .{ .refused = reason(why) };
         };
         sys.closeFd(probe);
+        if (named(cfg, port)) continue;
         const fd = open(family) catch |why| return .{ .refused = reason(why) };
         if (bindPort(fd, family, port)) |_| {
             return .{ .held = .{ .fd = fd, .port = port } };
@@ -208,6 +219,14 @@ fn acquireOne(family: Family) Acquired {
         }
     }
     return .{ .refused = .source_port };
+}
+
+/// Whether some server, or its check, is on `port`, at whatever address.
+fn named(cfg: *const config.Config, port: u16) bool {
+    for (cfg.listeners) |*l| {
+        for (l.servers) |srv| if (srv.addr.port == port or srv.check_addr.port == port) return true;
+    }
+    return false;
 }
 
 fn open(family: Family) Refusal!sys.fd_t {
@@ -258,6 +277,28 @@ fn disconnect(fd: sys.fd_t) bool {
     return sys.sockError(fd) != null;
 }
 
+// A slot keeps its port for the whole run. Were it a local backend's, that
+// backend could not start again, and a check from the port to itself connects
+// to itself and passes.
+test "a check slot never holds a port that a server or its check names" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const testing = std.testing;
+    var cfg = try config.parse(testing.allocator, "listen udp 127.0.0.1:53 { health on server 127.0.0.1:1 }\nlisten tcp 127.0.0.1:80 { server 127.0.0.1:2 }");
+    defer cfg.deinit();
+    for ([_]u8{ 0, 1 }) |other| {
+        // The port the kernel would give next is not known, so the server's is
+        // made to be what was learnt: `free` sees it taken by name.
+        const learnt: u16 = 40_000;
+        cfg.listeners[other].servers[0].addr.port = learnt;
+        try testing.expect(named(&cfg, learnt));
+        cfg.listeners[other].servers[0].addr.port = 1;
+        cfg.listeners[other].servers[0].check_addr.port = learnt;
+        try testing.expect(named(&cfg, learnt));
+        cfg.listeners[other].servers[0].check_addr.port = 1;
+        try testing.expect(!named(&cfg, learnt));
+    }
+}
+
 test "a check slot is held for each checked family, on a port that nothing else can bind, through every check until it is closed" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     const testing = std.testing;
@@ -276,7 +317,7 @@ test "a check slot is held for each checked family, on a port that nothing else 
         const fd = s.take().?;
         try testing.expectEqual(@as(?sys.fd_t, null), s.take());
         _ = sys.connectStream(fd, try sys.Addr.parse("127.0.0.1:1")) catch {};
-        s.give();
+        s.give(.{});
         try testing.expectEqual(@as(u64, n), s.checks.load(.monotonic));
         try testing.expectEqual(port, (try sys.localAddr(s.fd)).port);
         for ([_]i32{ 0, 1 }) |shared| {

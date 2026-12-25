@@ -1222,7 +1222,8 @@ time for each address family in the worst case. Due checks go oldest first, so
 while one waits every other goes at most once, and a backend's turns are at most
 
 ```
-round = its health_interval + the health_timeout of every other checked backend of the family
+round = the longer of its health_interval and health_timeout
+        + the health_timeout of every other checked backend of the family
 ```
 
 apart, plus the checker's 50 ms tick for each. An outage is DOWN within
@@ -2013,7 +2014,7 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_udp_source_ports{listener}` / `zl4_udp_source_ports_max{listener}` | Only for a listener with `max_source_ports`: the source ports it has now over all workers, for flows being opened, open or retiring and at rest, and its limit (see "UDP"). At the limit its new flows are refused as `zl4_udp_flows_refused{reason="source_port_limit"}` (#167). |
 | `zl4_udp_ports_rested_again` | Times a resting port turned out to have received a datagram and started its rest again: a backend answers later than its flows live, or keeps sending to one that is over. Each is a datagram that without the rest could have reached another client (#187). |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
-| `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
+| `zl4_cq_overflow` | Completions the kernel **lost**: the queue was full and it had no memory to keep them aside, which it does otherwise without a count. Should always be zero. What a lost one belonged to (a buffer, a descriptor, a listener's receive) is not given back: restart, and raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused work is asked for again within milliseconds, until the ring takes it, and stalls for as long as the ring refuses; each such retry that is refused counts here too. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |

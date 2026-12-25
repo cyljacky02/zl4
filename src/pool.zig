@@ -99,6 +99,8 @@ pub fn Wheel(comptime T: type) type {
         cur: u32 = 0,
         tick_ms: u32 = 250,
         next_tick_at: u64 = 0,
+        /// Ticks the hand is short of the time the last `advance` was for.
+        behind: u32 = 0,
 
         pub fn init(self: *Self, slot_count: u32, tick_ms: u32, now: u64) !void {
             const n = std.math.ceilPowerOfTwo(u32, @max(slot_count, 64)) catch 1024;
@@ -122,6 +124,7 @@ pub fn Wheel(comptime T: type) type {
             if (items[idx].wheel_slot != NIL) self.remove(items, idx);
             var ticks = delay_ms / self.tick_ms;
             if (ticks == 0) ticks = 1;
+            ticks += self.behind;
             if (ticks > self.mask) ticks = self.mask; // clamp: re-armed on expiry
             const slot = (self.cur +% @as(u32, @intCast(ticks))) & self.mask;
             const head = self.slots[slot];
@@ -164,9 +167,14 @@ pub fn Wheel(comptime T: type) type {
         pub fn advance(self: *Self, items: []T, now: u64, most: u32) u32 {
             var head: u32 = NIL;
             var n: u32 = 0;
+            self.behind = 0;
             while (true) {
                 while (self.slots[self.cur] != NIL) : (n += 1) {
-                    if (n == most) return head;
+                    if (n == most) {
+                        if (now >= self.next_tick_at)
+                            self.behind = @intCast(@min((now - self.next_tick_at) / self.tick_ms + 1, self.mask));
+                        return head;
+                    }
                     const idx = self.slots[self.cur];
                     self.remove(items, idx);
                     items[idx].wheel_next = head;
@@ -336,6 +344,33 @@ test "wheel: a bounded advance hands out every due entry once, whatever leaves o
     n = 0;
     while (h != NIL) : (n += 1) h = items[h].wheel_next;
     try std.testing.expectEqual(@as(u32, 3), n);
+}
+
+// A worker held up for many ticks catches up a part at a time. What is looked at
+// and still wanted is put where the time asked for says, not where the hand,
+// still behind, would have it: looked at once, not once for each tick missed.
+test "wheel: an entry pushed again while the hand catches up is not examined for the ticks it missed" {
+    var items: [32]TestObj = @splat(.{});
+    var w: Wheel(TestObj) = .{};
+    try w.init(64, 100, 1000);
+    defer w.deinit();
+    for (0..32) |i| w.push(&items, @intCast(i), 100);
+    const now = 1000 + 100 * 10;
+    var looks: u32 = 0;
+    while (w.due(now)) {
+        var h = w.advance(&items, now, 4);
+        while (h != NIL) : (looks += 1) {
+            const next = items[h].wheel_next;
+            w.push(&items, h, 100);
+            h = next;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 32), looks);
+    try std.testing.expectEqual(NIL, w.advance(&items, now + 99, NIL));
+    var n: u32 = 0;
+    var h = w.advance(&items, now + 100, NIL);
+    while (h != NIL) : (n += 1) h = items[h].wheel_next;
+    try std.testing.expectEqual(@as(u32, 32), n);
 }
 
 test "rng stays in range" {

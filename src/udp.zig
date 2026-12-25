@@ -52,7 +52,8 @@ const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
 /// Of every UDP SEND and SENDMSG. With MSG_DONTWAIT the ring makes one attempt
 /// as it takes the entry and does not poll for room: a full send buffer
-/// completes it with EAGAIN, whether or not the socket is O_NONBLOCK.
+/// completes it with EAGAIN, whether or not the socket is O_NONBLOCK. (So does
+/// a full queue of packets that wait for an IPsec policy.)
 ///
 /// A datagram that waited there would keep one of the worker's relay buffers
 /// meanwhile. Behind this host's own congested egress enough of them left no
@@ -319,9 +320,6 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     // multiple of four: read the header where it lies. An aligned cast
     // panicked a Debug build on the second datagram at `buffer_size 4097`.
     const out: *align(1) const linux.io_uring_recvmsg_out = @ptrCast(buf.ptr);
-    // The kernel's verdict for this direction: recvmsg reports a datagram
-    // longer than the room left after the header and the address.
-    if ((out.flags & MSG_TRUNC) != 0) return reject(w, .up, bid, .oversized);
     if (out.namelen == 0 or out.namelen > NAME_RESERVED) return reject(w, .up, bid, .malformed);
 
     const key = sys.Addr.fromRaw(buf.ptr + RECVMSG_HDR, out.namelen);
@@ -345,6 +343,14 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
 
     const found = lookup(w, lid, key, &from);
     if (found) |idx| w.sessions.at(idx).last_ms = w.now;
+    // The kernel's verdict for this direction: recvmsg reports a datagram
+    // longer than the room left after the header and the address. Its client
+    // is not silent, but it opens no flow.
+    if ((out.flags & MSG_TRUNC) != 0) return reject(w, .up, bid, .oversized);
+    // Opening a flow is three entries: its receive, the look and the request
+    // (`ask`). Without room for them a flow, and its source port, would be
+    // there whose first request never left.
+    if (found == null and !w.ensureSqRoom(3)) return reject(w, .up, bid, .submission);
     const si = found orelse admitSession(w, lid, key, &from) catch
         return reject(w, .up, bid, .admission);
     const s = w.sessions.at(si);

@@ -1976,7 +1976,8 @@ test "source ports in use and their limit render for the listeners that have one
 
 test "the check slots render for the address families that are checked" {
     var workers = [_]Stats{.{}};
-    var slots = control.Slots{ .{ .family = .ipv4, .wanted = true }, .{ .family = .ipv6 } };
+    const cfg = config.Config{ .arena = undefined };
+    var slots = control.Slots{ .{ .family = .ipv4, .wanted = true, .cfg = &cfg }, .{ .family = .ipv6, .cfg = &cfg } };
     slots[0].held.store(true, .monotonic);
     slots[0].checks.store(7, .monotonic);
     var buf: [32 * 1024]u8 = undefined;
