@@ -5,3 +5,5 @@ docs/research/data/** -text
 # lane wrote it, so a Windows checkout does not turn its lines into CRLF.
 .github/account-lane-test/** -text
 .github/release-gate-test/** -text
+# A unified diff kept as source: its empty context lines are a single space.
+test/wire/movement-test-adapter.diff -whitespace
