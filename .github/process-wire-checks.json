@@ -8,7 +8,9 @@
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.12 x86_64 product",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 adapter",
   "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 aarch64 product",
-  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 x86_64 product"
+  "4ab9e8b90b06f47e8eeed85b09aff0c9dac01248 6.18 x86_64 product",
+  "green2 6.12 aarch64 product",
+  "green2 6.18 aarch64 product"
  ],
  "suites": {
   "negative_driver_outputs": [
@@ -490,7 +492,7 @@
   ],
   "negative_together": [
    {
-    "cases": "port_left no_outage worked_twice second_serves update_withheld no_budget cut_reply squatter other_digest",
+    "cases": "port_left no_outage worked_twice second_serves update_withheld no_overload cut_reply squatter other_digest",
     "checks": [
      "for_the_planted_reason",
      "not_a_pass",
@@ -1595,12 +1597,16 @@
     "cases": "blocked_replies",
     "checks": [
      "-t states the drain and the stop deadline",
+     "a relay holds buffers when the stop comes",
      "every reply received is completed, failed, cancelled or rejected",
+     "every reply that failed found the send buffer full, and is no I/O error",
      "no cut was reported",
+     "replies found the send buffer full, and none waits for room",
      "settled before main would have cut it",
      "status",
      "the first successor launched serves TCP and UDP",
      "the forced close is counted",
+     "the path was blocked to the end",
      "the policy socket path is removed",
      "the process ended by itself",
      "the successor stops clean"
@@ -1620,7 +1626,8 @@
      "the receipt claims no delivery",
      "the receipt gives the connections, sessions and datagrams the last scrape gave",
      "the receipt names what main waited for",
-     "the successor stops clean"
+     "the successor stops clean",
+     "the worker is stopped with a relay, sessions and 24 replies in hand"
     ]
    },
    {
@@ -2689,14 +2696,15 @@
      "health.recovery_seen_in_time",
      "isolation.backlog_gone",
      "isolation.backlog_gone_in_time",
-     "isolation.cell_serves_again",
+     "isolation.busy_listener_serves_again",
+     "isolation.dropped_for_want_of_room",
      "isolation.every_datagram_received_or_named",
      "isolation.every_protected_exchange_exact",
+     "isolation.lost_only_for_want_of_room",
+     "isolation.overloaded_meanwhile",
      "isolation.overloaded_through_every_update",
      "isolation.protected_on_time",
-     "isolation.shed_in_its_cell",
-     "isolation.shed_only_in_its_cell",
-     "isolation.within_its_budget",
+     "isolation.the_overload_holds_nothing",
      "movement.after_the_limit",
      "movement.under_the_limit",
      "shutdown.both_listeners_withdrawn",
@@ -2750,13 +2758,14 @@
      "health.outage_seen",
      "health.recovery_seen",
      "isolation.backlog_gone",
-     "isolation.cell_serves_again",
+     "isolation.busy_listener_serves_again",
+     "isolation.dropped_for_want_of_room",
      "isolation.every_datagram_received_or_named",
      "isolation.every_protected_exchange_exact",
+     "isolation.lost_only_for_want_of_room",
+     "isolation.overloaded_meanwhile",
      "isolation.overloaded_through_every_update",
-     "isolation.shed_in_its_cell",
-     "isolation.shed_only_in_its_cell",
-     "isolation.within_its_budget",
+     "isolation.the_overload_holds_nothing",
      "movement.after_the_limit",
      "movement.under_the_limit",
      "shutdown.both_listeners_withdrawn",
@@ -3941,6 +3950,7 @@
      "the buffers were all held: a receive found none",
      "the client is served: its reply, or the next request's",
      "the ledger of received datagrams closes",
+     "the relay kept what it held, and nothing else did",
      "what was dropped for it is counted as early",
      "zl4 stops cleanly"
     ]
@@ -4278,11 +4288,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_local_completed{direction=\"down\"}: expected N, got N",
@@ -4337,11 +4349,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_local_completed{direction=\"down\"}: expected N, got N",
@@ -4391,11 +4405,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_local_completed{direction=\"down\"}: expected N, got N",
@@ -4446,11 +4462,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_flows_refused{reason=\"connect\"}: expected N, got N",
@@ -4489,13 +4507,14 @@
     "checks": [
      "abnormal shutdown",
      "bufs_held: expected N, got N",
+     "bufs_held: expected N, got N",
      "delayed completion precondition",
      "io_errors: expected N, got N",
-     "missing pending sends",
      "missing/duplicate metrics",
      "proxy running",
      "requires launcher and private netns",
      "stats answered N",
+     "the request has settled",
      "udp_cancelled{direction=\"down\"}: expected N, got N",
      "udp_cancelled{direction=\"up\"}: expected N, got N",
      "udp_deferred{direction=\"down\"}: expected N, got N",
@@ -4504,11 +4523,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_local_completed{direction=\"down\"}: expected N, got N",
@@ -4516,6 +4537,7 @@
      "udp_local_completed{direction=\"up\"}: expected N, got N",
      "udp_packets_down: expected N, got N",
      "udp_packets_up: expected N, got N",
+     "udp_pending{direction=\"down\"}: expected N, got N",
      "udp_pending{direction=\"down\"}: expected N, got N",
      "udp_pending{direction=\"up\"}: expected N, got N",
      "udp_received{direction=\"down\"}: expected N, got N",
@@ -4563,11 +4585,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_kernel_drops_observed{direction=\"down\"}: expected N, got N",
@@ -4623,11 +4647,13 @@
      "udp_failed{direction=\"down\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"down\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"down\",reason=\"socket\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"interrupted\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"local_resource\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"message_size\"}: expected N, got N",
+     "udp_failed{direction=\"up\",reason=\"send_buffer_full\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"short\"}: expected N, got N",
      "udp_failed{direction=\"up\",reason=\"socket\"}: expected N, got N",
      "udp_local_completed{direction=\"down\"}: expected N, got N",
@@ -4681,9 +4707,10 @@
   ],
   "udp_retiring": [
    {
-    "cases": "pinned:control pinned:control:rate=0",
+    "cases": "pinned:control pinned:control:hold=0",
     "checks": [
      "every datagram and reply reached the peer it was for, once, and nobody else",
+     "the kernel's socket table agrees with both",
      "zl4 started, and stopped cleanly",
      "zl4's account agrees with what the peers and the clock say"
     ]
@@ -4710,29 +4737,49 @@
    {
     "cases": "udp_reply_identity",
     "checks": [
+     "check pressure bound.no-pressure-control every-flow-served-afterwards",
      "check pressure bound.no-pressure-control every-reply-delivered-exactly",
      "check pressure bound.no-pressure-control no-local-errors",
      "check pressure bound.no-pressure-control stop.exit-zero",
-     "check pressure bound.pressure every-reply-delivered-exactly",
+     "check pressure bound.pressure arrivals-are-the-completed",
+     "check pressure bound.pressure every-arrival-exact-and-once",
+     "check pressure bound.pressure every-flow-served-afterwards",
+     "check pressure bound.pressure every-missing-one-counted-full-and-dropped",
      "check pressure bound.pressure no-local-errors",
+     "check pressure bound.pressure nothing-held-or-pending-while-blocked",
      "check pressure bound.pressure stop.exit-zero",
+     "check pressure defaults.no-pressure-control every-flow-served-afterwards",
      "check pressure defaults.no-pressure-control every-reply-delivered-exactly",
      "check pressure defaults.no-pressure-control no-local-errors",
      "check pressure defaults.no-pressure-control stop.exit-zero",
-     "check pressure defaults.pressure every-reply-delivered-exactly",
+     "check pressure defaults.pressure arrivals-are-the-completed",
+     "check pressure defaults.pressure every-arrival-exact-and-once",
+     "check pressure defaults.pressure every-flow-served-afterwards",
+     "check pressure defaults.pressure every-missing-one-counted-full-and-dropped",
      "check pressure defaults.pressure no-local-errors",
+     "check pressure defaults.pressure nothing-held-or-pending-while-blocked",
      "check pressure defaults.pressure stop.exit-zero",
+     "check pressure small.no-pressure-control every-flow-served-afterwards",
      "check pressure small.no-pressure-control every-reply-delivered-exactly",
      "check pressure small.no-pressure-control no-local-errors",
      "check pressure small.no-pressure-control stop.exit-zero",
-     "check pressure small.pressure every-reply-delivered-exactly",
+     "check pressure small.pressure arrivals-are-the-completed",
+     "check pressure small.pressure every-arrival-exact-and-once",
+     "check pressure small.pressure every-flow-served-afterwards",
+     "check pressure small.pressure every-missing-one-counted-full-and-dropped",
      "check pressure small.pressure no-local-errors",
+     "check pressure small.pressure nothing-held-or-pending-while-blocked",
      "check pressure small.pressure stop.exit-zero",
+     "check pressure vip.no-pressure-control every-flow-served-afterwards",
      "check pressure vip.no-pressure-control every-reply-delivered-exactly",
      "check pressure vip.no-pressure-control no-local-errors",
      "check pressure vip.no-pressure-control stop.exit-zero",
-     "check pressure vip.pressure every-reply-delivered-exactly",
+     "check pressure vip.pressure arrivals-are-the-completed",
+     "check pressure vip.pressure every-arrival-exact-and-once",
+     "check pressure vip.pressure every-flow-served-afterwards",
+     "check pressure vip.pressure every-missing-one-counted-full-and-dropped",
      "check pressure vip.pressure no-local-errors",
+     "check pressure vip.pressure nothing-held-or-pending-while-blocked",
      "check pressure vip.pressure stop.exit-zero",
      "check refusal udp-proxy-protocol-v1 refused-exit-2",
      "check refusal udp-proxy-protocol-v2 refused-exit-2",
@@ -5539,30 +5586,73 @@
   ],
   "udp_blocked": [
    {
-    "cases": "release expire",
+    "cases": "release release_up",
     "checks": [
-     "all_delivered",
+     "arrivals_whole_from_the_right_source_once",
      "delivered_equals_local_completed",
+     "every_missing_one_counted_full_and_dropped",
      "every_send_settled_once",
      "exit_0",
+     "no_io_errors",
      "nothing_held_or_pending",
+     "nothing_held_or_pending_while_blocked",
+     "other_listeners_answer_while_blocked",
      "port_rebinds",
-     "return_receive_cancelled_once"
+     "return_receive_cancelled_once",
+     "the_flow_goes_on_after_relief"
+    ]
+   },
+   {
+    "cases": "expire",
+    "checks": [
+     "arrivals_whole_from_the_right_source_once",
+     "delivered_equals_local_completed",
+     "every_missing_one_counted_full_and_dropped",
+     "every_send_settled_once",
+     "exit_0",
+     "no_io_errors",
+     "nothing_held_or_pending",
+     "nothing_held_or_pending_while_blocked",
+     "other_listeners_answer_while_blocked",
+     "port_rebinds",
+     "return_receive_cancelled_once",
+     "session_expires_while_blocked",
+     "the_flow_goes_on_after_relief"
     ]
    },
    {
     "cases": "stop",
     "checks": [
+     "arrivals_whole_from_the_right_source_once",
      "delivered_equals_local_completed",
+     "every_missing_one_counted_full_and_dropped",
      "every_send_settled_once",
      "exit_0",
+     "no_io_errors",
      "nothing_held_or_pending",
+     "nothing_held_or_pending_while_blocked",
+     "other_listeners_answer_while_blocked",
      "port_rebinds",
-     "return_receive_cancelled_once"
+     "return_receive_cancelled_once",
+     "stop_waits_for_nothing"
     ]
    },
    {
-    "cases": "cutoff cutoff_control",
+    "cases": "cutoff",
+    "checks": [
+     "delivered_before_withdrawal_was_seen",
+     "delivered_equals_local_completed",
+     "exit_0",
+     "late_reply_not_delivered",
+     "nothing_cancelled_or_failed",
+     "nothing_held_or_pending",
+     "received_replies_delivered_exactly_once",
+     "session_retires_with_its_sends_outstanding",
+     "tcp_relay_echoes_after_withdrawal"
+    ]
+   },
+   {
+    "cases": "cutoff_control",
     "checks": [
      "delivered_before_withdrawal_was_seen",
      "delivered_equals_local_completed",
@@ -6009,11 +6099,12 @@
   ],
   "credit": [
    {
-    "cases": "credit-stop credit-live credit-stop-default credit-live-default credit-paced credit-one-free nopress",
+    "cases": "credit-stop credit-live credit-stop-default credit-live-default credit-paced credit-one-free",
     "checks": [
      "B_complete_before_relief",
      "all_arrive_after_relief",
      "control_port_answers",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_unexpected_counters"
     ]
@@ -6023,6 +6114,7 @@
     "checks": [
      "all_arrive_after_relief",
      "control_port_answers",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_unexpected_counters",
      "short0_complete_before_relief"
@@ -6033,6 +6125,7 @@
     "checks": [
      "all_arrive_after_relief",
      "control_port_answers",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_unexpected_counters",
      "short0_complete_before_relief",
@@ -6050,6 +6143,7 @@
     "checks": [
      "all_arrive_after_relief",
      "control_port_answers",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_unexpected_counters",
      "short0_complete_before_relief",
@@ -6091,6 +6185,7 @@
     "checks": [
      "all_arrive_after_relief",
      "bounded_laps_at_zero_credit",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_progress_at_zero_credit",
      "no_unexpected_counters"
@@ -6101,6 +6196,7 @@
     "checks": [
      "all_arrive_after_relief",
      "bounded_laps_at_zero_credit",
+     "held_streams_exact_after_relief",
      "no_long_overflow",
      "no_progress_at_zero_credit",
      "no_unexpected_counters",
@@ -6108,8 +6204,19 @@
     ]
    },
    {
+    "cases": "nopress",
+    "checks": [
+     "B_complete_before_relief",
+     "all_arrive_after_relief",
+     "control_port_answers",
+     "no_long_overflow",
+     "no_unexpected_counters"
+    ]
+   },
+   {
     "cases": "strand-none",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6133,6 +6240,7 @@
    {
     "cases": "strand-retire",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6161,6 +6269,7 @@
    {
     "cases": "strand-reset",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6186,6 +6295,7 @@
    {
     "cases": "strand-reuse",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6216,6 +6326,7 @@
    {
     "cases": "strand-refuse",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6228,6 +6339,7 @@
    {
     "cases": "strand-refuse_long strand-refuse_long-20ms strand-refuse_long-300ms strand-refuse_long-submit",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "strand.B0_served_within_bound",
      "strand.B1_served_within_bound",
@@ -6243,6 +6355,7 @@
    {
     "cases": "outlast",
     "checks": [
+     "held_streams_exact_after_relief",
      "no_unexpected_counters",
      "outlast.counted_apart",
      "outlast.download_exact_to_its_end",

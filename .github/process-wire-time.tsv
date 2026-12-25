@@ -52,6 +52,9 @@ stop_deadline	setup	a probe was unanswered when the stop came
 stop_deadline	setup	health probes reached the responsive peer before the stop
 stop_deadline	setup	submissions were refused
 stop_deadline	setup	completions were delayed
+stop_deadline	setup	a relay holds buffers when the stop comes
+stop_deadline	setup	the path was blocked to the end
+stop_deadline	setup	the worker is stopped with a relay, sessions and 24 replies in hand
 lifecycle_receipts	setup	pipe_full_before
 lifecycle_receipts	setup	pipe_full
 lifecycle_receipts	setup	stalled
@@ -73,6 +76,7 @@ together	time	shutdown.exit_in_time
 together	time	isolation.protected_on_time
 together	time	shutdown.listeners_withdrawn
 together	time	shutdown.successor_serves_at_once
+together	setup	isolation.overloaded_meanwhile
 together	setup	isolation.overloaded_through_every_update
 together	setup	updates.traffic_inside_every_update
 policy_send_refusal	setup	refusal.rule_in_place
@@ -234,7 +238,7 @@ credit	gave up	held * overshot target *
 credit	gave up	pressure precondition: *
 credit	gave up	the head expired before the others had parked
 credit	gave up	the ring refused nothing: *
-credit	gave up	A's pressure changed: held *, not *
+credit	gave up	H's pressure changed: held *, not *
 credit	gave up	the pressure took * s: the sessions were idle before anything waited
 credit	gave up	the client wrote only * bytes
 credit	gave up	pressure changed during the window: held *
