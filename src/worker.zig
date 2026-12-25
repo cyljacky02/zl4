@@ -5966,9 +5966,8 @@ test "with a deadline due, a lap takes in no more than any other before it passe
             for (0..20) |_| {
                 const before = w.br.held;
                 try lap(w);
-                // One run of a multishot receive.
-                if (w.br.held > before + 33) std.debug.print("one lap took in {d} buffers\n", .{w.br.held - before});
-                try std.testing.expect(w.br.held <= before + 33);
+                if (w.br.held > before + tcp.recv_turn) std.debug.print("one lap took in {d} buffers\n", .{w.br.held - before});
+                try std.testing.expect(w.br.held <= before + tcp.recv_turn);
                 got += readAll(bulk.peer[1]);
             }
             try std.testing.expectEqual(bytes.len, got);

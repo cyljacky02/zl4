@@ -21,7 +21,7 @@ const fd_t = sys.fd_t;
 /// kernel below it still starts when its io_uring has every core kernel
 /// feature, because a vendor kernel can carry newer io_uring than its release
 /// says; `check` then says it is unsupported.
-const floor: Version = .{ .major = 6, .minor = 12 };
+const floor: Version = .{ .major = 7, .minor = 3 };
 
 const Version = struct {
     major: u32,
@@ -127,8 +127,8 @@ pub const Error = error{
 /// core kernel feature, and every optional one `needs` turns on, and that the
 /// process may use it. It sets up a ring with the flags every worker ring
 /// uses, requires the single mmap and the enter's extended argument
-/// (IORING_FEAT_EXT_ARG), lists the opcodes, and submits a NOP and
-/// waits for its completion, so a policy that allows setup but refuses
+/// (IORING_FEAT_EXT_ARG) and the limit on a multishot receive, lists the
+/// opcodes, and submits a NOP and waits for its completion, so a policy that allows setup but refuses
 /// `io_uring_enter` or `io_uring_register` is caught here too, not after the
 /// workers report running. Then it checks what `needs` turns on: the zero-copy
 /// opcodes in the list, the bundle bit in the setup's features, and NAPI busy
@@ -141,6 +141,10 @@ pub fn check(needs: Needs) Error!void {
     const release = releaseOf(&uts);
     var probe = try Probe.open(release);
     defer probe.close();
+    if (!try probe.limitsReceive()) {
+        sys.err("kernel {s} lacks the limit on a multishot receive (Linux 6.17), which zl4 always uses; the supported floor is {d}.{d}", .{ release, floor.major, floor.minor });
+        return error.KernelTooOld;
+    }
     try probe.require(needs);
     if (Version.parse(release)) |v| if (!v.atLeast(floor))
         sys.warn("kernel {s} is older than the supported floor {d}.{d}: zl4 starts because its io_uring has every core kernel feature, but this kernel is not tested (ADR-0027)", .{ release, floor.major, floor.minor });
@@ -246,6 +250,24 @@ const Probe = struct {
             return error.IoUringSetupFailed;
         }
         return probe;
+    }
+
+    /// Whether a multishot receive can be told how much it may receive in all
+    /// (`optlen`, Linux 6.17), as every TCP receive is (`tcp.armRecv`). One
+    /// for no file: a kernel that knows the limit gets as far as the file.
+    fn limitsReceive(self: *Probe) Error!bool {
+        const sqe = self.ring.get_sqe() catch unreachable; // nothing is queued
+        sqe.prep_rw(.RECV, -1, 0, 0, 0);
+        sqe.ioprio = linux.IORING_RECV_MULTISHOT;
+        sqe.flags = linux.IOSQE_BUFFER_SELECT;
+        sqe.splice_fd_in = 1;
+        const rc = linux.io_uring_enter(self.ring.fd, self.ring.flush_sq(), 1, linux.IORING_ENTER_GETEVENTS, null);
+        const cqe: ?linux.io_uring_cqe = if (linux.errno(rc) == .SUCCESS and self.ring.cq_ready() > 0) self.ring.copy_cqe() catch null else null;
+        return switch ((cqe orelse return error.IoUringSetupFailed).err()) {
+            .BADF => true,
+            .INVAL => false,
+            else => error.IoUringSetupFailed,
+        };
     }
 
     /// Checks that the kernel lists every core opcode and has the enter's
@@ -401,9 +423,9 @@ test "kernel releases parse to major.minor and compare against the floor" {
     try t.expectEqual(Version{ .major = 6, .minor = 18 }, Version.parse("6.18.60").?);
     try t.expect(Version.parse("Linux") == null);
     try t.expect(Version.parse("6") == null);
-    try t.expect(Version.parse("7.0.0-1017-azure").?.atLeast(floor));
-    try t.expect(Version.parse("6.12.0-55.el10").?.atLeast(floor));
-    try t.expect(!Version.parse("6.11.9").?.atLeast(floor));
+    try t.expect(!Version.parse("7.0.0-1017-azure").?.atLeast(floor));
+    try t.expect(Version.parse("7.3.11+deb14-amd64").?.atLeast(floor));
+    try t.expect(!Version.parse("6.18.71").?.atLeast(floor));
     try t.expect(!Version.parse("5.14.0-570.el9_6.x86_64").?.atLeast(floor));
 }
 

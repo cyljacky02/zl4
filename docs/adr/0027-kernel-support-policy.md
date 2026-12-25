@@ -217,3 +217,16 @@ the worker threads had started, so every worker logged the same refusal.
   nothing falls back. The basic-ring retry stays, and so does its refusal of
   `recv_bundle` on the fallback ring: that refuses to run the knob on a ring
   the verdict was not for, and checks no capability. #100 removes both.
+
+**Amended 2026-12-26: one platform.** The owner decided on one operating system
+and one kernel line, Debian 13 with Linux 7.3.y, at 7.3.11
+([decisions](../agents/decisions.md)). For now this replaces points 1, 2 and 8
+above:
+
+- The kernel floor and the recommended kernel are both 7.3. It is the kernel
+  that is tested; 6.12 and 6.18 no longer are.
+- A multishot receive's limit (`optlen`, Linux 6.17) is a core kernel feature
+  (ADR-0004), probed at the start like the others. Below 6.17 zl4 refuses to
+  start. A kernel from 6.17 to 7.2 starts with the warning of point 3.
+- What is there only for older kernels may go, each piece in a change of its
+  own; what the Issue 77 process protects (point 7) by that process.

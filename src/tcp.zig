@@ -493,6 +493,16 @@ fn sendProxyHeader(w: *Worker, ci: u32) bool {
 // receive
 // ---------------------------------------------------------------------------
 
+/// The full buffers one direction receives before it is asked for again, in
+/// the next lap. Without a limit the kernel runs a receive that has more to
+/// read up to 20 times in one enter, 33 buffers each time: since 7.2 it takes
+/// what is queued meanwhile in the same run. On 7.3.11 one stream at full
+/// speed then held 1,289 buffers and sixteen the whole arena, and the p99 of
+/// a quiet relay beside them was 2.8 and 9.2 ms. With 16 it is 0.2 and 2.6 ms,
+/// for 15 % less throughput of sixteen streams and 13 % more of one; 8 is no
+/// quicker, and 32 is slower by a third and carries 4 % more.
+pub const recv_turn = 16;
+
 pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     const c = w.conns.at(ci);
     const d = &c.dirs[dir];
@@ -514,6 +524,7 @@ pub fn armRecv(w: *Worker, ci: u32, dir: u1) void {
     if (w.shared.cfg.recv_bundle) op.ioprio |= linux.IORING_RECVSEND_BUNDLE;
     op.flags |= linux.IOSQE_BUFFER_SELECT;
     op.buf_index = w.br.group;
+    op.splice_fd_in = @intCast(recv_turn * w.br.bsize); // `optlen`: all it receives before it ends
     if (w.submitFor(c, recvUd(ci, dir, c.gen), op)) {
         d.arm.submitted();
         d.requeue = .{};
