@@ -389,16 +389,6 @@ pub const Ports = struct {
         return null;
     }
 
-    /// `fd`, whose port `settle` returned, carries no flow after
-    /// all: nothing was sent on it. If nothing reached it either, its port is
-    /// as rested as it was, and closed. Else it rests, like an ended flow's.
-    pub fn unused(self: *Ports, fd: sys.fd_t, lid: u16) void {
-        if (self.rule.after_ms > 0 and reached(fd)) return self.rest(fd, lid, self.rule.after_ms);
-        if (self.rule.table) |t| if (sourceOf(fd)) |a| t.rested(a, self.rule.after_ms);
-        sys.closeFd(fd);
-        self.unclaim(lid);
-    }
-
     /// No flow of this run's used `fd`; it rests for `ms`, and hears.
     fn rest(self: *Ports, fd: sys.fd_t, lid: u16, ms: u64) void {
         quiet(fd);
@@ -437,16 +427,6 @@ fn heard(fd: sys.fd_t) bool {
         }
     }
     return true;
-}
-
-/// Whether a datagram has reached `fd`, which nobody has read: one waits, or
-/// the kernel counts one it dropped there for want of room.
-/// A count that cannot be read is no silence.
-fn reached(fd: sys.fd_t) bool {
-    var info: [9]u32 = undefined; // SK_MEMINFO_VARS; the last is SK_MEMINFO_DROPS
-    var len: linux.socklen_t = @sizeOf(@TypeOf(info));
-    const rc = linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.MEMINFO, @ptrCast(&info), &len);
-    return heard(fd) or linux.errno(rc) != .SUCCESS or len < @sizeOf(@TypeOf(info)) or info[8] != 0;
 }
 
 /// The source address and port of a flow's socket.
@@ -508,13 +488,6 @@ pub const Table = extern struct {
         // later use, not an earlier one.
         const ago = sys.nowNs() -| last_ms * std.time.ns_per_ms;
         t.at(source).store(bootNs() -| ago, .release);
-    }
-
-    /// The port had rested when it was taken, and nothing was seen on it
-    /// since: its last use is `after_ms` ago at least. 0, never used, where
-    /// that is before the boot.
-    fn rested(t: *Table, source: sys.Addr, after_ms: u32) void {
-        t.at(source).store(bootNs() -| @as(u64, after_ms) * std.time.ns_per_ms, .release);
     }
 
     /// How long the port, which the kernel has just given to this run, must
@@ -869,37 +842,6 @@ test "a run turns down the ports an earlier one used too recently or never gave 
     try testing.expectEqual(@as(u32, Ports.tries), next.count());
 }
 
-// A run killed right after the kernel gave it a port has no flow on it yet,
-// and a datagram can have reached it all the same.
-test "a port is marked in use as soon as it is taken, and is as rested as before if no flow opens and nothing reached it" {
-    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    const lab = try Lab.init();
-    defer sys.closeFd(lab.backend);
-    const file = try unnamed();
-    defer sys.closeFd(file);
-    const t = Table.adopt(file, "t", 7, boot_a, true).table.?;
-    const rule = Rule{ .after_ms = 1_000, .table = t };
-    var run = Ports{};
-    try run.init(&rule, &.{});
-    defer run.deinit();
-    const Case = enum { never, long_ago, late };
-    for (std.enums.values(Case)) |case| {
-        const fd = try lab.flow();
-        const port = portOf(fd).?;
-        if (case == .long_ago) t.used(four(port), sys.nowMs() - 2_000);
-        try testing.expectEqual(@as(?u16, port), run.accept(fd, 0));
-        try testing.expectEqual(@as(u64, Table.in_use), t.at(four(port)).load(.monotonic));
-        if (case == .late) try lab.late(port, "late");
-        run.unused(fd, 0);
-        const rests = case == .late;
-        try testing.expectEqual(@as(u64, if (rests) 1_000 else 0), t.restLeft(four(port), 1_000));
-        try testing.expectEqual(!rests, try Lab.free(port));
-        try testing.expectEqual(@as(u32, @intFromBool(rests)), run.count());
-        // Not forgotten, for a run with a longer distance.
-        if (case == .long_ago) try testing.expect(t.restLeft(four(port), 60_000) > 55_000);
-    }
-}
-
 test "a port rests as long for the next run, whether this one ends in order or not, and a late datagram counts for both" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     const lab = try Lab.init();
@@ -998,14 +940,6 @@ test "a listener's limit counts its ports over all workers from the claim to the
     try testing.expect(b.claim(0));
     try testing.expect(!b.keep(try lab.flow(), 0, now - 60_100, now));
     try testing.expectEqual(@as(u32, 1), used.load(.monotonic));
-    // So does a socket no flow opens on, unless something reached it.
-    for ([_]bool{ false, true }) |late| {
-        try testing.expect(b.claim(0));
-        const fd = try lab.flow();
-        if (late) try lab.late(portOf(fd).?, "late");
-        b.unused(fd, 0);
-        try testing.expectEqual(@as(u32, if (late) 2 else 1), used.load(.monotonic));
-    }
     // The run ends: what rests is closed, and nothing is owed.
     a.deinit();
     b.deinit();

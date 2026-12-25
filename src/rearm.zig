@@ -153,17 +153,11 @@ pub const Parked = struct {
         return @min(available, 32);
     }
 
-    /// A new arm is never the waiter granted the current turn. This check
-    /// does not link a provisional arm into the queue or reserve a buffer.
-    pub fn canAdmitNew(self: *const Parked, available: u32) bool {
-        return available != 0 and !self.waiting();
-    }
-
     /// Even with bulk headroom, only a granted waiter may pass the queue.
     pub fn admit(self: *Parked, host: anytype, node: Node, available: u32) Admission {
         const a = host.armOf(node);
         if (!a.due()) return .not_due;
-        if (self.canAdmitNew(available) or (available != 0 and node == self.granted))
+        if (available != 0 and (!self.waiting() or node == self.granted))
             return .submit;
         a.state = .short_of_buffers;
         a.next = NIL;

@@ -1213,13 +1213,6 @@ pub const Worker = struct {
         }
     }
 
-    /// Would a new receive pass buffer admission immediately, without
-    /// parking? A prospective replacement can ask before committing (#172).
-    /// This reserves nothing; SQ room and relay eligibility are separate.
-    pub fn canArmNewReceive(self: *const Worker) bool {
-        return self.parked.canAdmitNew(self.br.available());
-    }
-
     /// Whether the receive `node` names is to be submitted now. One due while
     /// userspace holds every buffer would fail ENOBUFS at once, because
     /// io_uring picks the buffer before it looks for data: it parks instead,
@@ -4083,49 +4076,43 @@ fn udpUnsentFirstRequest(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
 }
 
-// #187. A replaced binding retires until its last completion and keeps its slot
-// all the while. Nothing of it stands in the way of the flow's next move.
-test "a replaced binding keeps its slot until its last completion, and its flow may move again meanwhile" {
-    try Fixture.inChild(.{ .proto = .udp, .backends = 2, .sessions = 4, .sq_entries = 32 }, replacedBindingRetires);
+// #187. An ended flow retires until its last completion and keeps its slot all
+// the while. Its client's next datagram opens another flow meanwhile.
+test "an ended flow keeps its slot until its last completion, and its client's next one takes another" {
+    try Fixture.inChild(.{ .proto = .udp, .sessions = 4, .sq_entries = 32 }, endedFlowRetires);
 }
 
-fn replacedBindingRetires(fx: *Fixture) !void {
+fn endedFlowRetires(fx: *Fixture) !void {
     const w = &fx.w;
     const st = fx.stats;
-
-    // A flow opens on the first backend, and its backend's reply is queued
-    // towards the client: the generation owes a send.
-    const recv0, const look0, const send0 = try opensFlow(w, 4000, 0);
-    const s0 = w.sessions.at(0);
-    try std.testing.expectEqual(@as(u16, 0), s0.backend);
-    w.dispatch(posted(look0, negErrno(.AGAIN), 0));
-    s0.asked = true; // an earlier request of the flow has been sent
-    w.dispatch(posted(recv0, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
+    // Its backend's reply is queued towards the client when the flow ends.
+    const recv, const look, const send = try opensFlow(w, 4000, 0);
+    const s = w.sessions.at(0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    s.asked = true; // an earlier request of the flow has been sent
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
     var replies_buf: [8]UD = undefined;
     const replies = queuedReplies(w, &replies_buf);
     try std.testing.expectEqual(@as(usize, 1), replies.len);
+    udp.closeSession(w, 0);
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(@as(i64, 0), st.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_retiring.get());
 
-    const s1i = try udp.replaceSession(w, 0);
-    try std.testing.expectEqual(@as(u16, 1), w.sessions.at(s1i).backend);
-    try std.testing.expectEqual(udp.State.closing, s0.state);
+    const next, _, _ = try opensFlow(w, 4000, 2);
+    try std.testing.expect(next.idx != 0);
     try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_active.get());
-    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_retiring.get());
     try std.testing.expectEqual(@as(i64, 2), st.udp_sessions_allocatable.get());
-    const s2i = try udp.replaceSession(w, s1i);
-    try std.testing.expectEqual(@as(u16, 0), w.sessions.at(s2i).backend);
-    try std.testing.expectEqual(@as(i64, 2), st.udp_sessions_retiring.get());
 
-    // Generation 0's completions: only the last one ends its retirement.
-    w.dispatch(posted(send0, 4, 0));
+    // Only the last completion ends the retirement and frees the slot.
+    w.dispatch(posted(send, 4, 0));
     w.dispatch(posted(replies[0], 4, 0));
-    try std.testing.expectEqual(udp.State.closing, s0.state);
-    try std.testing.expectEqual(@as(i64, 2), st.udp_sessions_retiring.get());
-    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_allocatable.get());
-    w.dispatch(posted(recv0, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(udp.State.free, s0.state);
+    try std.testing.expectEqual(udp.State.closing, s.state);
     try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_retiring.get());
-    try std.testing.expectEqual(@as(i64, 2), st.udp_sessions_allocatable.get());
-    try std.testing.expectEqual(@as(u64, 2), st.udp_sessions_moved.get());
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(udp.State.free, s.state);
+    try std.testing.expectEqual(@as(i64, 0), st.udp_sessions_retiring.get());
+    try std.testing.expectEqual(@as(i64, 3), st.udp_sessions_allocatable.get());
     try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_active.get());
 }
 
@@ -5090,7 +5077,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
         recv.* = .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = 17 };
     }
-    try std.testing.expect(!w.canArmNewReceive());
     for (expected[0..40]) |recv| udp.armUpstreamRecv(w, recv.idx);
     var it = queuedEntries(w);
     w.publishBuffers();
@@ -5104,7 +5090,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
     }
     const next = it.next() orelse return error.MissingContinuation;
     try std.testing.expectEqual(linux.IORING_OP.NOP, next.opcode);
-    try std.testing.expect(!w.canArmNewReceive());
     udp.armUpstreamRecv(w, expected[40].idx);
     try std.testing.expect(it.next() == null);
 
@@ -5115,7 +5100,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         try std.testing.expectEqual(recv.pack(), sqe.user_data);
     }
     try std.testing.expect(it.next() == null);
-    try std.testing.expect(w.canArmNewReceive());
 }
 
 /// `n` open sessions whose return receives parked, in order, with every

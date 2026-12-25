@@ -84,47 +84,9 @@ pub const UdpRefusals = struct {
 /// Per-direction datagrams. Only a received datagram can be rejected; a
 /// parked receive has not taken a datagram yet. Admission is broken down
 /// further by UdpRefusal, not counted again as separate losses.
-/// `move`: a move a policy asked for was refused (`udp.replaceSession`);
-/// broken down by UdpMoveRefusal as `admission` is by UdpRefusal (#172).
 /// `early`: `down` only. It was on the flow's upstream socket before the
 /// flow's first request was sent, so it is no reply (`udp.ask`).
-pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, move, early };
-
-/// Why the replacement binding a move asked for was not had (#172): the
-/// reasons a new flow is refused for (`UdpRefusal`, same meanings), and two
-/// that only a replacement has, because it must be usable when it commits.
-/// Only `no_backend` and `connect` are failures (`udp_moves_failed`); the
-/// rest are local and deferred (`udp_moves_deferred`).
-pub const UdpMoveRefusal = enum {
-    draining,
-    /// No backend that is up other than the flow's own, including a pick
-    /// that found every backend down (the view's fail-open) or a backend
-    /// that left the healthy set while it was being acquired.
-    no_backend,
-    sessions,
-    descriptors,
-    memory,
-    socket,
-    source,
-    connect,
-    reuse_distance,
-    source_port_limit,
-    /// Every buffer was held in userspace: the replacement's return receive
-    /// would park instead of being armed.
-    buffers,
-    /// The ring had no room for the replacement's receive, the old binding's
-    /// cancel, and the triggering send.
-    submission,
-
-    /// The same refusal for a new flow. A new flow is never refused for
-    /// `buffers` or `submission`.
-    pub fn flow(self: UdpMoveRefusal) UdpRefusal {
-        return switch (self) {
-            .buffers, .submission => unreachable,
-            inline else => |r| @field(UdpRefusal, @tagName(r)),
-        };
-    }
-};
+pub const UdpRejection = enum { oversized, malformed, admission, backlog, closing, submission, early };
 
 /// `send_buffer_full`: a datagram found no room in the send buffer of the
 /// socket it leaves on. It does not wait there (`udp.SEND_FLAGS`), so it was
@@ -243,8 +205,8 @@ const ZcSendSizes = struct {
 pub const Stats = struct {
     conns_accepted: Counter = .{},
     /// Connections refused for want of a slot: one accepted into a full TCP
-    /// connection table and closed at once, or a new UDP flow, or a move of an
-    /// open one (`udp_moves_refused` `sessions`), with the session table full. An accept that fails for want of a descriptor, a file or
+    /// connection table and closed at once, or a new UDP flow with the session
+    /// table full. An accept that fails for want of a descriptor, a file or
     /// kernel memory refuses none and is not counted: io_uring takes those
     /// before it dequeues a connection, so one that was waiting stays in the
     /// listen backlog. Until #117 each such failure counted, one per lap of
@@ -263,8 +225,8 @@ pub const Stats = struct {
 
     udp_sessions_opened: Counter = .{},
     udp_sessions_active: Gauge = .{},
-    /// UDP bindings that left lookup (replaced by a move, idle, refused,
-    /// drained) and still hold their slot until their last completion
+    /// UDP sessions that left lookup (idle, refused by the backend, drained)
+    /// and still hold their slot until their last completion
     /// (#187). A slot is active, retiring or allocatable.
     udp_sessions_retiring: Gauge = .{},
     /// Session slots free on this worker: the table's size less every slot
@@ -278,13 +240,12 @@ pub const Stats = struct {
     udp_ports_resting: Gauge = .{},
     /// Ports that a datagram reached while they rested, and that rest again.
     udp_ports_rested_again: Counter = .{},
-    /// New UDP flows, and moves of open ones (`udp_moves_refused` `source`),
-    /// refused because this host had no local source for their upstream
+    /// New UDP flows refused because this host had no local source for their upstream
     /// socket: its connect found no free port in the automatic range, or no
     /// usable source address. Each refused datagram is also in `udp_dropped`.
     /// The proxy's shortage, so neither `connect_failed` nor the backend's
-    /// passive health moves, and no session is opened (a refused move keeps
-    /// its binding): the flow's next datagram asks again (#168, #172).
+    /// passive health moves, and no session is opened: the flow's next datagram
+    /// asks again (#168).
     udp_source_unavailable: Counter = .{},
     /// New UDP flows refused before a session existed, by bounded reason
     /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.
@@ -298,23 +259,6 @@ pub const Stats = struct {
     /// message. Also in `udp_dropped`. Counted apart because the remedy is a
     /// larger `buffer_size`, not less load (udp.zig).
     udp_oversized: Counter = .{},
-    /// Moves of an open UDP flow to a new binding that its listener's policy
-    /// asked for (`udp.replaceSession`). Each attempt ends in exactly one of
-    /// the three below, so `attempted = moved + deferred + failed`.
-    udp_moves_attempted: Counter = .{},
-    /// Moves committed: the new binding was had whole (slot, connected
-    /// socket, return receive) before the old one began to retire.
-    udp_sessions_moved: Counter = .{},
-    /// Moves refused for a local shortage or a drain; the flow kept its
-    /// binding, and the datagram that asked was dropped (`udp_dropped`).
-    udp_moves_deferred: Counter = .{},
-    /// Moves refused because no backend that is up could be had; the flow
-    /// kept its binding, and the datagram that asked was dropped.
-    udp_moves_failed: Counter = .{},
-    /// Each refused move once, by bounded reason (`UdpMoveRefusal`); their
-    /// sum is `udp_moves_deferred + udp_moves_failed`. Rendered as
-    /// `zl4_udp_moves_refused{reason=...}`.
-    udp_moves_refused: Reasons(UdpMoveRefusal) = .{},
 
     bytes_up: Counter = .{},
     bytes_down: Counter = .{},
@@ -469,11 +413,11 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 93 words (53 scalar counter/gauge fields, the histogram's 18 counter
-    // words, 10 flow and 12 move refusal reasons) plus the two directional
-    // ledgers. Keep both
+    // 77 words (49 scalar counter/gauge fields, the histogram's 18 counter
+    // words and 10 flow refusal reasons) plus the two directional ledgers. Keep
+    // both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((93 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((77 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];
@@ -676,15 +620,9 @@ fn refusalTotal(reg: *const Registry, reason: UdpRefusal) u128 {
     return total;
 }
 
-/// One series per move refusal reason, for the endpoint and the shutdown
-/// record alike (#172).
-fn emitMoveRefusals(reg: *const Registry, out: *ZcSendSizeOutput) bool {
-    if (!out.line("# TYPE zl4_udp_moves_refused counter", .{})) return false;
-    inline for (comptime std.enums.values(UdpMoveRefusal), 0..) |reason, i| {
-        var total: u128 = 0;
-        for (reg.workers) |*w| total += w.udp_moves_refused.counts[i].get();
-        if (!out.line("zl4_udp_moves_refused{{reason=\"{s}\"}} {d}", .{ @tagName(reason), total })) return false;
-    }
+/// The fewest free session slots on any one worker, for the endpoint and the
+/// shutdown record alike.
+fn emitLeastAllocatable(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     // A flow can use only the slots of the worker the kernel's hash gives
     // it: the sum of free slots overstates what any one flow can have.
     var least: ?i64 = null;
@@ -764,7 +702,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
     var udp_out = ZcSendSizeOutput{ .buffer = .{ .buf = buf[n..] } };
     if (!emitUdpWork(reg, &udp_out)) return buf[0..n];
-    if (!emitMoveRefusals(reg, &udp_out)) return buf[0..n];
+    if (!emitLeastAllocatable(reg, &udp_out)) return buf[0..n];
     if (!emitPortLimits(reg, &udp_out)) return buf[0..n];
     n += udp_out.buffer.n;
     n += (std.mem.print(buf[n..], "# TYPE zl4_udp_flows_refused counter\n", .{}) catch return buf[0..n]).len;
@@ -1038,7 +976,7 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
     }
     logZcSendSizeHistogramTo(reg, fd);
     var udp_out = ZcSendSizeOutput{ .log = fd };
-    _ = emitUdpWork(reg, &udp_out) and emitMoveRefusals(reg, &udp_out) and emitPortLimits(reg, &udp_out);
+    _ = emitUdpWork(reg, &udp_out) and emitLeastAllocatable(reg, &udp_out) and emitPortLimits(reg, &udp_out);
     sys.infoTo(fd, "# TYPE zl4_udp_flows_refused counter", .{});
     inline for (comptime std.enums.values(UdpRefusal)) |reason| {
         sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
@@ -1527,7 +1465,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 1216) @compileError("Stats is no longer nineteen cache lines");
+        if (@sizeOf(Stats) != 1088) @compileError("Stats is no longer seventeen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
@@ -2025,26 +1963,6 @@ test "UDP flow refusals render one bounded series per reason" {
     }
     try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"source_port_limit\"} 0\n") != null);
     try std.testing.expectEqual(@as(usize, 10), lines);
-}
-
-test "UDP move refusals render one bounded series per reason" {
-    var workers = [_]Stats{ .{}, .{} };
-    workers[0].udp_moves_refused.inc(.submission);
-    workers[1].udp_moves_refused.inc(.submission);
-    workers[1].udp_moves_refused.inc(.no_backend);
-    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
-    var buf: [16 * 1024]u8 = undefined;
-    const out = render(&reg, &buf);
-    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_moves_refused{reason=\"submission\"} 2\n") != null);
-    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_moves_refused{reason=\"no_backend\"} 1\n") != null);
-    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_moves_refused{reason=\"buffers\"} 0\n") != null);
-    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_rejected{direction=\"up\",reason=\"move\"} 0\n") != null);
-    var lines: usize = 0;
-    var it = std.mem.splitScalar(u8, out, '\n');
-    while (it.next()) |line| {
-        if (std.mem.startsWith(u8, line, "zl4_udp_moves_refused{")) lines += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 12), lines);
 }
 
 // A flow can use only its own worker's slots, so the sum hides a full worker.
