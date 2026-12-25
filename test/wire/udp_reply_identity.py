@@ -330,7 +330,7 @@ class Proxy:
         with socket.create_connection(('127.0.0.1', self.stats), 2) as c:
             c.sendall(b'GET /metrics HTTP/1.0\r\n\r\n')
             body = c.makefile('rb').read()
-        return {k.decode(): int(v) for k, v in re.findall(rb'^zl4_([a-z0-9_]+) (\d+)$', body, re.M)}
+        return {k.decode(): int(v) for k, v in re.findall(rb'^zl4_(\S+) (-?\d+)$', body, re.M)}
 
     def stop(self, timeout=5):
         if self.p.poll() is None:
@@ -841,16 +841,32 @@ def refusal_phase(g, args, lab, workdir, uid, gid):
 
 
 # ---------------------------------------------------------------------------
-# phase: pressure (the supported-kernel comparison)
+# phase: pressure (more replies than their path takes)
 # ---------------------------------------------------------------------------
+# A reply does not wait for room in its listener's send buffer: the kernel
+# takes it, or it is dropped whole and counted (the owner's decision of
+# 2026-12-25). The rates leave the path blocked for most of a second after a
+# burst: that is when nothing may be held.
 
 PRESSURE = {
     # name: clients, replies per client, rate kbit, knobs, sndbuf, listener, VIPs
-    'small': dict(flows=6, per=54, rate=1024, burst=1540, large=False, listen='0.0.0.0', vips=False),
-    'vip': dict(flows=6, per=54, rate=1024, burst=1540, large=False, listen='0.0.0.0', vips=True),
-    'bound': dict(flows=6, per=54, rate=1024, burst=1540, large=False, listen='10.59.0.1', vips=False),
-    'defaults': dict(flows=128, per=60, rate=10000, burst=1600, large=True, listen='0.0.0.0', vips=False),
+    'small': dict(flows=6, per=54, rate=16, burst=1540, large=False, listen='0.0.0.0', vips=False),
+    'vip': dict(flows=6, per=54, rate=16, burst=1540, large=False, listen='0.0.0.0', vips=True),
+    'bound': dict(flows=6, per=54, rate=16, burst=1540, large=False, listen='10.59.0.1', vips=False),
+    'defaults': dict(flows=128, per=60, rate=1000, burst=1600, large=True, listen='0.0.0.0', vips=False),
 }
+
+
+SETTLED = 0.5  # s after a burst for the proxy to owe nothing of it
+DOWN = '{direction="down"}'
+FULL = 'udp_failed{direction="down",reason="send_buffer_full"}'
+FAILED = tuple('udp_failed{direction="down",reason="%s"}' % r
+               for r in ('message_size', 'local_resource', 'interrupted', 'socket', 'short'))
+
+
+def tbf_of(lab):
+    tbf = [x for x in json.loads(lab.sh('H', 'tc -s -j qdisc show dev out')) if x.get('kind') == 'tbf']
+    return tbf[0] if tbf else dict(qlen=0, drops=None)
 
 
 def pressure_case(g, args, lab, workdir, uid, gid, name, shaped):
@@ -925,13 +941,18 @@ def pressure_case(g, args, lab, workdir, uid, gid, name, shaped):
             send_all(backend, payload, peers[i])
             if spec['large'] and i == flows - 1:
                 time.sleep(0.0004)
-        # The most replies the proxy held at once soon after the burst: one
-        # early sample can land before the proxy has taken the burst in. The
-        # client sockets have room for all of it meanwhile.
-        sampled = 0
-        for _ in range(15):
-            sampled = max(sampled, proxy.metrics().get('bufs_held', 0))
-            time.sleep(0.02)
+        # When the proxy has taken the burst in and owes nothing of it, and
+        # whether the path was still blocked then.
+        burst_end = time.monotonic()
+        while True:
+            now = proxy.metrics()
+            owed = dict(taken_in=now['udp_packets_down'] - before['udp_packets_down'], held=now['bufs_held'],
+                        pending=now['udp_pending' + DOWN])
+            settled = owed == dict(taken_in=len(expected), held=0, pending=0)
+            if settled or time.monotonic() > burst_end + SETTLED:
+                break
+            time.sleep(0.005)
+        owed.update(settled_ms=round((time.monotonic() - burst_end) * 1000, 1), qlen=tbf_of(lab)['qlen'] if shaped else None)
         seen, bad = set(), []
         last = time.monotonic()
         while time.monotonic() - start < 30:
@@ -960,36 +981,58 @@ def pressure_case(g, args, lab, workdir, uid, gid, name, shaped):
                 seen.add(t)
         elapsed = time.monotonic() - start
         after = proxy.metrics()
-        d = delta(before, after, ('udp_packets_down', 'udp_dropped', 'udp_oversized', 'buf_exhausted') + ERROR_COUNTERS)
+        completed = 'udp_local_completed' + DOWN
+        d = delta(before, after, ('udp_packets_down', 'udp_dropped', 'udp_oversized', 'buf_exhausted', completed, FULL) + FAILED + ERROR_COUNTERS)
         qdrops = None
         if shaped:
-            q = json.loads(lab.sh('H', 'tc -s -j qdisc show dev out'))
-            tbf = [x for x in q if x.get('kind') == 'tbf']
-            qdrops = tbf[0]['drops'] if tbf else None
+            qdrops = tbf_of(lab)['drops']
             g.pre(case, 'no-qdisc-loss', qdrops == 0, qdisc_drops=qdrops)
         lab.enter('C')
         client_drops = udp_socket_drops()
         g.pre(case, 'observer-dropped-nothing', client_drops == 0, client_socket_drops=client_drops)
-        merged = len(set(peers)) < flows
-        if merged:
+        if len(set(peers)) < flows:
             # The proxy gave several destinations one session and shed at
             # intake: its own doing, judged by the replies below, not a
             # reason to call the run invalid.
             g.info(case, 'intake-preconditions-not-applicable', reason='destinations merged into fewer sessions',
-                   taken_in=d['udp_packets_down'], offered=len(expected), sampled_bufs_held=sampled)
+                   taken_in=d['udp_packets_down'], offered=len(expected))
         else:
             if shaped:
-                g.pre(case, 'pressure-engaged', sampled >= (4096 if spec['large'] else 256),
-                      sampled_bufs_held=sampled)
+                # Either way the pressure can show: replies dropped for want
+                # of room, or, in a proxy that is wrong, waiting for it.
+                g.pre(case, 'pressure-engaged', owed['qlen'] > 0 and (d[FULL] > 0 or owed['held'] > 0), delta=d, owed=owed)
             g.pre(case, 'whole-burst-taken-in', d['udp_packets_down'] == len(expected),
                   taken_in=d['udp_packets_down'], offered=len(expected))
         missing = len(expected) - len(seen)
-        g.info(case, 'outcome', expected=len(expected), exact=len(seen), missing=missing,
-               sampled_bufs_held=sampled, elapsed_s=round(elapsed, 3), delta=d, qdisc_drops=qdrops)
-        g.check(case, 'every-reply-delivered-exactly', missing == 0 and not bad,
-                missing=missing, counted_errors=sum(d[k] for k in ('udp_dropped',) + ERROR_COUNTERS),
-                bad=bad[:20], bad_total=len(bad))
-        g.check(case, 'no-local-errors', not any(d[k] for k in ('udp_dropped',) + ERROR_COUNTERS), delta=d)
+        g.info(case, 'outcome', expected=len(expected), exact=len(seen), not_arrived=missing,
+               owed=owed, elapsed_s=round(elapsed, 3), delta=d, qdisc_drops=qdrops)
+        if shaped:
+            g.check(case, 'nothing-held-or-pending-while-blocked', settled, owed=owed)
+            g.check(case, 'every-arrival-exact-and-once', seen and not bad, bad=bad[:20], bad_total=len(bad))
+            g.check(case, 'arrivals-are-the-completed', len(seen) == d[completed], exact=len(seen), delta=d)
+            g.check(case, 'every-missing-one-counted-full-and-dropped', missing == d[FULL] == d['udp_dropped']
+                    and not any(d[k] for k in FAILED), missing=[] if missing == d[FULL] else [missing], delta=d)
+            g.check(case, 'no-local-errors', not any(d[k] for k in ERROR_COUNTERS), delta=d)
+        else:
+            g.check(case, 'every-reply-delivered-exactly', missing == 0 and not bad,
+                    missing=missing, counted_errors=sum(d[k] for k in ('udp_dropped',) + ERROR_COUNTERS),
+                    bad=bad[:20], bad_total=len(bad))
+            g.check(case, 'no-local-errors', not any(d[k] for k in ('udp_dropped',) + ERROR_COUNTERS), delta=d)
+        # Every flow goes on, over the session it had.
+        wrong = []
+        for i, a in enumerate(sources):
+            q, r = b'after' + struct.pack('!I', i), tagged(1 << 24 | i, 200, b'after')
+            clients[i % nclients].sendto(q, (a, port))
+            ev = obs.take(lambda e: e.who == 'backend', 1.0)
+            if ev is None or ev.data != q or ev.src != peers[i]:
+                wrong.append(dict(flow=i, request=None if ev is None else ev.brief()))
+                continue
+            lab.enter('H')
+            send_all(backend, r, ev.src)
+            ev = obs.take(lambda e: e.who.startswith('client:'), 5.0)
+            if ev is None or ev.data != r or ev.who != 'client:%d' % (i % nclients) or norm(ev.src) != (a, port, 0):
+                wrong.append(dict(flow=i, reply=None if ev is None else ev.brief()))
+        g.check(case, 'every-flow-served-afterwards', not wrong, bad=wrong[:20], bad_total=len(wrong))
         obs.drain(0.1)
     finally:
         status = proxy.stop()
