@@ -67,6 +67,7 @@ loopback.
 | [0026](0026-retain-four-zero-copy-notification-slots.md) | Retain four zero-copy notification slots: eight relieved the NIC slot pressure but missed the +5% per-core payoff at both thresholds |
 | [0027](0027-kernel-support-policy.md) | Kernel support policy: floor 6.12, recommended kernel 6.18.60+, capability probes instead of `uname` |
 | [0028](0028-one-send-pipeline-per-relay-direction.md) | One send pipeline per direction owns send state, BufRing bookkeeping and evidence; the worker reserves before preparation and owns submission references |
+| [0029](0029-cells-removed.md) | Cells are removed: UDP does not wait for room, and a listener limits its own source ports |
 
 ## Reading the numbers
 
