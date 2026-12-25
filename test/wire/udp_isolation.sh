@@ -18,9 +18,9 @@ here=$(dirname "$(realpath "$0")")
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
 wire_shape=(--fields 'at_the_end blocked boot driver_sha256 exchange exit fault held_by_tcp kernel ledger limits link
-    lost_on_the_way peaks preconditions:true probe_slip_ms quiet seconds sha256 stuck')
+    lost_on_the_way peaks preconditions:true probe_slip_ms quiet roomy seconds sha256 stuck tiny')
 cases=("$@")
-[ $# -gt 0 ] || wire_cases "$here/udp_isolation.py" 6 || exit 2
+[ $# -gt 0 ] || wire_cases "$here/udp_isolation.py" 7 || exit 2
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()

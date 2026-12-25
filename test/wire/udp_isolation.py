@@ -16,16 +16,21 @@ to C (replies), to S (requests) or both. The link to Q is never shaped.
 
   replies         256 flows of one listener, whose replies all leave by its one
                   socket
-  requests_deep   160 flows, each with a socket of its own and the default send
-                  buffer, over a 64 MiB device queue that takes all of them
+  requests_deep   160 flows, each with a socket of its own whose send buffer has
+                  room for 92 datagrams, over a 64 MiB device queue that takes
+                  all of them
   requests_small  the same flows with `sndbuf 4k`
   two_listeners   two busy listeners of 256 flows each and two workers
   both_mixed      both links at once, 160 flows; datagrams of 0, 64, 1,200, the
                   most that is relayed whole, and one byte more
   stuck_tcp       `replies`, beside TCP relays whose clients do not read before
                   the relief
+  burst           none of the above: an ordinary burst is not lost. Bursts of 256
+                  replies of 1,200 bytes over 1 Gbit/s, 128 to each of two
+                  listeners and all at once, whose `sndbuf` has room for 184;
+                  then the same through two listeners with `sndbuf 1`
 
-Phases, from t0:
+Phases of all rows but `burst`, from t0:
   quiet      1 s: the flows are open, nothing is offered
   overload   5 s: 12,000 datagrams a second are offered, where the link carries
              51. A worker's 8,192 buffers are gone within 2 s if sends wait
@@ -56,6 +61,7 @@ import json
 import multiprocessing
 import os
 from pathlib import Path
+import resource
 import select
 import shutil
 import socket
@@ -81,18 +87,24 @@ IDLE_S = 3
 EXCHANGE_S = 1.0        # of a busy flow's one exchange after the relief
 RATE = 512_000          # bits a second of a congested link
 STATS = 28731
-VIPS = [('10.61.1.1', 27301), ('10.61.1.1', 27302)]
-BACKS = [('10.61.2.2', 31301), ('10.61.2.2', 31302)]
+VIPS = [('10.61.1.1', 27301 + i) for i in range(4)]
+BACKS = [('10.61.2.2', 31301 + i) for i in range(4)]
 QUDP, QTCP, STUCK = ('10.61.3.1', 27311), ('10.61.3.1', 27312), ('10.61.3.1', 27313)
 STUCK_BYTES, RELAYS = 8 << 20, 4
 
+# `sndbuf` values that every host grants (net.core.wmem_max is 212,992 or more);
+# the kernel doubles them and charges 2,304 bytes for a datagram of 1,200.
+KERNEL, ROOMY = 106_496, 212_992     # room for 92, as the kernel's own default, and for 184
+BURSTS, TINY_BURSTS = 100, 30
+
 CASES = {
     'replies': dict(flows=256, down=12000),
-    'requests_deep': dict(flows=160, up=12000),
+    'requests_deep': dict(flows=160, up=12000, sndbuf=KERNEL),
     'requests_small': dict(flows=160, up=12000, sndbuf='4k'),
     'two_listeners': dict(flows=512, down=12000, listeners=2, workers=2),
-    'both_mixed': dict(flows=160, up=5000, down=5000, mixed=True, size=4096),
+    'both_mixed': dict(flows=160, up=5000, down=5000, mixed=True, size=4096, sndbuf=KERNEL),
     'stuck_tcp': dict(flows=256, down=12000, stuck=True),
+    'burst': dict(flows=8, listeners=4, idle='60s'),
 }
 TIMELY = ' '.join(f'quiet_{kind}_on_time.{phase}' for kind in ('udp', 'tcp') for phase in PHASES)
 # fault: (its case, the checks it turns red, all and no others); none where the row is an error
@@ -115,6 +127,9 @@ FAULTS = {
     'no_route': ('replies', 'io_errors_0 one_attempt_each'),
     'killed': ('replies', 'exit_0'),
     'cut_stuck': ('stuck_tcp', 'stuck_tcp_exact'),
+    'kernel_buffer': ('burst', 'burst_all_arrive burst_none_refused'),
+    'roomy_control': ('burst', 'tiny_buffer_loses'),
+    'uncounted': ('burst', 'tiny_buffer_losses_counted'),
 }
 now = time.monotonic
 
@@ -571,9 +586,10 @@ udp_reuse_dir {plan['shm']}
 """
     if 'size' in plan:
         text += f'buffer_size {plan["size"]}\n'
-    sndbuf = f' sndbuf {plan["sndbuf"]}\n' if 'sndbuf' in plan else ''
-    for (h, p), (bh, bp) in list(zip(VIPS, BACKS))[:ls]:
-        text += f'listen udp {h}:{p} {{\n idle_timeout {IDLE_S}s\n{sndbuf} server {bh}:{bp}\n}}\n'
+    for i, ((h, p), (bh, bp)) in enumerate(list(zip(VIPS, BACKS))[:ls]):
+        size = plan['sndbufs'][i] if 'sndbufs' in plan else plan.get('sndbuf')
+        sndbuf = f' sndbuf {size}\n' if size else ''
+        text += f'listen udp {h}:{p} {{\n idle_timeout {plan.get("idle", f"{IDLE_S}s")}\n{sndbuf} server {bh}:{bp}\n}}\n'
     return text + f"""listen udp {QUDP[0]}:{QUDP[1]} {{
  idle_timeout {IDLE_S}s
  server 10.61.3.2:31311
@@ -617,6 +633,95 @@ class Roles:
             p.join()
 
 
+def start(lab, a, plan, uid, gid):
+    """zl4, with room for 4,096 threads: where sends wait the kernel can make one
+    for each, until the guest has none left for this driver's own programs."""
+    was = resource.getrlimit(resource.RLIMIT_NPROC)
+    resource.setrlimit(resource.RLIMIT_NPROC, (4096, 4096))
+    try:
+        return Proxy(lab, 'H', a.binary, a.scratch, config(plan), uid, gid, STATS, plan.get('workers', 1))
+    finally:
+        resource.setrlimit(resource.RLIMIT_NPROC, was)
+
+
+def lost_on_the_way(lab, links):
+    """What the path lost of itself, by the kernel's counts."""
+    host = snmp(lab, 'H')
+    return dict(shaper=sum(q['drops'] for q in links.values()), links=sum(link_drops(lab, n) for n in 'HCSQ'),
+                peers=sum(x[k] for x in (snmp(lab, n) for n in 'CSQ') for k in ('Udp:InErrors', 'Udp:NoPorts', 'Ip:ReasmFails')),
+                host=host['Ip:ReasmFails'] + host['Udp:InCsumErrors'])
+
+
+def burst(lab, row, a, uid, gid, shm):
+    """One burst after another, each read to its end before the next."""
+    fault, checks, pre = a.fault, row['checks'], row['preconditions']
+    roomy, tiny = KERNEL if fault == 'kernel_buffer' else ROOMY, ROOMY if fault == 'roomy_control' else 1
+    plan = dict(CASES['burst'], shm=shm, sndbufs=[roomy, roomy, tiny, tiny])
+    n, per = plan['flows'], 16
+    topology(lab)
+    backs = [lab.udp('S', socket.AF_INET, b) for b in BACKS]
+    got = Received(DOWN, [1200], (0, 0), None)
+    poll, socks, home = select.epoll(), {}, {}
+
+    def read(want, quiet):
+        """How many more came, until `want` have or none does for `quiet` seconds."""
+        before = got.n
+        while got.n - before < want and (ready := poll.poll(quiet)):
+            for fd, _ in ready:
+                s, k, f = socks[fd]
+                for m, src in many(s):
+                    got.take(m, src, k, f, src == VIPS[k])
+        return got.n - before
+    proxy = start(lab, a, plan, uid, gid)
+    try:
+        require(proxy.wait_ready(), 'zl4 serves: ' + proxy.log()[-1500:])
+        for k, back in enumerate(backs):
+            back.settimeout(2)
+            back.setsockopt(socket.SOL_SOCKET, 32, 8 << 20)     # SO_SNDBUFFORCE
+            for f in range(k * n, k * n + n):
+                s = lab.udp('C', socket.AF_INET, ('10.61.1.2', 0))
+                s.setsockopt(socket.SOL_SOCKET, 33, 8 << 20)     # SO_RCVBUFFORCE
+                poll.register(s.fileno(), select.EPOLLIN)
+                socks[s.fileno()] = s, k, f
+                s.sendto(datagram(UP[0], k, f, 0, OWN), VIPS[k])
+                m, home[f] = back.recvfrom(65536)
+                require(m == datagram(UP[0], k, f, 0, OWN), 'every flow opens')
+            back.setsockopt(socket.SOL_UDP, 103, 1200)      # UDP_SEGMENT: a flow's part leaves in one call
+        lab.sh('H', f'tc qdisc add dev down0 root tbf rate 1gbit burst 15400 limit {64 << 20}')
+        lab.enter('H')
+        full = [0]
+        for first, bursts in ((0, BURSTS), (2, TINY_BURSTS)):
+            before, arrived, size = got.n, [], 2 * n * per
+            for b in range(bursts):
+                began = now()
+                for f in range(first * n, (first + 2) * n):
+                    k = f // n
+                    backs[k].sendto(b''.join(datagram(DOWN[1], k, f, b * per + i, 1200) for i in range(per)), home[f])
+                arrived.append(read(size, .05))
+                time.sleep(max(0, began + .02 - now()))
+            read(size, .3)
+            m = scrape()
+            full.append(total(m, 'udp_failed', direction='down', reason='send_buffer_full'))
+            row['tiny' if first else 'roomy'] = dict(bursts=bursts, size=size, least=min(arrived), most=max(arrived), sent=bursts * size,
+                                                     arrived=got.n - before, refused=full[-1] - full[-2])
+        row['link'] = dict(down=shaper(lab, 'down'))
+        lost = row['lost_on_the_way'] = lost_on_the_way(lab, row['link'])
+        row['exit'] = proxy.stop()
+    finally:
+        if proxy.p.poll() is None:
+            proxy.p.kill()
+            proxy.p.wait()
+    pre['path_lost_nothing'], pre['congested'] = not any(lost.values()), True
+    roomy, tiny = row['roomy'], row['tiny']
+    checks['burst_all_arrive'] = roomy['arrived'] == roomy['sent']
+    checks['burst_none_refused'] = roomy['refused'] == 0
+    checks['tiny_buffer_loses'] = tiny['arrived'] < .9 * tiny['sent']
+    checks['tiny_buffer_losses_counted'] = tiny['sent'] - tiny['arrived'] == tiny['refused'] + (fault == 'uncounted')
+    checks['down_whole'], checks['down_right_peer'], checks['down_once'] = not got.damaged, not got.astray, not got.twice
+    checks['io_errors_0'] = total(m, 'io_errors') == 0
+    checks['exit_0'] = row['exit'] == 0
+
+
 def exercise(case, lab, row, a, uid, gid, shm, roles):
     plan = dict(dict(listeners=1, up=None, down=None, shm=shm), **CASES[case])
     fault, checks, pre = a.fault, row['checks'], row['preconditions']
@@ -634,7 +739,7 @@ def exercise(case, lab, row, a, uid, gid, shm, roles):
     lab.enter('Q')
     q_tcp, s_tcp = (socket.create_server(('10.61.3.2', p), backlog=16) for p in (31312, 31313))
     q_udp, probe = udp('Q', ('10.61.3.2', 31311), 4 << 20), udp('Q', ('10.61.3.2', 0), 4 << 20)
-    proxy = Proxy(lab, 'H', a.binary, a.scratch, config(plan), uid, gid, STATS, plan.get('workers', 1))
+    proxy = start(lab, a, plan, uid, gid)
     try:
         require(proxy.wait_ready(), 'zl4 serves: ' + proxy.log()[-1500:])
         up_max, down_max = proxy.limits()[f'{VIPS[0][0]}:{VIPS[0][1]}']
@@ -722,10 +827,7 @@ def exercise(case, lab, row, a, uid, gid, shm, roles):
         read = dict(down=roles.ask('clients'), up=roles.ask('backend'))
         echoed = roles.ask('quiet_backend')
         links = {d: shaper(lab, d) for d in shaped}
-        host = snmp(lab, 'H')
-        lost = dict(shaper=sum(q['drops'] for q in links.values()), links=sum(link_drops(lab, n) for n in 'HCSQ'),
-                    peers=sum(x[k] for x in (snmp(lab, n) for n in 'CSQ') for k in ('Udp:InErrors', 'Udp:NoPorts', 'Ip:ReasmFails')),
-                    host=host['Ip:ReasmFails'] + host['Udp:InCsumErrors'])
+        host, lost = snmp(lab, 'H'), lost_on_the_way(lab, links)
         if fault == 'killed':
             proxy.p.kill()
         row['exit'] = proxy.stop()
@@ -831,7 +933,10 @@ def main():
         require(uid and os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net'), 'an unprivileged user and a namespace of its own')
         require(Path('/sys/module/sch_tbf').exists(), 'sch_tbf must be preloaded')
         require(a.fault is None or FAULTS[a.fault][0] == a.case, f'--fault {a.fault} is for another case')
-        exercise(a.case, lab, row, a, uid, gid, shm, roles)
+        if a.case == 'burst':
+            burst(lab, row, a, uid, gid, shm)
+        else:
+            exercise(a.case, lab, row, a, uid, gid, shm, roles)
         row['failed'] = sorted(k for k, v in row['checks'].items() if v is not True)
         lacks = sorted(k for k, v in row['preconditions'].items() if v is not True)
         if row['failed'] and row['preconditions']['congested']:
