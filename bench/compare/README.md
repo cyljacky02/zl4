@@ -17,9 +17,9 @@ will replace it: until then nothing here can be counted.
 
 | Step | Command | Where | Minutes |
 | --- | --- | --- | --- |
-| 1 | `build.sh ZIG SOURCE.tar $C OUT`, and again with `test/wire/movement-test-adapter.diff` | one arm64 guest | 2 |
+| 1 | `build.sh ZIG SOURCE.tar $C OUT` | one arm64 guest | 1 |
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
-| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter` | an arm64 guest per kernel | 30 + 7 |
+| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT` | an arm64 guest per kernel | 30 |
 | 4 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
 | 5 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 
@@ -27,8 +27,7 @@ will replace it: until then nothing here can be counted.
 tables: `harness/analyse.py $E/comparison/N/rows.jsonl.gz $E/comparison/N/SESSION.json`.
 
 Steps 3 and 4 go by the contract's rule on the host's load. Each set, that
-is each word after `OUT` in step 3 and the comparison, has a place of its
-own, `1` and then `2` if that was void, and there a log:
+is step 3 on one kernel and the comparison, has a place of its own, `1` and then `2` if that was void, and there a log:
 
 1. `hostload.sh PLACE/hostload.log &`, and wait until that file is there: the
    host has then been quiet for ten minutes;

@@ -29,9 +29,9 @@ import analyse  # noqa: E402
 
 COMMIT = pwt.REV
 TRIPLE = ' -Dtarget=aarch64-linux.5.10...7.2-musl -Dcpu=generic+lse'
-REQUIRED = q.PRODUCT, q.LAB
-KEPT = [n for n in q.PRODUCT if n in pw.SUITES], {k: [n for n in s if n in pw.SUITES] for k, s in q.LAB.items()}
-ABSENT = sorted({*q.PRODUCT, *sum(q.LAB.values(), [])} - set(pw.SUITES))
+REQUIRED = q.PRODUCT
+KEPT = [n for n in q.PRODUCT if n in pw.SUITES]
+ABSENT = sorted({*q.PRODUCT} - set(pw.SUITES))
 
 
 def write(path, value):
@@ -274,7 +274,7 @@ def pack(d, lane_dir):
 def evidence(e):
     """Everything the contract asks for."""
     binary = {}
-    for name, path in dict(x86='ci/process-wire-binary-1/zl4', product='bin/aarch64/zl4', adapter='bin/aarch64/zl4-adapter').items():
+    for name, path in dict(x86='ci/process-wire-binary-1/zl4', product='bin/aarch64/zl4').items():
         data = b'\x7fELF' + name.encode() + COMMIT.encode()
         (e / path).parent.mkdir(parents=True, exist_ok=True)
         (e / path).write_bytes(data)
@@ -289,7 +289,6 @@ def evidence(e):
     for kernel in q.ARM_KERNELS:
         d = e / 'arm64' / kernel
         lane(d / 'product/1', kernel, binary['product'], 'aarch64', names, TRIPLE)
-        lane(d / 'adapter/1', kernel, binary['adapter'], 'aarch64', q.only('adapter').split(','), ' TEST-ADAPTER-172-movement' + TRIPLE, q.only('adapter'))
     comparison(e / 'comparison/1', binary['product'])
 
 
@@ -466,8 +465,8 @@ CASES = {
                                      pwt.drop_status(e / 'arm64/6.12.115/product/1/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
     'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/6.18.60/6.18.60/together'),
                                               pwt.drop_status(e / 'x86/6.18.60/6.18.60', 'together')), ('missing', 'together')),
-    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
+    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
@@ -476,8 +475,8 @@ CASES = {
     'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
                              ('failed', 'port_left: fail')),
     'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/6.18.68'), ('missing', 'no evidence of this environment')),
-    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/adapter/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', '2 boots')),
+    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
+        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', 'ran with boot_id')),
     'a run of another commit': (lambda e: write(e / 'ci/run.json', dict(headSha='f' * 40, conclusion='success')), ('failed', 'the run is of ' + 'f' * 40)),
     'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 6.12.115: ')),
     'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
@@ -543,7 +542,6 @@ together|together|isolation.dropped_for_want_of_room|
 health_turns|*|age: every responsive backend's last-result age matches its peer's last probe (+-60 ms)|
 control_capacity|saturate-AB-small-funded|saturated: both fresh passes, nothing unissued in the window|
 credit|strand-reuse|strand.pool_was_full|
-adapter_moves|*|[peer] A: wrong probe sequence or pressure not between probes|
 negative_policy_faults|vip_spoof|for_the_planted_reason|
 plan_wire|deadline|deadline_window|no_earlier_than_its_deadline
 aux_startup|valid|stop_within_4_5s|stop_status_0
@@ -612,7 +610,7 @@ def main():
         if not ok:
             failed.append(name)
             print('    ', detail)
-    q.PRODUCT, q.LAB = KEPT
+    q.PRODUCT = KEPT
     real = q.candidate
     q.candidate = lambda v, commit: v.add('candidate', 'stand-in')
     real_accounted, known = q.accounted, {}
@@ -647,7 +645,7 @@ def main():
         v = q.Verdict()
         q.candidate(v, 'f' * 40)
         say('an unknown commit fails', [p[2] for p in v.pieces] == ['failed'], v.pieces)
-        q.PRODUCT, q.LAB = REQUIRED
+        q.PRODUCT = REQUIRED
         v, _ = q.verdict(COMMIT, whole)
         lost = {p[1] for p in v.pieces if p[2] == 'missing' and 'no such suite in this tree' in p[3]}
         say(f'every suite not merged yet is missing: {", ".join(ABSENT) or "none"}', lost == set(ABSENT) and not v.go, sorted(lost))
@@ -656,7 +654,7 @@ def main():
     bad = [f'{s}: {rx.pattern}' for s, _, rx in pw.of_time() if '.*' in rx.pattern.replace('\\.', '') and why_of(s, rx) != 'gave up' or s == '*']
     say('every check of the list of time checks is there by its own name', not bad, bad)
     text = (q.ROOT / q.CONTRACT).read_text()
-    lost = [n for n in dict.fromkeys(q.PRODUCT + sum(q.LAB.values(), [])) if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
+    lost = [n for n in q.PRODUCT if f'`{n}`' not in text and not (n.startswith('negative_') and '`negative_*`' in text)]
     say('the contract names every suite required', not lost, lost)
     asked = [tuple(shlex.split(x.replace('\\\n', ' ').replace('$expected', '21'))) for x in re.findall(
         r'account-lane\.sh required "\$log"((?:[^;\\]|\\\n)*); then', (HERE / 'workflows/test.yml').read_text())]
