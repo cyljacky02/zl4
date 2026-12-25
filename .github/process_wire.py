@@ -261,7 +261,7 @@ POLICY_FAULTS = {
 TOGETHER_FAULTS = {f: ('together', reason) for f, reason in {
     'port_left': r'admission\.every_new_flow_refused', 'no_outage': r'health\.outage_seen',
     'worked_twice': r'movement\.under_the_limit', 'second_serves': r'startup\.second_start_refused',
-    'update_withheld': r'updates\.to_b', 'no_budget': r'isolation\.shed_in_its_cell',
+    'update_withheld': r'updates\.to_b', 'no_overload': r'isolation\.dropped_for_want_of_room',
     'cut_reply': r'wire\.busy_replies_whole', 'squatter': r'shutdown\.successor_serves',
     'other_digest': r'evidence\.image_is_the_named_binary'}.items()}
 SELFTESTS = 'aux_startup endpoint_claim health_judge policy_update selector_state staged_start stats_endpoint wire_verdict'

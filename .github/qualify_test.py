@@ -530,7 +530,7 @@ CASES = {
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
-    'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.shed_in_its_cell': {'ok': False}})),
+    'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.dropped_for_want_of_room': {'ok': False}})),
                                        ('failed', 'together: error')),
     'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
                              ('failed', 'port_left: fail')),
@@ -619,7 +619,7 @@ lifecycle_receipts|overflow_pipe|overflowed|
 lifecycle_receipts|upstream_refused|injected_as_planned|
 policy_update|health_delay|health_delay.s1_up_again|
 together|together|health.outage_seen|
-together|together|isolation.shed_in_its_cell|
+together|together|isolation.dropped_for_want_of_room|
 health_turns|*|age: every responsive backend's last-result age matches its peer's last probe (+-60 ms)|
 control_capacity|saturate-AB-small-funded|saturated: both fresh passes, nothing unissued in the window|
 credit|strand-reuse|strand.pool_was_full|
