@@ -175,7 +175,7 @@ def cell(case, share):
 
 
 def comparison(root, sha):
-    ids = {'zl4': dict(sha256=sha, version=[f'zl4 1 ({COMMIT}){TRIPLE}']), 'nginx': dict(sha256='ee' * 32)}
+    ids = {'zl4': dict(sha256=sha, version=[f'zl4 1 ({COMMIT}){TRIPLE}']), 'zl4-main': dict(sha256='cc' * 32), 'zl4-cell': dict(sha256='dd' * 32), 'nginx': dict(sha256='ee' * 32)}
     env = dict(kernel='6.18.68-generic', boot='b', harness_sha256={f.name: q.sha256(f.read_bytes()) for f in analyse.HERE.iterdir() if f.is_file()})
     rows = []
 
@@ -183,7 +183,7 @@ def comparison(root, sha):
         n = sum(r['case'] == case for r in rows)
         rows.append(dict(id=f'{case}.{n}', case=case, status='ok', invalid=[], failures=[], params=dict(contender=name), seconds=9.5,
                          env=env | dict(utc=time.strftime('%FT%TZ', time.gmtime(T0 + 10 * len(rows) + 10))), mem_events=dict(oom_kill=0),
-                         identity=dict(binary_sha256=None if name == 'direct' else ids['nginx' if name == 'nginx' else 'zl4']['sha256'])) | kw)
+                         identity=dict(binary_sha256=None if name == 'direct' else ids['zl4' if name == 'zl4-aa' else name]['sha256'])) | kw)
     for case, (_, args, _) in analyse.controls.CASES.items():
         add(case, args['name'], **control(case, args['name']))
     for w, cond, name in analyse.order():
@@ -461,6 +461,7 @@ CASES = {
         verdict='error', driver_rc=1, checks=None, error='proxy exited -11 before ready'))), ('failed', 'proxy exited -11')),
     'a void set without rows': (all_of(again(SET), relog(SET, **BUSY), lambda e: shutil.rmtree(e / SET / '1/6.12.115')), None, 'it kept no rows'),
     'a wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4')), ('failed', 'W2-o1-zl4.0: quiet-udp: 1 foreign')),
+    'the cell version\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4-cell')), None, 'W2-o1-zl4-cell.0: quiet-udp: 1 foreign'),
     'NGINX\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('nginx')), None, 'W2-o1-nginx.0: quiet-udp: 1 foreign'),
     'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/6.12.115/product/1/6.12.115/stop_deadline'),
                                      pwt.drop_status(e / 'arm64/6.12.115/product/1/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
@@ -507,7 +508,7 @@ CASES = {
     # What the contract has reported of every cell, one figure of each kind gone.
     'no count of what the kernel dropped': (without('W2-o1-zl4', 'rejected', '8102', 'up', 'kernel'), ('failed', 'no rejected work of 8102 up: kernel')),
     'no count of what TCP clients were told': (without('W2-oc-nginx', 'rejected', '8003', 'told', 'reset'), ('failed', 'no rejected work of 8003: reset')),
-    'no count of duplicates': (without('W3-udp-zl4-2p', 'services', 'quiet-udp', 'dup'), ('failed', 'no quiet-udp: dup')),
+    'no count of duplicates': (without('W3-udp-zl4-cell', 'services', 'quiet-udp', 'dup'), ('failed', 'no quiet-udp: dup')),
     'memory without the kernel\'s queues': (without('W2-o1-zl4', 'memory', 'at_peak', 'udp_send_queues'), ('failed', 'no memory at its peak: udp_send_queues')),
     'a phase without its memory': (without('W3-churn-zl4', 'memory_by_phase', 'during'), ('failed', 'no memory during the overload: median, peak')),
     'no tail': (without('W1-up64k-zl4', 'account', 'by_size', 0, 'rtt_us', 'p999_all'), ('failed', 'no latency with missing messages at infinity')),
@@ -638,7 +639,7 @@ def main():
             void = [r for p in v.pieces if p[2] == 'void' for r in p[3]]
             words = want if isinstance(want, str) else 'more often in o1/quiet-tcp'
             hit = isinstance(want, tuple) and any(state == want[0] and (want[1] in what or any(want[1] in r for r in reasons)) for _, what, state, reasons in bad)
-            ok = not v.go and hit if isinstance(want, tuple) else v.go and len(said) == 2 and words in said[0]
+            ok = not v.go and hit if isinstance(want, tuple) else v.go and len(said) == 3 and words in said[0]
             say(name, bool(ok) and (any(listed[0] in r for r in void) if listed else not void or bool(hit)), (bad[:4] or said, void[:3]))
             shutil.rmtree(e)
         # What the stand-in hid.

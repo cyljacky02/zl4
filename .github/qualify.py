@@ -439,7 +439,7 @@ def comparison(v, root, commit, digest):
             bad += [f'{n} {way}: {a[way][k]} {k} messages' for n, a in analyse.services(r).items() for way in ('up', 'down')
                     for k in ('dup', 'corrupt') if (a.get(way) or {}).get(k)]
             red += [f'{r["id"]}: {x}' for x in bad]
-            if str(r['params'].get('contender')).startswith('zl4'):
+            if r['params'].get('contender') in ('zl4', 'zl4-aa'):  # an old version's fault is not the candidate's
                 wrong += [f'{r["id"]}: {x}' for x in bad if not SLOW.search(x)]
         return red or ([] if rows_in(d) else ['it kept no rows']), wrong
     root = the_set(v, 'comparison', root, 'session', ran, ended, reading) or root / 'none'

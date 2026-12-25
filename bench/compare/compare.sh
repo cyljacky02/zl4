@@ -2,7 +2,8 @@
 # The comparison, from an arm64 Mac with Lima 2.x. GUEST is a name for a guest of its own.
 #
 #   compare.sh GUEST up                                        creates it: 4 vCPU, 3 GiB, pinned image and kernel
-#   compare.sh GUEST setup ZL4_BINARY COMMIT                   this directory, the frozen binary, NGINX and the load programs
+#   compare.sh GUEST setup ZL4_BINARY COMMIT MAIN CELL         this directory, the frozen binary, those of main (dba2290b) and of the
+#                                                              cell version (f2a351e7), NGINX and the load programs
 #   compare.sh GUEST smoke [run.py smoke options]              short cells, never counted
 #   compare.sh GUEST counted "WHO GRANTED THE WINDOW, WHEN" COMMIT OUT_DIR
 #
@@ -23,8 +24,9 @@ case $what in
   setup)
     guest rm -rf /tmp/zl4-193-setup; guest mkdir /tmp/zl4-193-setup
     tar --no-xattrs --no-mac-metadata -C "$here" -cf - harness vm plan.json | guest tar -xf - -C /tmp/zl4-193-setup
-    limactl copy "$1" "$G:/tmp/zl4-193-setup/zl4"
-    guest bash /tmp/zl4-193-setup/vm/setup.sh /tmp/zl4-193-setup/zl4 "$2" ;;
+    d=/tmp/zl4-193-setup
+    limactl copy "$1" "$G:$d/zl4"; limactl copy "$3" "$G:$d/zl4-main"; limactl copy "$4" "$G:$d/zl4-cell"
+    guest bash $d/vm/setup.sh $d/zl4 "$2" $d/zl4-main $d/zl4-cell ;;
   smoke) guest "${driver[@]}" smoke "$@" ;;
   counted)
     window=$1 commit=$2 out=$3

@@ -238,8 +238,9 @@ class Contender:
 
 
 class Zl4(Contender):
-    """The candidate: one pool of relay buffers for every listener, default send buffers."""
+    """The candidate, with its defaults."""
     name = binary = "zl4"
+    cells, reuse_dir = False, True
     QUIET = (8001, 8101)  # the quiet services' ports (steady.TCPQ, UDPQ)
 
     def write(self, g):
@@ -250,32 +251,32 @@ class Zl4(Contender):
         os.mkdir(reuse, 0o700)
         shutil.chown(reuse, USER, USER)
         t = [f"workers {self.w}", "affinity on", f"max_conns {o.get('max_conns', SESSION_CAP)}", f"buffers {buffers}", f"stats 127.0.0.1:{o.get('stats', 9600)}",
-             "drain_timeout 10s", f"udp_reuse_dir {reuse}"]
+             "drain_timeout 10s", *([f"udp_reuse_dir {reuse}"] if self.reuse_dir else [])]
+        busy = [lp for p, lp, _ in self.sv if p == "udp" and lp not in self.QUIET] if self.cells else []
+        if busy:
+            t += ["cell busy {", "    guarantee enforced", "    overload shed", f"    max_buffers {buffers * 7 // 8}", "}"]
         for p, lp, b in self.sv:
-            t += [f"listen {p} {P_IP}:{lp} {{", *(["    backlog 65535", "    idle_timeout 10m"] if p == "tcp" else ["    idle_timeout 60s"]), f"    server {b}", "}"]
+            t += [f"listen {p} {P_IP}:{lp} {{", *(["    cell busy", "    sndbuf 1"] if lp in busy else []), *(["    backlog 65535", "    idle_timeout 10m"] if p == "tcp" else ["    idle_timeout 60s"]), f"    server {b}", "}"]
         return self.cfg(f"zl4-{o.get('part', g)}.conf", "\n".join(t) + "\n")
 
     def argv(self, g):
-        return [f"{BIN}/zl4", "-c", self.write(g)]
+        return [f"{BIN}/{self.binary}", "-c", self.write(g)]
 
     def is_ready(self, g):
         return "serving: " in self.log(f"g{g}")
 
 
-class Zl4Two(Zl4):
-    """Two processes, the quiet services in one and the rest in the other, on the same CPU, with half of the relay buffers and
-    sessions each, in one cgroup."""
-    name = "zl4-2p"
+class Zl4Main(Zl4):
+    """The branch this work started from. It has no table of used source ports, so no directory for one."""
+    name = binary = "zl4-main"
+    reuse_dir = False
 
-    def start(self, timeout=20):
-        every = self.sv
-        for i, part in enumerate(q for q in ([s for s in every if s[1] in self.QUIET], [s for s in every if s[1] not in self.QUIET]) if q):
-            self.sv, self.opt = part, dict(buffers=BUFFERS // 2, max_conns=SESSION_CAP // 2, stats=9600 + i, part=f"part{i}")
-            p = self.launch(self.argv(0), f"part{i}")
-            if not wait_until(lambda: "serving: " in self.log(f"part{i}") or p.poll() is not None, timeout) or p.poll() is not None:
-                raise RuntimeError(f"zl4-2p part {i}: " + self.tail(f"part{i}"))
-        self.sv = every
-        return self.procs[0]
+
+class Zl4Cell(Zl4):
+    """The cell version, f2a351e7, with the profile it was judged by: every busy UDP listener in one enforced cell whose cap leaves
+    the others an eighth of the arena, and the smallest send buffer, so that its replies queue where the cap counts them."""
+    name = binary = "zl4-cell"
+    cells = True
 
 
 class Nginx(Contender):
@@ -306,7 +307,7 @@ class NginxAlt(Nginx):
     multi_accept = "on"
 
 
-CONTENDERS = {c.name: c for c in (Zl4, Zl4Two, Nginx, NginxAlt)}
+CONTENDERS = {c.name: c for c in (Zl4, Zl4Main, Zl4Cell, Nginx, NginxAlt)}
 
 
 # ---- load --------------------------------------------------------------------------
