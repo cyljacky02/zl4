@@ -160,10 +160,6 @@ CASES = {
         f'config_range: check_and_start: {NOT_THOSE}lacks 1: ' + names('config_range', 'check_and_start', IDENT)[0]]),
     'pass with a check more': (lambda d: edit_rows(d, 'config_range', renamed(lambda n: [*n, 'new'])), [
         f'config_range: check_and_start: {NOT_THOSE}has beyond them 1: new']),
-    'pass with the checks of another kernel': (lambda d: edit_rows(d, 'plan_wire', lambda rows: [
-        x | dict(checks=dict.fromkeys(names('plan_wire', 'optional_kernel', IDENT | dict(kernel='6.18.60')), True))
-        if x['case'] == 'optional_kernel' else x for x in rows]),
-        [f'plan_wire: optional_kernel: {NOT_THOSE}lacks 3: names_feature; no_inet_bind; refused, and has beyond them 2: clean_exit; served']),
     'pass with other readings in its checks': (lambda d: edit_rows(d, 'udp_accounting', renamed(
         lambda n: [x.replace('got ', 'got 9') for x in n])), []),
     'skipped case': (lambda d: edit_rows(d, 'udp_accounting', first(verdict='skip')), ['udp_accounting: cohort: skipped']),
@@ -174,8 +170,7 @@ CASES = {
     'wrong kernel': (lambda d: (ident(d, kernel='6.18.60-061860-generic'),
                                 [edit_rows(d, n, lambda r: [x | dict(kernel='6.18.60-061860-generic') if 'kernel' in x else x for x in r])
                                  for n in LANE]),
-                     ['wrong kernel: booted 6.18.60-061860-generic, not 6.12.115',
-                      f'plan_wire: optional_kernel: {NOT_THOSE}lacks 2: clean_exit; served, and has beyond them 3: names_feature; no_inet_bind; refused']),
+                     ['wrong kernel: booted 6.18.60-061860-generic, not 6.12.115']),
     'row from another kernel': (lambda d: edit_rows(d, 'plan_wire', first(kernel='6.18.60-061860-generic')),
                                 [f'plan_wire: dual_tcp: ran with kernel 6.18.60-061860-generic, not {KERNEL}']),
     'row from another boot': (lambda d: edit_rows(d, 'plan_wire', first(boot_id='x')), [f'plan_wire: dual_tcp: ran with boot_id x, not {BOOT}']),

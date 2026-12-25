@@ -488,32 +488,6 @@
    },
    {
     "cases": "optional_kernel",
-    "where": {
-     "kernel": "6.12"
-    },
-    "checks": [
-     "check_ok",
-     "names_feature",
-     "no_inet_bind",
-     "refused"
-    ]
-   },
-   {
-    "cases": "optional_kernel",
-    "where": {
-     "kernel": "6.18"
-    },
-    "checks": [
-     "check_ok",
-     "clean_exit",
-     "served"
-    ]
-   },
-   {
-    "cases": "optional_kernel",
-    "where": {
-     "kernel": "7.3"
-    },
     "checks": [
      "check_ok",
      "clean_exit",

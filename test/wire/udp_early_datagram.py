@@ -225,9 +225,15 @@ def hold_buffers(row):
         far, _ = srv.accept()
     far.settimeout(5)
     end = now() + 40
+    def settled():
+        # zl4 reads a stream over several laps (tcp.recv_turn), each held here.
+        have = None
+        while have != (have := scrape()['bufs_held']):
+            time.sleep(3.2 * HELD_MS / 1e3)
+        return have
     # Each 2,048 bytes take a buffer once the sockets on the way are full. The
     # last few one by one: a stream may be read in other pieces than it was sent.
-    while (have := scrape()['bufs_held']) != 63:
+    while (have := settled()) != 63:
         require(have < 63 and now() < end, f'63 of 64 buffers are held: {have}')
         far.sendall(b'h' * 2048 * (max(1, 60 - have) if have < 60 else 1))
         time.sleep(3.2 * HELD_MS / 1e3)
