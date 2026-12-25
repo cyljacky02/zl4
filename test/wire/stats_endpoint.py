@@ -444,7 +444,9 @@ USER_NOTIF_FLAG_CONTINUE = 1
 def seccomp_read_1024(action, listener=None):
     """preexec_fn installing a filter that answers read(fd, buf, 1024) with
     `action` and lets everything else through. With `listener` (a socket),
-    the filter's user-notification descriptor is sent over it."""
+    the filter's user-notification descriptor is sent over it. The loader of
+    glibc 2.44 reads 1024 bytes of each library too, so there strace itself
+    does not start (status 127): these cases need an older one."""
     return ax.seccomp_arg('read', action, arg=2, value=1024, listener=listener)
 
 
