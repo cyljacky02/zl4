@@ -1,2 +1,0 @@
-FAIL many:fwd:BQ (exit 1)
-FAIL many:rev:QB (exit 1)

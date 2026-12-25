@@ -1,7 +1,0 @@
-2026-12-20T13:17:20Z
-Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
-0.17.0
-c1fae8bdf69f97792694405ae7a6c672b0a8f597b30b1ed9543947dff633f1b7  /home/bread.guest/z167-lab/170-inputs/tree-mut-declorder-93e633b.tgz
-commit=mut-declorder
-b5c2f13065fb5a059049a6272de4476dfaeb4883b10fc20982c26c6b6ea858be  zig-out/bin/zl4

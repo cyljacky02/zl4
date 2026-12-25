@@ -1,2 +1,0 @@
-scope_v6_tcp           fail   ['check_refused', 'exited_by_itself', 'same_error_lines', 'names_endpoints', 'no_inet_bind', 'no_client_answered', 'no_backend_receipt']
-disjoint_v6            pass

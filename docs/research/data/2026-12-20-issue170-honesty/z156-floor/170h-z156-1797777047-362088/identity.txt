@@ -1,9 +1,0 @@
-2026-12-20T14:30:47Z
-Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
-0.17.0
-76b975f04791adbbd58baa5f70ef4329b45d5174fc048d61cf6eae3061b35d46  /home/bread.guest/z167-lab/170h-inputs/2dcedd3.tgz
-1a435f28fc7c961787c6a288dadd6d2b9f9d927e7d7db5e951bd3f691d9673ff  /home/bread.guest/z167-lab/170h-inputs/h-run.sh
-commit=2dcedd3
-build_s=12
-37536d2d914a6fea6f583abc25efa3feaf4645bc4769727fa2d1b9637a981df1  zig-out/bin/zl4

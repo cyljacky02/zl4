@@ -1,3 +1,0 @@
-PASS late:fwd:BQ
-PASS cutoff:fwd:BQ
-FAIL paused:fwd:BQ (exit 1)

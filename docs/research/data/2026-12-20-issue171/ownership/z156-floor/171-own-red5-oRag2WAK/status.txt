@@ -1,8 +1,0 @@
-mixed-FU 0
-mixed-UF 0
-wait-FU 0
-wait-UF 0
-precede-listener 1
-precede-stats 1
-precede-both 1
-stats-emfile 1

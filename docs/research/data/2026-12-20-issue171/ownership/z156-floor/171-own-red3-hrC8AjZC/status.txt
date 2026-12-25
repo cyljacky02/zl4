@@ -1,4 +1,0 @@
-mixed-FU 1
-mixed-UF 1
-wait-FU 1
-wait-UF 1

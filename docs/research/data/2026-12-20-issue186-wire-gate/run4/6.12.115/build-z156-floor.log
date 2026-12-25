@@ -1,7 +1,0 @@
-# Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-# boot_id 7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
-# zig 0.17.0
-1c9ffb475dd15633bd675f7c528a9bcb873b66cdc861eea0c327b8838295a48b  6b446b5/zig-out/bin/zl4
-9b3fee4a944c30ab645ef9b8e5cc7deb990bace609473da6c1a69f78e2e351d1  6b446b5/src/udp.zig
-648d3551be720d9179aa757629ff55cce998994b8ae4e8900959c00f89fd553c  6b446b5/src/sys.zig
-zl4 1.0.0-beta.1 (6b446b5) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

@@ -1,7 +1,0 @@
-Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
-ee87f85e-cbb3-4693-b763-9cfcd5366afc
-guest ip_local_port_range: 32768	60999
-8520beb9fc49d1de2ece7e572d4a7d36026102d3622063779b2cd48c55108762  /home/bread.guest/z167-lab/171-ad1-1797780428-337371/zl4-8fff9ad
-584d455563c8be7d943dc94cbf7104ac5003c820fa7ba0041d5e284ae70ef119  /home/bread.guest/z167-lab/171-ad1-1797780428-337371/src/test/wire/control_capacity_udp.py
-075eaad092b8691866d834f478a877286a87c03fc4ed5c5245964e375f5ff3c3  test/wire/control_capacity_udp.sh
-zl4 1.0.0-beta.1 (8fff9ad) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

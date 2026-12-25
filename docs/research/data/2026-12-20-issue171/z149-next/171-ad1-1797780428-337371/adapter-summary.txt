@@ -1,4 +1,0 @@
-PASS ports:AB:small:funded
-PASS ports:AB:small:unfunded
-FAIL late:AB:small:funded (exit 1)
-FAIL late:AB:small:unfunded (exit 1)
