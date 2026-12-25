@@ -22,8 +22,11 @@ packets lost by the guest itself, none of zl4's. The burst row was changed
 from 1 Gbit/s to 100 Mbit/s for it, which lets less of a burst drain while it
 comes. Then, on 7.3.11, every correctness suite once before and once
 after the limit on a TCP receive (ADR-0004), which that kernel made necessary,
-and that limit's own measurements. The bounds below were chosen with all this in sight. That is why
-nothing of it counts.
+that limit's own measurements, the comparison twice over with main and NGINX,
+and an x86_64 CI run without a fault. In the comparison one cell was worse
+than main, 64 KiB replies at 42 Gbit/s on one worker, for that limit. The
+bounds below were chosen with all this in sight. That is why nothing of it
+counts.
 
 ## What changed from version 1
 

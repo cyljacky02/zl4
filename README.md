@@ -18,8 +18,8 @@ cp zl4.conf.example zl4.conf     # then edit to taste
 ./zig-out/bin/zl4 -c zl4.conf
 ```
 
-Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
-(see *Kernel requirements*). No libc, no external packages.
+Requires Zig 0.17 and Linux 7.3; it is made for and tested on Debian 13 with
+7.3.11 (see *Kernel requirements*). No libc, no external packages.
 
 ```
   -c, --config <path>   configuration file (default: ./zl4.conf)
@@ -164,9 +164,9 @@ flows' upstream sockets. A UDP listener that does not set it asks for 512 KiB,
 which the kernel doubles: room for about 455 datagrams of 1,200 bytes, where
 the kernel's own default has room for 92. `sndbuf 0` leaves that default.
 
-- **Raise `net.core.wmem_max` to 524288 or more.** It limits what a process may
-  ask, by default to 212,992 bytes: room for 184 such datagrams. The start says
-  so when it cuts the request short. zl4 changes no host setting.
+- **`net.core.wmem_max` must be 524288 or more.** It limits what a process may
+  ask. On 7.3 it is 4 MiB unless the host sets less, so there is nothing to do.
+  The start says so when it cuts the request short. zl4 changes no host setting.
 - **A buffer is time at the link's rate.** It takes up a burst, and under
   lasting overload it is delay and nothing else: the same bytes arrive. At
   100 Mbit/s 512 KiB is 45 ms, at 1 Gbit/s 5 ms. For a slow or shaped egress
@@ -1627,15 +1627,35 @@ that waits for the receipt). zl4 makes no such promise itself.
 
 ## Kernel requirements
 
-zl4 supports Linux **6.12** and newer, and recommends **6.18.60** or newer
-(ADR-0027). CI runs the full test suite on both, and performance is measured on
-the recommended kernel.
+zl4 is made for one platform: **Debian 13 with Linux 7.3.y, now 7.3.11**
+(ADR-0027). CI runs the full test suite on that kernel, and performance is
+measured on it. Below 6.17 zl4 refuses to start; from 6.17 to 7.2 it starts and
+says that it is not tested there.
+
+Debian 13 itself has 6.12. The kernel is Debian's own build of 7.3.11: four
+packages from sid (`linux-base-`, `linux-binary-`, `linux-modules-` and
+`linux-image-7.3.11+deb14-<arch>`), with `linux-base` from trixie-backports.
+Use the standard kernel, not the `cloud` one, which has no driver for most
+physical network cards. Once trixie-backports has 7.3.11 or later, that will
+do. An apt pin keeps it at 7.3; the file's name must end in `.pref`:
+
+```
+# /etc/apt/preferences.d/zl4-kernel.pref
+Package: linux-image-* linux-base-* linux-binary-* linux-modules-* linux-headers-* linux-kbuild-* linux-perf
+Pin: version 7.3.*
+Pin-Priority: 990
+
+Package: linux-base bpftool
+Pin: release n=trixie-backports
+Pin-Priority: 990
+```
 
 At startup, before any worker exists, zl4 checks what the kernel's io_uring can
 do; it does not read the version string. It sets up a ring with the flags every
 worker ring uses, requires the setup's `IORING_FEAT_EXT_ARG` bit, lists the
 opcodes, and submits one NOP and waits for it, so a policy that refuses
-`io_uring_enter` or `io_uring_register` is caught there too.
+`io_uring_enter` or `io_uring_register` is caught there too. It asks once
+whether a multishot receive can be given a limit.
 On the same ring it checks each optional kernel feature a knob turns on: the
 opcodes for `zerocopy_min`, the setup's feature bit for `recv_bundle`, and for
 `napi_busy_poll` a registration with the settings every worker will use. The
@@ -1645,9 +1665,8 @@ workers rely on that check and do not repeat it.
   start and says which one, with the errno and the fix.
 - If an optional kernel feature a knob turns on is missing, zl4 refuses to
   start and names the knob.
-- If the kernel is older than 6.12 but has every core kernel feature (for
-  example a vendor kernel with backports), zl4 starts and logs that the kernel
-  is unsupported.
+- If the kernel is older than 7.3 but has every core kernel feature, zl4 starts
+  and logs that the kernel is unsupported.
 
 | Feature | Since | Kind |
 |---|---|---|
@@ -1655,32 +1674,29 @@ workers rely on that check and do not repeat it.
 | Provided buffer rings, multishot accept | 5.19 | core |
 | Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
 | `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
+| A limit on what a multishot receive takes in all (`optlen`): 16 full buffers of a TCP stream, then the others' turn (ADR-0004) | 6.17 | core |
 | `zerocopy_min`: `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 | optional |
 | `zl4_zc_copied`: `IORING_SEND_ZC_REPORT_USAGE`, asked on every zero-copy send | 6.2, and 6.1.y from 6.1.2 | with `zerocopy_min` |
 | `napi_busy_poll`, `napi_prefer_busy_poll`: `IORING_REGISTER_NAPI` | 6.9 | optional |
 | `recv_bundle`: `IORING_RECVSEND_BUNDLE` | 6.10 | optional |
 | `napi_tracking static`: `IO_URING_NAPI_TRACKING_STATIC` | 6.13 | optional |
 
-Core kernel features are used unconditionally, so the code needs 6.1 at the
+Core kernel features are used unconditionally, so the code needs 6.17 at the
 very least. An optional kernel feature is used only when its knob is on. If
 the kernel cannot provide it, zl4 refuses the knob at startup; it never
 ignores it silently. Defaults do not depend on the kernel.
 
-Known issues by version. These are documented, not enforced, because vendor
-kernels backport fixes into older sublevels:
+Known issues by version. These are documented, not enforced:
 
-- **Before 6.12.115, 6.18.60 and 7.2.14**, a multishot poll can lose a retry
-  wakeup (`937d38dcacd6`). Every multishot receive and accept depends on that
-  wakeup.
-  - Upstream 7.0.y reached end of life without the fix.
-  - Ubuntu 26.04's 7.0.0-42.42 does not carry it either.
-- **`recv_bundle` on 6.12.y below 6.12.36**: bundles never form, because the
-  retry chain arrived in .36. The symptom is a bundle span of exactly 1.0
-  (ADR-0020).
-- **`napi_tracking dynamic` before 6.12.115, 6.18.60 and 7.2.14**: tracked
-  NAPI ids never expire (`9c151648780d`).
-- **6.1**: there is no inline multishot retry cap (`76b367a2d831`, in 6.6.y
-  from 6.6.17), so one flooding connection can monopolise a worker.
+- **Before 7.3.2**, a multishot poll can lose a retry wakeup (`937d38dcacd6`,
+  7.3.1), on which every multishot receive and accept depends, and the worker's
+  own wakeup can be lost (`8257f6ec45ee`).
+- **Before 7.3.9**, a ring can be freed too early as its worker ends
+  (`0e433c705aff`).
+- **`recv_bundle` before 7.3.10**: a bundle can end early (`493c20769696`).
+- **`napi_tracking dynamic` before 7.3.2**: tracked NAPI ids never expire
+  (`9c151648780d`).
+- **7.4** is not tested.
 
 ### Deployment: io_uring must be allowed
 
@@ -1967,7 +1983,7 @@ every queue. **Static is
 the recommended mode wherever `napi_busy_poll` is on and the kernel allows
 it**: the numbers stay inside the spread and the polled set stops depending
 on traffic history. The default stays `dynamic`: `static` needs 6.13, above
-the 6.12 floor, and defaults do not depend on the kernel (ADR-0027).
+the floor of then, and defaults do not depend on the kernel (ADR-0027).
 
 **System limits** worth raising for large deployments:
 

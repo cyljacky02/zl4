@@ -9,7 +9,7 @@ The oldest Linux kernel release on which zl4 is tested and supported.
 _Avoid_: minimum kernel, practical floor, backport (for running on older kernels)
 
 **Recommended kernel**:
-The Linux kernel release on which every zl4 feature is available and on which zl4's performance evidence is measured.
+The Linux kernel release on which every zl4 feature is available and on which zl4's performance evidence is measured. Since 2026-12-26 it and the Kernel floor are the same line, 7.3 (ADR-0027).
 _Avoid_: target kernel, best kernel
 
 **Core kernel feature**:

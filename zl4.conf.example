@@ -53,7 +53,7 @@ sq_entries     4096          # io_uring submission queue depth per worker
 # polled set. Fails at startup on older kernels rather than falling back.
 # Measured equal to dynamic on tail and CPU (2026-09-03, issue #47); the
 # recommended mode when the kernel allows it.
-# The default stays dynamic: static needs 6.13, above the 6.12 floor.
+# The default stays dynamic.
 # napi_busy_poll         50us
 # napi_prefer_busy_poll  off
 # napi_tracking          dynamic
