@@ -61,15 +61,7 @@ os._exit(int(open(os.path.join(mut, 'rc')).read()))
 NOT_RUN = {
     'wire_verdict.sh': 'sourced by the runners, not one',
     'lo_steer.sh': 'called by the runners with a qdisc on lo, not one',
-    'cell_budget_lane.sh': 'builds zl4; its rows come from cell_budget.sh',
-    'cell_budget_regress.sh': 'builds zl4; it calls runners of this table',
-    'udp_retention_lane.sh': 'builds zl4; its rows come from udp_retention.sh',
 }
-# #184's matched-cost lanes: rows of their own form, judged offline by the
-# contracts' verifiers (udp_matched_cost_verify*.py), whose self-tests plant
-# the faults.
-NOT_RUN |= {f'udp_matched_cost{n}.sh': "#184's matched-cost lane, judged by its own verifiers"
-            for n in ('', '_build_v4', '_lane', '_lane_v2', '_lane_v3')}
 
 BOOL = dict(relayed=True, clean_exit=True)
 LIST = [dict(check='relayed', ok=True, detail=3), dict(check='clean exit', ok=True, detail=0)]
@@ -104,7 +96,6 @@ def specs(case_of):
         'endpoint_claim': rows_runner('endpoint_claim.sh', 'endpoint_claim.py', case_of('endpoint_claim.py'), BOOL,
                                       selftest=True, **LOGGED),
         'staged_start': rows_runner('staged_start.sh', 'staged_start.py', case_of('staged_start.py'), BOOL, **LOGGED),
-        'cell_wire': rows_runner('cell_wire.sh', 'cell_wire.py', case_of('cell_wire.py'), BOOL, **LOGGED),
         'listener_withdrawal': rows_runner('listener_withdrawal.sh', 'listener_withdrawal.py',
                                            case_of('listener_withdrawal.py'), BOOL),
         'aux_startup': rows_runner('aux_startup.sh', 'aux_startup.py', case_of('aux_startup.py'), BOOL),
@@ -160,15 +151,8 @@ def specs(case_of):
         'udp_move_refusals': dict(script='udp_move_refusals.sh', driver='udp_move_refusals.py', kept='file',
                                   argv=lambda b, o: [b, f'{o}/rows.jsonl', 'socket'], env={},
                                   row=dict(issue=172, case='socket', verdict='pass', failed=[], checks=okmap(seen=1))),
-        'recovery_capacity': dict(script='recovery_capacity.sh', driver='recovery_capacity.py', kept='file',
-                                  argv=lambda b, o: [b, f'{o}/rows.jsonl', 'product'], env={},
-                                  row=dict(issue=173, case='product', verdict='pass', failed=[], checks=okmap(seen=1))),
         'udp_reply_identity': dict(script='udp_reply_identity.sh', driver='udp_reply_identity.py', kept='ledger',
                                    argv=lambda b, o: [b, f'{o}/rows.jsonl', '--phases', 'wire'], env={}, row=None),
-        'cell_budget': dict(script='cell_budget.sh', driver='cell_budget.py', kept='file',
-                            argv=lambda b, o: [f'{o}/rows.jsonl', b, 'isolate', '--label', 'mut'], env={},
-                            row=dict(scenario='isolate', label='mut', role='requirement', verdict='pass',
-                                     violations=[], checks=BOOL)),
         'udp_blocked': dict(script='udp_blocked.sh', driver='udp_blocked.py', kept='file',
                             argv=lambda b, o: [b, f'{o}/rows.jsonl', 'stop'], env={},
                             all_cases=lambda b, o: [b, f'{o}/rows.jsonl'],
@@ -176,16 +160,12 @@ def specs(case_of):
         'credit': dict(script='credit.sh', driver='credit.py', dir='bench/wire', kept='file',
                        argv=lambda b, o: [f'{o}/rows.jsonl', b, 'zero', '--label', 'mut'], env={},
                        row=dict(scenario='zero', label='mut', verdict='pass', violations=[], checks=BOOL)),
-        'udp_retention': dict(script='udp_retention.sh', driver='udp_retention.py', kept='file',
-                              argv=lambda b, o: [f'{o}/rows.jsonl', b, 'B', 'burst', '--label', 'mut'], env={},
-                              row=dict(arm='B', scenario='burst', label='mut', role='requirement', verdict='pass',
-                                       violations=[], invalid_reasons=[], checks=BOOL)),
     }
     return s
 
 
 def ident_key(row):
-    return next(k for k in ('case', 'scenario', 'order', 'arm') if k in row)
+    return next(k for k in ('case', 'scenario', 'order') if k in row)
 
 
 def outcome_fail(row):

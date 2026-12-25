@@ -1,7 +1,0 @@
-drwxrwxr-x 0/0               0 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/
--rw-r--r-- 0/0           11358 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/LICENSE
--rw-r--r-- 0/0           64529 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/README.md
--rw-r--r-- 0/0            4942 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/RELEASE-NOTES.md
--rwxr-xr-x 0/0           68048 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/zl4
--rw-r--r-- 0/0            5465 2026-12-20 16:23 zl4-1.0.0-beta.1-x86_64-linux/zl4.conf.example
-b9c25176c8b8db858cec0c69e959dd7fd1c1e3774c737448411857db50c7b044  zl4-1.0.0-beta.1-x86_64-linux.tar.gz

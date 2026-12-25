@@ -1,8 +1,0 @@
-Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
-ee87f85e-cbb3-4693-b763-9cfcd5366afc
-Python 3.14.4
-strace -- version 6.19
-52a344b88f0fc7505f688aaebfb99d5a665b908dde79f1b6c33e176e25f3323c  $RUN/build/lab/bin/zl4
-b6169ea4b63e3c5569424584a82924aa1efe6c176a23ace829c44fade22f836e  $RUN/tree/test/wire/plan_wire.py
-b47672a4e8519d6b5ad95f5b402be00c8b5ff0fa4aa35b50f50f9848d7dbda77  $RUN/tree/test/wire/plan_wire.sh
-zl4 1.0.0-beta.1 (8dfb1d20ee5b) -Dtarget=aarch64-linux.5.10...7.2-musl

@@ -1,9 +1,0 @@
-Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
-ee87f85e-cbb3-4693-b763-9cfcd5366afc
-Python 3.14.4
-strace -- version 6.19
-b3b63474b38c2bc8fe1f235077ce34a21950fd460610761c9f7688238ece4668  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c/zig-out/bin/zl4
-ab92d72029000b8cc214fe99c823591dffd77c86cf8d372b825e761bdb492ba9  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c/test/wire/endpoint_claim.py
-3ccaabae56471949833c3107c7b4653aa92bddd33b659f20e2f90ed0d96ad889  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c/test/wire/endpoint_claim.sh
-b6169ea4b63e3c5569424584a82924aa1efe6c176a23ace829c44fade22f836e  /home/bread.guest/z167-lab/181-truth.5NzTUOAG/full-4bde01c/test/wire/plan_wire.py
-zl4 1.0.0-beta.1 (4bde01c) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

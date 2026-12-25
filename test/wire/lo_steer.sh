@@ -10,7 +10,8 @@
 # CPUs at once. On Linux 6.18.68 the data then sometimes finds no connection
 # and is answered with a reset, with no proxy anywhere: 684 of 2.7 million
 # connections, none without the qdisc and none with this. A test would blame
-# the binary for it (docs/research/data/2026-12-24-lo-qdisc-reset/).
+# the binary for it (2026-12-24-lo-qdisc-reset, in
+# docs/research/2026-12-25-issue167-evidence-archive.md).
 #
 # Receive packet steering picks the CPU from the sending socket's own hash.
 # The setting is this namespace's and ends with it: sysfs shows the devices of

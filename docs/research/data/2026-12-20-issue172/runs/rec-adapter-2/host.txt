@@ -1,6 +1,0 @@
-host: 9bfca9b70f925a62f8871306f05799ce87dddcea driver sha256 6b410ee2633a994c3c943ec7697dee67deb56c6bbda05de61a570d9425fda4b4 dirty=0
-guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 zl4=c2de4c685f36d36f5798a05ae452519ebe7f078d57acf9f43e92144af2354047 range=32768 60999
-start 2026-12-20T10:46:07Z
-case order=full-first exit=0
-case order=nonfull-first exit=0
-end 2026-12-20T10:50:56Z rc=0 range=32768 60999

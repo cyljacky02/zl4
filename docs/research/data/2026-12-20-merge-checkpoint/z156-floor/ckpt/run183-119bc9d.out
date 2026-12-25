@@ -1,6 +1,0 @@
-dir=/home/bread.guest/z167-lab/ckpt183-119bc9d-1797769798-300427
-41aaf687041f9dab1068da4266258c66e4e48b5610d950e12dd6344063a2927e  /home/bread.guest/z167-lab/ckpt-119bc9d-suite-1797769365-294060/out/bin/zl4
-bab97a7286f6a809ba5b62a4b8cde59813e870338bbdcba0c122e19d33fb7878  /home/bread.guest/z167-lab/ckpt-119bc9d-suite-1797769365-294060/src/bench/wire/credit.py
-b5f51965cce17e1e13a181dccc118a5dc6e6a0242ad16e6bf6b4f3bd226c515c  /home/bread.guest/z167-lab/ckpt-119bc9d-suite-1797769365-294060/src/bench/wire/credit.sh
-zl4 1.0.0-beta.1 (119bc9d) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3
-done Sun Dec 20 20:30:41 CST 2026

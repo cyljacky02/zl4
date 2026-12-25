@@ -1,2 +1,0 @@
-{"kind": "summary", "status": "pass", "passed": 691, "failed": 0, "invalid": 0, "phases_done": ["wire", "refusal"], "phases_not_run": []}
-udp_reply_identity rc=0 out=/home/bread.guest/z167-lab/186r2-1797756914/out/trial-6.18.68-061868-generic-wire.jsonl

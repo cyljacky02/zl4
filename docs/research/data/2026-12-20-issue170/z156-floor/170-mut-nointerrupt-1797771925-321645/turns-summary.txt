@@ -1,3 +1,0 @@
-PASS stop:fwd:BQ
-PASS stop:fwd:QB
-FAIL stop:rev:B (exit 1)

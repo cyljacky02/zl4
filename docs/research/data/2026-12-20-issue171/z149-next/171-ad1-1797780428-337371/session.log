@@ -1,5 +1,0 @@
-PASS ports:AB:small:funded
-PASS ports:AB:small:unfunded
-FAIL late:AB:small:funded (exit 1)
-FAIL late:AB:small:unfunded (exit 1)
-RUN_DIR /home/bread.guest/z167-lab/171-ad1-1797780428-337371 status 1

@@ -1,9 +1,0 @@
-lock acquired 14:07:01 lima-z149-next
-/dev/vda1        19G   11G  7.4G  60% /
-Mem:            2892         593        1464           1        1022        2299
-lane de08aec rc=0
-lane ac4757f rc=0
-== compat -t (candidate, then baseline)
-compat: 15/15 configs exit the same on candidate and baseline; []
-regress rc=0
-done 14:13:43

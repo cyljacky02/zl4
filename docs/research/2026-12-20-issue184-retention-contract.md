@@ -1,5 +1,7 @@
 # #184 contract: receive capacity versus retained UDP payloads
 
+*(2026-12-25: the record of this contract and its drivers in `test/wire/` are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 Committed **before any #184 measurement**. Parent spec #167 (G2), building on
 #182's enforced cell budgets. Base: integration `3b53574`. Scope: bounded UDP
 retention only. No NIC, Issue 77, zero-copy, ADR or policy change.

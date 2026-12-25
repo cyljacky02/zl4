@@ -1,4 +1,0 @@
-PASS late:AB:small:funded
-PASS late:BA:small:funded
-PASS late:AB:small:unfunded
-PASS ports:BA:actual:funded

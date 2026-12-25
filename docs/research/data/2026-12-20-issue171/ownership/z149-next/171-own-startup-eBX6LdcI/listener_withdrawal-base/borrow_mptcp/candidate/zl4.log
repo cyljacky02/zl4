@@ -1,2 +1,0 @@
-[error] inherited descriptor 4 ([0:0:0:0:0:0:0:0]:21000) has SO_TYPE 1, SO_PROTOCOL 262: zl4 borrows TCP listeners only
-[error] the inherited sockets were left as they were: nothing was bound, shut down or changed

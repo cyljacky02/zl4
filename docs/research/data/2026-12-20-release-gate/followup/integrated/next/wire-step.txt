@@ -1,6 +1,0 @@
-set -euo pipefail
-[[ $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
-[[ $CANDIDATE_SHA256 =~ ^[0-9a-f]{64}$ ]]
-printf '%s  %s/candidate/zl4\n' "$CANDIDATE_SHA256" "$RUNNER_TEMP" | sha256sum -c -
-chmod 0755 "$RUNNER_TEMP/candidate/zl4"
-.github/lane.sh --wire "$GITHUB_SHA" 2>&1 | tee "$RUNNER_TEMP/correctness/wire.log"

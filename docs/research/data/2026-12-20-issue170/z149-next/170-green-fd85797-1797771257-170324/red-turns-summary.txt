@@ -1,6 +1,0 @@
-FAIL many:fwd:BQ (exit 1)
-FAIL many:rev:QB (exit 1)
-FAIL scarce:fwd:BQ (exit 1)
-FAIL scarce:rev:BQ (exit 1)
-FAIL stop:fwd:BQ (exit 1)
-FAIL stop:fwd:QB (exit 1)

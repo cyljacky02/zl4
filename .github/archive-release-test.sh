@@ -34,7 +34,7 @@ reject() {
     exit 1
   fi
 }
-raw="$here/../docs/research/data/2026-12-20-release-gate/live"
+raw="$here/release-gate-test"
 file_lane() { # lane, evidence directory under $raw
   local lane=$1 file
   rm -rf "evidence/$lane"

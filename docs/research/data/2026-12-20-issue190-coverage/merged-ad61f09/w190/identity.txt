@@ -1,8 +1,0 @@
-Linux lima-z149-next 6.18.68-061868-generic #202612141042 SMP PREEMPT_DYNAMIC Mon Dec 14 16:44:05 UTC 2026 aarch64 GNU/Linux
-ee87f85e-cbb3-4693-b763-9cfcd5366afc
-Python 3.14.4
-d85ce5654e02c05c6e8f7a05550c844b3e26099d4cca3356b0d19a077f2e97f8  /home/bread.guest/z167-lab/190cov-U6Bf0e/ad61f09/bin/zl4
-14ae63f8d543f32c01d0b78c4dfc2036fd0e05dd3d89ca0b750f3874bd484e84  /home/bread.guest/z167-lab/190cov-U6Bf0e/tree/test/wire/listener_withdrawal.py
-e5dacc4053dc25598dc346d38bf5a9abcc77d4e04fbde87fcbf473a92eeb19a7  /home/bread.guest/z167-lab/190cov-U6Bf0e/tree/test/wire/listener_withdrawal.sh
-d3a40c680c205ef2dcc699818673cb92dc9fcda0b78e58254e0c195118a8f62b  /home/bread.guest/z167-lab/190cov-U6Bf0e/tree/test/wire/control_retirement.py
-zl4 1.0.0-beta.1 (ad61f09) -Dtarget=aarch64-linux.6.18.68...6.18.68-gnu.2.43 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

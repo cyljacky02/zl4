@@ -1,3 +1,0 @@
-rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e credit --burst stop
-rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e fair --waiters 8 --first short
-rc=0 /home/bread.guest/z167-lab/182-1797772200-22730/merged-f7cbd2e/zl4-f7cbd2e zero --window 1.1

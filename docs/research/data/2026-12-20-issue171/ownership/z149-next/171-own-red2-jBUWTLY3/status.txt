@@ -1,2 +1,0 @@
-mixed-FU 1
-mixed-UF 1

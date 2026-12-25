@@ -2,8 +2,8 @@
 """#172 Process / Wire: a move that local resources refuse, and a move while
 the old binding's send is still pending.
 
-Runs only on the labelled movement test adapter (see
-docs/research/data/2026-12-22-issue172-tip/): the product has no movement
+Runs only on the labelled movement test adapter
+(movement-test-adapter.diff): the product has no movement
 caller. udp_move_transactional.py covers the worker table, the source range
 and a failed connect; this driver adds the refusals it cannot force and the
 flow credit of an enforced cell (#182).

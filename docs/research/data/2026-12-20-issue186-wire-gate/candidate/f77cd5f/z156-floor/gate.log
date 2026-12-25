@@ -1,9 +1,0 @@
-Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-uid=501(bread) gid=1000(bread) groups=1000(bread),999(systemd-journal)
-               total        used        free      shared  buff/cache   available
-Mem:            2916         461        1345           1        1291        2455
-Swap:              0           0           0
-boot=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b commit=f77cd5f stage=gate
-zig-out/bin/zl4: OK
-{"kind": "summary", "status": "pass", "passed": 715, "failed": 0, "invalid": 0, "phases_done": ["wire", "refusal", "pressure"], "phases_not_run": []}
-udp_reply_identity rc=0 out=/home/bread.guest/z167-lab/186-faecd9d1-f77cd5f/rows.jsonl

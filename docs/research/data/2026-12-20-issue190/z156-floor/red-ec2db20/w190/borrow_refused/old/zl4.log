@@ -1,2 +1,0 @@
-[error] listen tcp 127.0.0.1:21000 (line 400): zl4's claim on tcp port 21000 was free, but a plain bind there answered ADDRINUSE: a socket is still bound to it. That is a previous run's listener the kernel has not retired yet, or a program that takes no zl4 claim. No listener was bound (the check's own plain binds were closed at once) and the claims were released; start again once the port is free
-[error] fatal: EndpointStillBound
