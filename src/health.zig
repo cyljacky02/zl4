@@ -385,6 +385,8 @@ const Sweep = struct {
     fn start(self: *Sweep, i: u32) bool {
         const now = sys.nowMs();
         const t = &self.targets[i];
+        const slot = &self.slots[@backingInt(t.family)];
+        slot.acquireNow();
         const rc = linux.socket(
             self.group(t).servers[t.server].check_addr.family,
             linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
@@ -396,7 +398,6 @@ const Sweep = struct {
             socketRefusal(linux.errno(rc));
         // This host's policy would refuse the slot's check as well.
         if (why != .denied) {
-            const slot = &self.slots[@backingInt(t.family)];
             if (slot.take()) |fd| {
                 // Timed anew: the search for a port that ended in vain can have
                 // taken a good part of the check's time.
@@ -874,18 +875,22 @@ const Rig = struct {
     }
 };
 
-/// No descriptor is to be had while this holds: every number below the limit is
-/// in use.
+/// No descriptor is to be had while this holds, or `spare` of them: every other
+/// number below the limit is in use.
 const NoDescriptors = struct {
     limit: linux.rlimit,
 
     fn begin() !NoDescriptors {
+        return but(0);
+    }
+
+    fn but(spare: usize) !NoDescriptors {
         var limit: linux.rlimit = undefined;
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
         const free = linux.dup(0);
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(free));
         sys.closeFd(@intCast(free));
-        const tight: linux.rlimit = .{ .cur = free, .max = limit.max };
+        const tight: linux.rlimit = .{ .cur = free + spare, .max = limit.max };
         try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
         return .{ .limit = limit };
     }
@@ -1002,6 +1007,30 @@ test "without a held slot a check that finds no descriptor is an unknown with th
     rig.run(150);
     try testing.expectEqual(@as(u32, 1), control.count(&rig.slots));
     try testing.expectEqual(upstream.Result.pass, rig.evidence(0).lastResult());
+}
+
+// A check on a socket of its own leaves its port in TIME_WAIT. Were it to take the
+// one that comes back first, the slot, asked for only every 50 ms, could miss
+// every one, and no check would be sure of its turn.
+test "what comes back while no slot is held goes to the slot, not to a check" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const up = try TestPeer.open(128);
+    defer up.close();
+    var text: [128]u8 = undefined;
+    const rig = try testing.allocator.create(Rig);
+    defer testing.allocator.destroy(rig);
+    try rig.init(try std.mem.print(&text, "listen udp 127.0.0.1:53 {{ health_interval 20ms server 127.0.0.1:{d} }}", .{up.addr.port}));
+    defer rig.deinit();
+    // Just asked for in vain, so not to be asked for by the lap.
+    const slot = &rig.slots[0];
+    slot.next_try_ms = sys.nowMs() + 10_000;
+    const one = try NoDescriptors.but(1);
+    defer one.end();
+    rig.run(200);
+    try testing.expectEqual(@as(u32, 1), control.count(&rig.slots));
+    try testing.expect(slot.checks.load(.monotonic) >= 2);
+    try testing.expectEqual(upstream.Result.pass, rig.evidence(0).lastResult());
+    try testing.expectEqual(@as(u64, 0), rig.evidence(0).unknowns());
 }
 
 test "a probe whose socket error cannot be read is unknown, never a pass" {

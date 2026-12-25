@@ -108,6 +108,14 @@ pub const Slot = struct {
         }
     }
 
+    /// Before a check opens a socket of its own: what has come back since the
+    /// last try is the slot's first.
+    pub fn acquireNow(self: *Slot) void {
+        if (self.fd >= 0) return;
+        self.next_try_ms = 0;
+        self.acquire();
+    }
+
     /// The held socket for one check, or null while it is not held or busy.
     pub fn take(self: *Slot) ?sys.fd_t {
         if (self.fd < 0 or self.busy) return null;
