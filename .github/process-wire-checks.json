@@ -9,7 +9,7 @@
  "suites": {
   "negative_driver_outputs": [
    {
-    "cases": "plan_wire staged_start listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_blocked",
+    "cases": "plan_wire staged_start listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_blocked udp_isolation udp_port_limit",
     "checks": [
      "also_ok",
      "also_status",
@@ -5768,6 +5768,272 @@
      "no_unexpected_counters",
      "trickle.arena_not_taken",
      "trickle.quiet_listener_served"
+    ]
+   }
+  ],
+  "negative_udp_isolation": [
+   {
+    "cases": "no_pressure path_loss late swallow cut_stream misread hold mute slow linger no_route killed alter misdeliver twice forget half_rate cut_stuck kernel_buffer roomy_control uncounted",
+    "checks": [
+     "its_checks_red_and_no_others",
+     "one_row",
+     "runner_failed"
+    ]
+   }
+  ],
+  "negative_udp_port_limit": [
+   {
+    "cases": "one_more no_flood stranger swallow late alter uncounted linger killed no_route wide_range one_less rested leak other_reason none_too_young fewer valid",
+    "checks": [
+     "its_checks_red_and_no_others",
+     "one_row",
+     "runner_failed"
+    ]
+   }
+  ],
+  "udp_isolation": [
+   {
+    "cases": "replies two_listeners",
+    "checks": [
+     "buffers_back_while_blocked",
+     "down_delivered_is_completed",
+     "down_goodput",
+     "down_ledger_adds_up",
+     "down_once",
+     "down_right_peer",
+     "down_whole",
+     "dropped_adds_up",
+     "every_exchange_on_time",
+     "every_flow_exchanges",
+     "every_loss_counted",
+     "exit_0",
+     "io_errors_0",
+     "no_descriptor_left",
+     "nothing_held_at_the_end",
+     "one_attempt_each",
+     "quiet_tcp_exact",
+     "quiet_tcp_on_time.after",
+     "quiet_tcp_on_time.blocked",
+     "quiet_tcp_on_time.overload",
+     "quiet_tcp_on_time.quiet",
+     "quiet_tcp_on_time.relief",
+     "quiet_udp_exact",
+     "quiet_udp_on_time.after",
+     "quiet_udp_on_time.blocked",
+     "quiet_udp_on_time.overload",
+     "quiet_udp_on_time.quiet",
+     "quiet_udp_on_time.relief",
+     "up_delivered_is_completed",
+     "up_ledger_adds_up",
+     "up_once",
+     "up_right_peer",
+     "up_whole"
+    ]
+   },
+   {
+    "cases": "requests_deep requests_small",
+    "checks": [
+     "buffers_back_while_blocked",
+     "down_delivered_is_completed",
+     "down_ledger_adds_up",
+     "down_once",
+     "down_right_peer",
+     "down_whole",
+     "dropped_adds_up",
+     "every_exchange_on_time",
+     "every_flow_exchanges",
+     "every_loss_counted",
+     "exit_0",
+     "io_errors_0",
+     "no_descriptor_left",
+     "nothing_held_at_the_end",
+     "one_attempt_each",
+     "quiet_tcp_exact",
+     "quiet_tcp_on_time.after",
+     "quiet_tcp_on_time.blocked",
+     "quiet_tcp_on_time.overload",
+     "quiet_tcp_on_time.quiet",
+     "quiet_tcp_on_time.relief",
+     "quiet_udp_exact",
+     "quiet_udp_on_time.after",
+     "quiet_udp_on_time.blocked",
+     "quiet_udp_on_time.overload",
+     "quiet_udp_on_time.quiet",
+     "quiet_udp_on_time.relief",
+     "up_delivered_is_completed",
+     "up_goodput",
+     "up_ledger_adds_up",
+     "up_once",
+     "up_right_peer",
+     "up_whole"
+    ]
+   },
+   {
+    "cases": "both_mixed",
+    "checks": [
+     "buffers_back_while_blocked",
+     "down_delivered_is_completed",
+     "down_goodput",
+     "down_ledger_adds_up",
+     "down_once",
+     "down_right_peer",
+     "down_whole",
+     "dropped_adds_up",
+     "every_exchange_on_time",
+     "every_flow_exchanges",
+     "every_loss_counted",
+     "exit_0",
+     "io_errors_0",
+     "no_descriptor_left",
+     "nothing_held_at_the_end",
+     "one_attempt_each",
+     "quiet_tcp_exact",
+     "quiet_tcp_on_time.after",
+     "quiet_tcp_on_time.blocked",
+     "quiet_tcp_on_time.overload",
+     "quiet_tcp_on_time.quiet",
+     "quiet_tcp_on_time.relief",
+     "quiet_udp_exact",
+     "quiet_udp_on_time.after",
+     "quiet_udp_on_time.blocked",
+     "quiet_udp_on_time.overload",
+     "quiet_udp_on_time.quiet",
+     "quiet_udp_on_time.relief",
+     "up_delivered_is_completed",
+     "up_goodput",
+     "up_ledger_adds_up",
+     "up_once",
+     "up_right_peer",
+     "up_whole"
+    ]
+   },
+   {
+    "cases": "stuck_tcp",
+    "checks": [
+     "buffers_back_while_blocked",
+     "down_delivered_is_completed",
+     "down_goodput",
+     "down_ledger_adds_up",
+     "down_once",
+     "down_right_peer",
+     "down_whole",
+     "dropped_adds_up",
+     "every_exchange_on_time",
+     "every_flow_exchanges",
+     "every_loss_counted",
+     "exit_0",
+     "io_errors_0",
+     "no_descriptor_left",
+     "nothing_held_at_the_end",
+     "one_attempt_each",
+     "quiet_tcp_exact",
+     "quiet_tcp_on_time.after",
+     "quiet_tcp_on_time.blocked",
+     "quiet_tcp_on_time.overload",
+     "quiet_tcp_on_time.quiet",
+     "quiet_tcp_on_time.relief",
+     "quiet_udp_exact",
+     "quiet_udp_on_time.after",
+     "quiet_udp_on_time.blocked",
+     "quiet_udp_on_time.overload",
+     "quiet_udp_on_time.quiet",
+     "quiet_udp_on_time.relief",
+     "stuck_tcp_exact",
+     "up_delivered_is_completed",
+     "up_ledger_adds_up",
+     "up_once",
+     "up_right_peer",
+     "up_whole"
+    ]
+   },
+   {
+    "cases": "burst",
+    "checks": [
+     "burst_all_arrive",
+     "burst_none_refused",
+     "down_once",
+     "down_right_peer",
+     "down_whole",
+     "exit_0",
+     "io_errors_0",
+     "tiny_buffer_loses",
+     "tiny_buffer_losses_counted"
+    ]
+   }
+  ],
+  "udp_port_limit": [
+   {
+    "cases": "flood_1w flood_2w flood_4w",
+    "checks": [
+     "answers_whole_and_to_whom_they_belong",
+     "established_flows_keep_exchanging",
+     "established_flows_on_time",
+     "every_new_flow_served_or_refused_for_the_limit",
+     "every_port_comes_back",
+     "exit_0",
+     "gauge_is_the_count_at_rest",
+     "gauge_never_above_the_limit",
+     "gauges_say_the_limit",
+     "io_errors_0",
+     "never_more_ports_than_the_limit",
+     "other_udp_listener_on_time",
+     "other_udp_listener_serves_new_clients",
+     "tcp_listener_on_time",
+     "tcp_listener_serves_new_clients"
+    ]
+   },
+   {
+    "cases": "flood_unlimited",
+    "checks": [
+     "answers_whole_and_to_whom_they_belong",
+     "established_flows_keep_exchanging",
+     "established_flows_on_time",
+     "every_port_comes_back",
+     "exit_0",
+     "io_errors_0",
+     "tcp_listener_on_time",
+     "tcp_listener_serves_new_clients",
+     "without_the_limit_the_other_is_starved"
+    ]
+   },
+   {
+    "cases": "cycles",
+    "checks": [
+     "every_port_comes_back",
+     "exit_0",
+     "never_more_ports_than_the_limit",
+     "refused_while_they_rest",
+     "resting_ports_count",
+     "the_limit_is_let_in_each_time"
+    ]
+   },
+   {
+    "cases": "refused_connect",
+    "checks": [
+     "exit_0",
+     "gauge_is_the_count_at_the_limit",
+     "nothing_held_after_the_refusals",
+     "refused_for_their_own_reasons",
+     "the_limit_is_let_in_after_them"
+    ]
+   },
+   {
+    "cases": "earlier_run",
+    "checks": [
+     "every_port_comes_back",
+     "exit_0",
+     "never_more_ports_than_the_limit",
+     "refused_while_they_rest",
+     "the_limit_is_let_in_once_they_have_rested",
+     "too_young_ports_count"
+    ]
+   },
+   {
+    "cases": "refused_config",
+    "checks": [
+     "exit_2",
+     "nothing_bound",
+     "says_why"
     ]
    }
   ]

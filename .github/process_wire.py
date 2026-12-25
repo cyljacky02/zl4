@@ -140,6 +140,12 @@ def faults(table, **kw):
                   for f, (case, _) in table.items()], adapter='policy_faults', shape=POLICY_FAULT_ROW, fails=True, **kw)
 
 
+def planted(name, table, **kw):
+    """The faults of the driver `name`, each of which must turn exactly its checks red."""
+    steps = [(f, ['bash', f'test/wire/{name}.sh', '@BIN@', f'@OUT@/run/{f}.jsonl', case], {'FAULT': f}) for case, fs in table.items() for f in fs.split()]
+    return Suite(f'{name}.sh {name}.py', ' '.join(f for f, _, _ in steps), steps, adapter=f'{name}_faults', shape=PLANTED_ROW, fails=True, **kw)
+
+
 ROWS = '@OUT@/run/rows.jsonl'
 # Root makes a loopback-only namespace; the driver runs as the user.
 NETNS = '''export ISOLATED_NET=$(readlink /proc/self/ns/net)
@@ -216,11 +222,21 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start listener_withdrawal au
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_retiring
-    udp_reply_identity udp_blocked credit'''
+    udp_reply_identity udp_blocked udp_isolation udp_port_limit credit'''
+# The two UDP drivers' own faults, by case. Which checks each turns red, and
+# that it turns no other, is the driver's to say (--faults); that there is
+# such a fault, this table's.
+ISOLATION_FAULTS = dict(
+    replies='no_pressure path_loss late swallow cut_stream misread hold mute slow linger no_route killed',
+    both_mixed='alter misdeliver twice forget half_rate', stuck_tcp='cut_stuck', burst='kernel_buffer roomy_control uncounted')
+PORT_LIMIT_FAULTS = dict(
+    flood_2w='one_more no_flood stranger swallow late alter uncounted linger killed no_route', flood_unlimited='wide_range',
+    cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young fewer', refused_config='valid')
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
 POLICY_FAULT_ROW = wv.Shape(fields='policy_case said')
+PLANTED_ROW = wv.Shape(fields='driver_case said')
 OWNERSHIP_ROW = wv.Shape(fields='''uid net pid exit stop_ms fds limit warm pressure gaps_ms
     held_at_start held_after listener_pids stats_pids metrics_start metrics_after check_sources relays cpu_s
     busiest_thread_s window_s answer_after_release_ms queued_at_stop''')
@@ -239,6 +255,8 @@ SUITES = {
         adapter='mutations', shape=CHECKS_ONLY, minutes=12),
     'negative_policy_faults': faults(POLICY_FAULTS, minutes=8),
     'negative_together': faults(TOGETHER_FAULTS, minutes=6),
+    'negative_udp_isolation': planted('udp_isolation', ISOLATION_FAULTS, minutes=9),
+    'negative_udp_port_limit': planted('udp_port_limit', PORT_LIMIT_FAULTS, minutes=4),
     'driver_selftests': Suite(
         '', SELFTESTS, [(d, in_netns(120, '', f'test/wire/{d}.py', '--selftest'), {}) for d in SELFTESTS.split()],
         adapter='status_only', shape=CHECKS_ONLY, minutes=6),
@@ -339,6 +357,11 @@ SUITES = {
         adapter='plants', ident='plant', shape=PLANT_ROW, minutes=20),
     'udp_blocked': appended('udp_blocked.sh', [('all', ['@BIN@', ROWS])], rows='release release_up expire stop cutoff cutoff_control',
                             lists='udp_blocked.py'),
+    # #167: what keeps services of one process apart without cells.
+    'udp_isolation': appended('udp_isolation.sh', [('all', ['@BIN@', ROWS])], rows='replies requests_deep requests_small two_listeners both_mixed stuck_tcp burst',
+                              lists='udp_isolation.py', minutes=5),
+    'udp_port_limit': appended('udp_port_limit.sh', [('all', ['@BIN@', ROWS])], rows='flood_1w flood_2w flood_4w flood_unlimited cycles refused_connect earlier_run refused_config',
+                               lists='udp_port_limit.py', minutes=4),
     'udp_pktinfo_required': Suite('udp_pktinfo_required.py', ' '.join(
         f'{a}/{o}/{c}' for a, opts in (('0.0.0.0', ('IP_PKTINFO',)),
                                        ('[::]', ('IP_PKTINFO', 'IPV6_RECVPKTINFO', 'IP_FREEBIND')),
@@ -402,6 +425,27 @@ def adapt_policy_faults(steps, out):
         rows.append(judged(dict(case=st['id'], policy_case=case, said=said[:600], checks=checks), {'case': st['id']},
                            0 if all(checks.values()) else 1, POLICY_FAULT_ROW))
     return rows
+
+
+def adapt_planted(driver, steps, out):
+    told = sp.run([sys.executable, '-IB', str(WIRE / driver), '--faults'], capture_output=True, text=True, check=True)
+    faults, rows = wv.loads(told.stdout), []
+    for st in steps:
+        case, red = faults[st['id']]
+        path = out / 'run' / f"{st['id']}.jsonl"
+        got = [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
+        one = got[0] if got else {}
+        failed, error = sorted(one.get('failed') or []), str(one.get('error') or '')
+        # A fault of the setup leaves a row that says nothing: an error, by its reason.
+        named = one.get('verdict') == 'fail' and failed == sorted(red.split()) if red else one.get('verdict') == 'error' and error.startswith('precondition: ')
+        checks = dict(one_row=len(got) == 1, runner_failed=st['rc'] == 1, its_checks_red_and_no_others=named)
+        rows.append(judged(dict(case=st['id'], driver_case=case, said=(error + ' ' + ' '.join(failed)).strip()[:600], checks=checks),
+                           {'case': st['id']}, 0 if all(checks.values()) else 1, PLANTED_ROW))
+    return rows
+
+
+adapt_udp_isolation_faults = functools.partial(adapt_planted, 'udp_isolation.py')
+adapt_udp_port_limit_faults = functools.partial(adapt_planted, 'udp_port_limit.py')
 
 
 def adapt_status_only(steps, out):
