@@ -4,8 +4,9 @@
 #   udp_retiring.sh ZL4 OUT.jsonl [CASE ...]
 #
 # CASE is TOPOLOGY:MODE[:k=v...], e.g. repeat:capped:spare=2:variant=fresh:rate=256,
-# simul:control:order=1-first, pinned:control:rate=0 (defaults: spare=2,
-# variant=standard, rate=256, order=0-first). Without one, the product's rows
+# simul:control:order=1-first, pinned:control:hold=0 (defaults: spare=2,
+# variant=standard, rate=256, order=0-first, hold=1; pinned is not shaped).
+# FAULT=name plants pinned's fault. Without one, the product's rows
 # (udp_retiring.py --list); the others need #172's labelled movement adapter
 # (--list-adapter).
 #
@@ -27,8 +28,8 @@ here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--outcome status --fields 'issue topology mode spare variant rate order qdisc_before qdisc_after identity config
-    initial events slots refused fresh drained late final total placement mid arrived_after_mid counterexample_fresh_refused
+wire_shape=(--outcome status --fields 'issue topology mode spare variant rate order hold qdisc_before qdisc_after identity config
+    initial events slots refused fresh drained late final total placement mid counterexample_fresh_refused
     tries exit absent:empty receipts replies icmp log_events errors:empty errors_by_category:empty' --details checks)
 cases=("$@")
 if [ ${#cases[@]} -eq 0 ]; then
@@ -40,18 +41,19 @@ for spec in "${cases[@]}"; do
   IFS=: read -r topology mode rest <<<"$spec"
   args=(--topology "$topology" --mode "$mode" --case "$spec")
   rate=256
+  [ "$topology" != pinned ] || rate=0
   if [[ -n ${rest:-} ]]; then
     IFS=: read -ra kv <<<"$rest"
     for item in "${kv[@]}"; do
       key=${item%%=*} val=${item#*=}
       case $key in
-        spare|variant|order) args+=("--$key" "$val") ;;
+        spare|variant|order|hold) args+=("--$key" "$val") ;;
         rate) rate=$val ;;
         *) echo "unknown case field $item" >&2; exit 2 ;;
       esac
     done
   fi
-  args+=(--rate "$rate")
+  args+=(--rate "$rate" ${FAULT:+--fault "$FAULT"})
   rc=0
   sudo -n timeout --kill-after=10s 150s unshare --net --fork bash -ec '
     ns=$(readlink /proc/self/ns/net)

@@ -4,11 +4,8 @@
 A replaced binding retires: it leaves lookup, but its slot, flow credit and
 the sends it still owes stay charged until its last completion, and its source
 port rests after that (udp_port_reuse.py has the rest's own cases).
-This driver makes those sends real (replies queued behind a shaped path to
-the slow client address 127.0.0.9, a one-byte `sndbuf`), moves one flow
-repeatedly through genuine health outages, and checks what the proxy says
-about active, retiring and allocatable capacity against independent
-observations: which backend saw each datagram, from which source port, which
+This driver makes such sends real and checks what the proxy says about
+active, retiring and allocatable capacity against independent observations: which backend saw each datagram, from which source port, which
 replies of which generation reached the client and when, and the proxy's
 sockets in /proc.
 
@@ -23,8 +20,17 @@ Topologies (one proxy per case, fresh namespace, nonroot proxy):
   simul   two workers. Two backlogged flows per worker on A; A goes DOWN and
           the four move back to back, worker by worker in `--order`.
   pinned  the product without a movement caller: nothing moves. The slow
-          flow's backend refuses (ICMP) while its replies are still queued,
-          so a binding retires without a move.
+          flow's backend refuses a request (ICMP) while eight more are in
+          hand, so a binding retires without a move and still owes their
+          sends. No send waits for room (the owner's decision of 2026-12-25),
+          so a binding owes one only inside a lap of its worker: the worker
+          is held there by its system calls (worker_trace.py). The backend's
+          port opens again before it goes on: all eight must arrive, from the
+          retired binding's port. `--hold 0` is the same without the hold:
+          the binding owes nothing and is gone at once. `--fault read_late`
+          lets the worker go before the reading, and the case must fail.
+`repeat` and `simul` date from sends that waited for room: replies queued
+behind a shaped path to the slow client address 127.0.0.9, a one-byte `sndbuf`.
 Only `pinned` runs on the product. The product moves no flow, so `repeat` and
 `simul` need #172's movement test adapter, a labelled build that this tree
 does not make (docs/research/data/2026-12-22-issue187/): `--list` names the
@@ -53,6 +59,9 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_trace  # noqa: E402  pinned: the held worker
+
 HOST = '127.0.0.1'
 SLOW = '127.0.0.9'
 VIP = (HOST, 62700)
@@ -68,7 +77,7 @@ LEGACY = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_p
           'stale_gen', 'stale_free', 'udp_moves_attempted', 'udp_moves_deferred', 'udp_moves_failed',
           'udp_rejected{direction="up",reason="move"}', 'udp_rejected{direction="down",reason="closing"}',
           'udp_flows_refused{reason="sessions"}', 'udp_flows_refused{reason="cell_flows"}',
-          'cell_flows{cell="svc"}')
+          'udp_pending{direction="up"}', 'udp_pending{direction="down"}', 'cell_flows{cell="svc"}')
 MOVE_REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket', 'source',
                 'connect', 'cell_flows', 'reuse_distance', 'budget', 'buffers', 'submission')
 # #187 series: absent before it.
@@ -78,7 +87,8 @@ RETIRING = ('udp_sessions_retiring', 'udp_sessions_allocatable', 'udp_sessions_a
             'cell_moves_deferred{cell="svc",scope="flow"}', 'cell_moves_deferred{cell="svc",scope="cell"}',
             'udp_ports_resting', 'cell_ports_resting{cell="svc"}')
 ADAPTER = 'TEST-ADAPTER-172-movement'
-PRODUCT_ROWS = ('pinned:control', 'pinned:control:rate=0')
+PRODUCT_ROWS = ('pinned:control', 'pinned:control:hold=0')
+IN_HAND = 8  # requests, when `pinned` retires a binding
 ADAPTER_ROWS = tuple(f'repeat:{m}:spare={s}:variant={v}:rate={r}' for m, s, v, r in (
     ('control', 1, 'fresh', 256), ('control', 2, 'fresh', 256), ('capped', 1, 'fresh', 256), ('capped', 2, 'fresh', 256),
     ('capped', 2, 'standard', 256), ('capped', 2, 'quiet', 256), ('control', 2, 'quiet', 256), ('capped', 2, 'standard', 0),
@@ -376,6 +386,10 @@ def config_for(args, workers, per_worker):
     if args.mode == 'capped':
         retire = '\n flow_max_retiring 1' if args.topology == 'repeat' else '\n max_retiring 1'
     checks = {k: f' check={CHECKS[k][0]}:{CHECKS[k][1]}' for k in CHECKS}
+    # `pinned` needs neither: nothing moves, and nothing waits for room.
+    cell = member = ''
+    if args.topology != 'pinned':
+        cell, member = f'cell svc {{\n guarantee enforced\n max_flows 1000{retire}\n}}\n', ' cell svc\n sndbuf 1\n'
     return f'''workers {workers}
 affinity off
 max_conns {workers * per_worker}
@@ -384,14 +398,8 @@ buffer_size 2048
 sq_entries 256
 tick 20ms
 stats {STATS[0]}:{STATS[1]}
-cell svc {{
- guarantee enforced
- max_flows 1000{retire}
-}}
-listen udp {VIP[0]}:{VIP[1]} {{
- cell svc
- sndbuf 1
- idle_timeout 0
+{cell}listen udp {VIP[0]}:{VIP[1]} {{
+{member} idle_timeout 0
  balance round_robin
  health on
  health_interval 100ms
@@ -476,10 +484,16 @@ def no_data_while_down(lab):
 def ports_rest(lab, snap):
     """Every binding that ended left a port that rests (none of a case's ports
     has rested by its end), charged to the cell only if the cell's flow used it."""
-    total, cell = lab.series(snap, 'udp_ports_resting'), lab.series(snap, 'cell_ports_resting{cell="svc"}')
-    if None in (total, cell):
+    total = lab.series(snap, 'udp_ports_resting')
+    if total is None:
         return
     ended = snap['udp_sessions_opened'] - snap['udp_sessions_active'] - snap['udp_sessions_retiring']
+    if lab.args.topology == 'pinned':
+        lab.check(total == ended, 'ledger', f'{ended} bindings ended, {total} ports rest')
+        return
+    cell = lab.series(snap, 'cell_ports_resting{cell="svc"}')
+    if cell is None:
+        return
     fill = 1 if lab.filler_ended else 0
     lab.check(total == ended and cell == ended - fill, 'ledger',
               f'{ended} bindings ended, {total} ports rest, {cell} of them the cell\'s')
@@ -830,40 +844,69 @@ def run_pinned(lab, args):
     init = scrape()
     out['initial'] = init
     lab.queue_backlog('slow', 'A', peer, 'g0', 48)
-    lab.wait(lambda: scrape()['udp_packets_down'] >= init['udp_packets_down'] + 48, 3, 'backlog received')
+    lab.wait(lambda: not lab.owed('slow'), 3, 'the replies before the close arrive')
+    lab.run_for(.05)
     # A's datagram port closes; the slow flow's next request draws ICMP and
-    # its binding retires with its replies still queued.
+    # its binding retires.
+    before = scrape()
+    late = [b'late:%d' % i for i in range(IN_HAND if args.hold else 0)]
+    if args.hold:
+        (tid,) = worker_trace.worker_tids(lab.proc.pid, 1)
+        tracer = worker_trace.WorkerTracer(tid).attach()
+        tracer.hold('entry')
     lab.udp['A'].close()
     del lab.observers[lab.udp['A']]
-    before = scrape()
     lab.clients['slow'].sendto(b'end', VIP)
-    lab.wait(lambda: scrape().get('udp_sessions_active') == before['udp_sessions_active'] - 1, 2, 'slow binding closed')
-    lab.pump(0)
+    if args.hold:
+        tracer.hold('exit')    # the kernel has put it into a buffer
+        tracer.hold('entry')   # and zl4 has queued its send
+        for payload in late:
+            lab.clients['slow'].sendto(payload, VIP)
+        # One enter sends it, which A's host refuses at once, and takes in the
+        # eight: zl4 finds them, and then the refusal.
+        tracer.hold('exit')
+        lab.backend('A')
+        if args.fault == 'read_late':
+            tracer.detach()
+            lab.run_for(.1)
+        else:
+            tracer.hold('entry')
+    else:
+        lab.wait(lambda: scrape().get('udp_sessions_active') == before['udp_sessions_active'] - 1, 2, 'slow binding closed')
+        lab.wait(lambda: scrape().get('udp_sessions_retiring', 0) == 0, 2, 'slow binding gone')
+        lab.backend('A')
     mid = scrape()
     out['mid'] = mid
-    later = lab.arrived_after('g0', mid['_ns'])
-    lab.wait(lambda: not lab.owed('slow') and scrape().get('bufs_held') == 0, 20, 'drained')
+    owes = [v for v in udp_sockets(lab.proc.pid).values() if v[0] == peer[1]]
+    if args.hold and args.fault != 'read_late':
+        tracer.detach()
+    lab.wait(lambda: scrape().get('udp_sessions_retiring', 0) == 0 and scrape().get('bufs_held') == 0, 2, 'drained')
     lab.run_for(.2)
-    later = lab.arrived_after('g0', mid['_ns'])
-    out['arrived_after_mid'] = later
-    if args.rate:
-        require(later > alive_margin(), f'pressure precondition: only {later} replies after the close')
     quiet = scrape()
     out['drained'] = quiet
+    lab.check(mid['udp_sessions_active'] == before['udp_sessions_active'] - 1, 'ledger', f'the refused binding is still active: {mid}')
     r_mid, r_q = lab.series(mid, 'udp_sessions_retiring'), lab.series(quiet, 'udp_sessions_retiring')
     a_mid, a_q = lab.series(mid, 'udp_sessions_allocatable'), lab.series(quiet, 'udp_sessions_allocatable')
+    held, pending = mid['bufs_held'], lab.series(mid, 'udp_pending{direction="up"}')
+    lab.check(held == pending == len(late), 'ledger', f'{len(late)} requests in hand, {held} buffers held and {pending} sends pending')
     if None not in (r_mid, r_q, a_mid, a_q):
-        if later > alive_margin():
-            lab.check(r_mid == 1, 'ledger', f'closed binding still owing {later} replies, {r_mid} retiring')
-            lab.check(a_mid == per - mid['udp_sessions_active'] - 1, 'ledger',
-                      f'allocatable {a_mid} while a slot is still retiring (active {mid["udp_sessions_active"]})')
+        lab.check(r_mid == bool(late), 'ledger', f'closed binding still owing {len(late)} sends, {r_mid} retiring')
+        lab.check(a_mid == per - mid['udp_sessions_active'] - bool(late), 'ledger',
+                  f'allocatable {a_mid}, active {mid["udp_sessions_active"]}, {r_mid} slots still retiring')
         lab.check(r_q == 0 and a_q == per - quiet['udp_sessions_active'], 'ledger',
                   f'drained: retiring {r_q} allocatable {a_q}')
+    lab.check(owes == [[peer[1], BACKENDS['A'][1]]], 'os', f'the binding\'s port {peer[1]} is not its own any more: {owes}')
+    # What it owed went out, whole, once, and from its own port.
+    for payload in late:
+        got = [(r[0], tuple(r[2])) for r in lab.receipts_of(payload)]
+        lab.check(got == [('A', peer)], 'peer', f'{payload}: want one receipt at A from {peer}: {got}')
+    ports_rest(lab, mid)
     ports_rest(lab, quiet)
-    cr = lab.series(mid, 'cell_flows_retiring{cell="svc"}')
-    if cr is not None and later > alive_margin():
-        lab.check(cr == 1 and mid.get('cell_flows{cell="svc"}') == init.get('cell_flows{cell="svc"}'), 'ledger',
-                  f'cell: retiring {cr}, flows {mid.get("cell_flows{cell=\"svc\"}")}')
+    # A reply to the port at rest reaches nobody.
+    n = len(lab.replies)
+    lab.udp['A'].sendto(b'late reply', peer)
+    lab.run_for(.15)
+    lab.check(len(lab.replies) == n, 'peer', f'a reply to a retired binding reached {lab.replies[n:]}')
     total = delta(quiet, init)
     out['total'] = total
     lab.check(total.get('udp_moves_attempted') == 0 and total.get('udp_sessions_moved') == 0, 'ledger',
@@ -883,6 +926,8 @@ def main():
     ap.add_argument('--variant', choices=('standard', 'fresh', 'quiet'), default='standard')
     ap.add_argument('--rate', type=int, choices=(0, 256), default=256)
     ap.add_argument('--order', choices=('0-first', '1-first'), default='0-first')
+    ap.add_argument('--hold', type=int, choices=(0, 1), default=1, help='pinned: whether the worker is held')
+    ap.add_argument('--fault', choices=('read_late',), help='pinned')
     ap.add_argument('--case', default='', help='what the row says it is')
     args = ap.parse_args()
     if args.list or args.list_adapter:
@@ -890,7 +935,7 @@ def main():
         return 0
     require(args.zl4 and args.topology and args.mode, 'a binary, a topology and a mode')
     out = {'issue': 187, 'case': args.case, 'topology': args.topology, 'mode': args.mode, 'spare': args.spare,
-           'variant': args.variant, 'rate': args.rate, 'order': args.order, 'checks': {}, 'errors': []}
+           'variant': args.variant, 'rate': args.rate, 'order': args.order, 'hold': args.hold, 'checks': {}, 'errors': []}
     status = 2
     lab = None
     try:
