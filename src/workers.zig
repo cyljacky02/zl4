@@ -19,7 +19,6 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
-const recovery = @import("recovery.zig");
 const plan = @import("plan.zig");
 const stop_deadline = @import("stop_deadline.zig");
 const linux = sys.linux;
@@ -298,15 +297,6 @@ pub const Workers = struct {
         }
         stop_deadline.waitingFor(.nothing);
         self.joined = true;
-    }
-
-    /// Every running worker's Recovery reservations (#173), acquired by main
-    /// while the workers wait at the gate, whose release hands them over: so
-    /// before any serves, and Data has not taken what is free.
-    pub fn acquireRecovery(self: *Workers) void {
-        for (self.threads[0..self.started]) |*t| {
-            if (t.worker.ready.load(.acquire) == 1) recovery.acquire(&t.worker);
-        }
     }
 
     /// What the running workers actually set up, summed: the slots each one

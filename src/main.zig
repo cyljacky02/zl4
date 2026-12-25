@@ -14,7 +14,6 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const health = @import("health.zig");
 const control = @import("control.zig");
-const recovery = @import("recovery.zig");
 const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
@@ -266,13 +265,9 @@ fn summarise(run_plan: plan.Plan) void {
 
 /// What a start got, beside what the workers report: the descriptor limit
 /// and table, and the namespace's automatic port range, before auxiliaries.
-fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64, reserved: []const recovery.Pool) plan.Acquired {
+fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64) plan.Acquired {
     return .{
         .control_slots = control_slots,
-        // Read before any worker is activated: main still owns the pools.
-        .recovery_reservations = recovery.wholeHeld(reserved),
-        .recovery_slots = recovery.slotsHeld(reserved),
-        .recovery_ports = recovery.portsHeld(reserved),
         .workers_running = got.running,
         .tcp_slots = got.tcp_slots,
         .udp_slots = got.udp_slots,
@@ -400,7 +395,6 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .budgets = &shared.budgets,
         .cell_names = cell_names,
         .control = held_control.pools,
-        .recovery = shared.recovery,
         .worker_counts = &shared.worker_counts,
     };
     if (wrk.evidence_enabled)
@@ -438,8 +432,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // taken what is free. What cannot be held now is said, and the checker
     // asks for it again.
     held_control.acquire();
-    owned_workers.acquireRecovery();
-    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held(), shared.recovery.all));
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held()));
     // Each worker took its own reference to every borrowed socket while it
     // was prepared, before staging; a staged worker holds that reference
     // until it is activated or abandoned. The run's own descriptors would otherwise keep a
@@ -1002,7 +995,6 @@ comptime {
     _ = @import("udp.zig");
     _ = @import("pktinfo.zig");
     _ = @import("port_search.zig");
-    _ = @import("recovery.zig");
     _ = @import("reuse.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");

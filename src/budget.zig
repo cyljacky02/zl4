@@ -355,12 +355,12 @@ pub const Budgets = struct {
     /// Whether listener `lid`'s cell may use one more source port on worker
     /// `led`. Each open flow and each retiring binding has one, which will
     /// rest: counted from the start, they cannot come to more than the limit
-    /// by ending together. `reserved` more are Recovery's (`recovery.portsKept`).
-    pub fn mayUsePort(b: *const Budgets, led: *const Ledger, lid: u16, reserved: u32) bool {
+    /// by ending together.
+    pub fn mayUsePort(b: *const Budgets, led: *const Ledger, lid: u16) bool {
         const cell = b.listeners[lid].cell;
         const m = b.cells[cell].max_source_ports orelse return true;
         const u = &led.cells[cell];
-        return @as(u64, u.active.now) + u.retiring.now + u.ports.now + reserved < m;
+        return @as(u64, u.active.now) + u.retiring.now + u.ports.now < m;
     }
 
     /// A port that a flow of listener `lid` used rests, or has rested.
@@ -609,23 +609,22 @@ test "a cell with as many source ports as it may have, in use, retiring or resti
     fx.init();
     fx.cells[0].max_source_ports = 2;
     for ([_]u16{ 0, 1 }) |lid| {
-        try testing.expect(fx.b.mayUsePort(&fx.led, lid, 0));
+        try testing.expect(fx.b.mayUsePort(&fx.led, lid));
         fx.b.opened(&fx.led, lid);
     }
     // Both open, one retiring, both at rest: two ports all the while.
-    try testing.expect(!fx.b.mayUsePort(&fx.led, 0, 0));
+    try testing.expect(!fx.b.mayUsePort(&fx.led, 0));
     fx.b.retire(&fx.led, 0);
-    try testing.expect(!fx.b.mayUsePort(&fx.led, 0, 0));
+    try testing.expect(!fx.b.mayUsePort(&fx.led, 0));
     fx.b.retire(&fx.led, 1);
     for ([_]u16{ 0, 1 }) |lid| {
         fx.b.portRests(&fx.led, lid);
         fx.b.retired(&fx.led, lid);
-        try testing.expect(!fx.b.mayUsePort(&fx.led, lid, 0));
+        try testing.expect(!fx.b.mayUsePort(&fx.led, lid));
     }
-    try testing.expect(fx.b.mayUsePort(&fx.led, 2, 0) and fx.b.mayUsePort(&fx.led, 3, 0));
+    try testing.expect(fx.b.mayUsePort(&fx.led, 2) and fx.b.mayUsePort(&fx.led, 3));
     fx.b.portFreed(&fx.led, 1);
-    try testing.expect(fx.b.mayUsePort(&fx.led, 0, 0));
-    try testing.expect(!fx.b.mayUsePort(&fx.led, 0, 1)); // the free one is reserved
+    try testing.expect(fx.b.mayUsePort(&fx.led, 0));
     try testing.expectEqual(@as(u32, 1), fx.cell_use[0].ports.get());
     try testing.expectEqual(@as(u32, 2), fx.cell_use[0].ports.getPeak());
     // A best-effort cell is not charged.

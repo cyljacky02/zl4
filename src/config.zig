@@ -94,11 +94,6 @@ pub const Cell = struct {
     /// checks use. 0 funds nothing: checks then take what is free, as
     /// before. Needs `protect control`.
     min_checks: u32 = 0,
-    /// The cell's Recovery minimum (#173): UDP binding replacements it keeps
-    /// funded at once on each worker (recovery.zig). Needs `protect recovery`
-    /// and a build that moves flows, which the product is not: it refuses the
-    /// directive. 0 when not given.
-    min_moves: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.
     max_buffers: ?u32 = null,
@@ -652,12 +647,6 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.min_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_checks")) {
             c.min_checks = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_moves")) {
-            c.min_moves = try parseU32(val);
-            if (c.min_moves == 0) {
-                sys.err("cell {s}: min_moves 0 near line {d} holds nothing: remove it", .{ c.name, lx.line });
-                return error.BadValue;
-            }
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
             c.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_buffers")) {

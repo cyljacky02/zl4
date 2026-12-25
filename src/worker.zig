@@ -21,7 +21,6 @@ const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const port_search = @import("port_search.zig");
 const reuse = @import("reuse.zig");
-const recovery = @import("recovery.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 const budget = @import("budget.zig");
@@ -170,9 +169,6 @@ pub const Shared = struct {
     /// The ports the kernel may choose for a UDP flow, read at the start:
     /// where a worker may guess one (`port_search.Neighbour`).
     automatic_ports: sys.AutomaticPorts = .{},
-    /// Every worker's Recovery reservations for the cells that fund them
-    /// (#173); empty when none does.
-    recovery: recovery.Pools = .{},
     /// Started and serving workers, for the metrics (#167 G3, #178).
     worker_counts: metrics.WorkerCounts = .{},
 };
@@ -363,8 +359,6 @@ pub const Worker = struct {
     ports: reuse.Ports = .{},
     /// The same for TCP connects, whose search the ring makes.
     connect_searches: port_search.Connects = .{},
-    /// What this worker holds for UDP binding replacements (recovery.zig).
-    recovery: recovery.State = .{},
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,
@@ -528,8 +522,6 @@ pub const Worker = struct {
             self.stats.udp_sessions_allocatable.set(per_worker);
             try self.ports.init(&self.shared.ports);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
-            // Planned; main acquires them before activation.
-            self.recovery.pools = self.shared.recovery.ofWorker(self.id);
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
             // A power of two of u32s ends on the alignment `ReplyMsg` needs.
             const bucket_bytes = std.mem.alignForward(usize, @as(usize, nbuckets) * @sizeOf(u32), @alignOf(udp.ReplyMsg));
@@ -755,8 +747,6 @@ pub const Worker = struct {
     /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
     /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
-        // The drain returned these already, unless the worker never served.
-        recovery.close(self);
         // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
@@ -795,17 +785,10 @@ pub const Worker = struct {
     /// worker is the sole issuer; until the next dispatch or reservation,
     /// nothing can consume this room. A synchronous transaction can then
     /// use the normal submission owners, within its checked entry budget.
-    /// Leaves the entries Recovery's reservations keep (recovery.zig), which
-    /// makes a difference only while the ring does not drain.
     pub fn ensureSqRoom(self: *Worker, n: u32) bool {
-        return self.ensureSqRoomKeeping(n, self.recovery.sq_keep);
-    }
-
-    /// `ensureSqRoom`, leaving `keep` entries free beyond the `n` asked for.
-    pub fn ensureSqRoomKeeping(self: *Worker, n: u32, keep: u32) bool {
         const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
-        while (entries - self.ring.sq_ready() < n + keep) : (attempts += 1) {
+        while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
             if (attempts < 64) {
                 if (self.ring.submit()) |_| continue else |_| {}
             }
@@ -1721,7 +1704,6 @@ pub const Worker = struct {
         if (self.has_udp) {
             udp.sampleTick(self);
             udp.freePorts(self, udp.PORTS_PER_TICK);
-            recovery.retry(self);
         }
         // A listener whose accept ran out of descriptors is armed again here.
         // So is one the ring refused, though the end of the lap would do it
@@ -1791,9 +1773,6 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        // First: no submission names what they hold, and their slots are no
-        // sessions, neither to the line below nor to the drain (#173).
-        recovery.close(self);
         sys.receipt("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
@@ -4937,60 +4916,6 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
 // #171 with #183. One lap asks again for every connect a refusal held back.
 // Where the backend's source ports ran out meanwhile, each would cost the
 // kernel a search for a port there is none of, inside one enter.
-// #187 meets #173. A reservation's port is one of the ports its cell may have,
-// from the start, held or not: new flows leave it, so that the move it funds
-// finds room under the limit, and the cell never has more than the limit.
-test "a funded cell's flows leave its reservations their share of the cell's source ports" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .backends = 2,
-        .sessions = 4,
-        .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 2 },
-    }, flowsLeaveReservedPorts);
-}
-
-fn flowsLeaveReservedPorts(fx: *Fixture) !void {
-    const w = &fx.w;
-    const cell = &w.shared.budgets.ledgers[0].cells[0];
-    fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
-    fx.cells[0].protect.recovery = true;
-    fx.cells[0].min_moves = 1;
-    fx.shared.recovery = try recovery.plan(fx.cfg.arena.allocator(), &fx.cfg);
-    w.recovery.pools = fx.shared.recovery.ofWorker(0);
-    recovery.acquire(w);
-    const p = &w.recovery.pools[0];
-    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
-
-    // Two ports: one flow's, and the reservation's.
-    const recv, const look, const request = try opensFlow(w, 4000, 0);
-    const listen = UD{ .op = .udp_recv_listen };
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const other = try sys.Addr.parse("127.0.0.1:4001");
-    w.dispatch(posted(listen, @intCast(datagram(w, 1, other, "ping")), F_MORE | F_BUFFER | (1 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.reuse_distance));
-
-    _ = try udp.replaceSession(w, @intCast(recv.idx), 0);
-    try std.testing.expectEqual(@as(u64, 1), p.granted.load(.monotonic));
-    // The old binding retires and its port rests: both are the cell's still,
-    // and neither a flow nor another move gets one.
-    w.dispatch(posted(look, negErrno(.AGAIN), 0));
-    w.dispatch(posted(request, 4, 0));
-    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.ports.get());
-    w.dispatch(posted(listen, @intCast(datagram(w, 2, other, "ping")), F_MORE | F_BUFFER | (2 << shift)));
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_flows_refused.get(.reuse_distance));
-
-    // Rested, the port is the reservation's again before a flow can ask.
-    w.now += 60_100;
-    w.dispatch(posted(listen, @intCast(datagram(w, 3, other, "ping")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_flows_refused.get(.reuse_distance));
-    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get() - fx.stats.udp_sessions_moved.get());
-}
-
 test "connects the ring refused share one question to a backend whose source ports ran out meanwhile" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedConnectsShareTheRest);
 }
