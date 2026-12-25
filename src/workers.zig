@@ -73,8 +73,8 @@ pub const Workers = struct {
 
     // The partial-start policy: a run may serve with fewer workers than
     // configured, as long as one serves, unless its plan relies on fixed
-    // capacity (`plan.membership`: an evidence build, `reuseport_steer cpu`
-    // or an enforced cell), which needs every configured worker (#178).
+    // capacity (`plan.membership`: an evidence build or `reuseport_steer
+    // cpu`), which needs every configured worker (#178).
     // Where a partial start applies, `activate` says so, with the
     // configured count.
 
@@ -211,8 +211,7 @@ pub const Workers = struct {
         // failed, refuses the start before anything serves.
         const needs = plan.membership(cfg, wrk.evidence_enabled);
         if (needs != .partial_permitted and live != nworkers) {
-            var why: [192]u8 = undefined;
-            sys.err("{d} of {d} configured workers initialized ({d} started), and this plan needs every worker it configured: {s}; a partial start is refused", .{ live, nworkers, self.started, needs.describe(&why) });
+            sys.err("{d} of {d} configured workers initialized ({d} started), and this plan needs every worker it configured: {s}; a partial start is refused", .{ live, nworkers, self.started, needs.describe() });
             return error.PartialStartRefused;
         }
 

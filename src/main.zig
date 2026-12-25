@@ -235,8 +235,8 @@ fn summarise(run_plan: plan.Plan) void {
     if (metrics.SLOT_USED_MASK)
         sys.info("zero-copy transmit: slot-use mask exported as zl4_zc_slot_used_mask (evidence-only build)", .{});
     for (cfg.listeners) |*l| {
-        sys.info("listen {s} {s}  balance={s} servers={d} cell={s}", .{
-            @tagName(l.proto), l.label(&b1), @tagName(l.balance), l.servers.len, run_plan.cellOf(l).name,
+        sys.info("listen {s} {s}  balance={s} servers={d}", .{
+            @tagName(l.proto), l.label(&b1), @tagName(l.balance), l.servers.len,
         });
         // The knob's proof of application for a rig, as `recv bundles:` is
         // for recv_bundle: on a small-message load the zero-copy counters
@@ -276,21 +276,6 @@ fn acquired(got: worker_set.Workers.Acquired, nofile: u64, control_slots: u64) p
         .descriptors_in_use = sys.openDescriptorCount(),
         .source_ports = sys.localPortRange(),
     };
-}
-
-/// `zl4_listener_cell` series, one per listener, rendered once.
-fn listenerCells(gpa: std.mem.Allocator, run_plan: plan.Plan) ![]metrics.ListenerCell {
-    const cfg = run_plan.cfg;
-    const out = try gpa.alloc(metrics.ListenerCell, cfg.listeners.len);
-    for (cfg.listeners, out) |*l, *m| {
-        var b: [64]u8 = undefined;
-        m.* = .{
-            .proto = @tagName(l.proto),
-            .listener = try gpa.dupe(u8, l.label(&b)),
-            .cell = run_plan.cellOf(l).name,
-        };
-    }
-    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -381,19 +366,10 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         return e;
     };
     defer held_control.close();
-    // Every allocation the metrics document needs (#181, #182), made before
-    // anything is staged: one that fails refuses the start with nothing to
-    // release but the claims.
-    const cells = try listenerCells(gpa, run_plan);
-    const cell_names = try gpa.alloc([]const u8, cfg.cells.len);
-    for (cfg.cells, cell_names) |*c, *name| name.* = c.name;
     const registry = metrics.Registry{
         .workers = stats,
         .start_ms = sys.nowMs(),
-        .cells = cells,
         .groups = shared.groups,
-        .budgets = &shared.budgets,
-        .cell_names = cell_names,
         .control = held_control.pools,
         .worker_counts = &shared.worker_counts,
     };
@@ -976,7 +952,6 @@ comptime {
     _ = @import("config.zig");
     _ = @import("plan.zig");
     _ = @import("control.zig");
-    _ = @import("budget.zig");
     _ = @import("claim.zig");
     _ = @import("stop_deadline.zig");
     _ = @import("inherit.zig");

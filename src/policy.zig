@@ -8,7 +8,7 @@
 //!
 //! The supported live subset is a server's `weight` and `assign`, the policy
 //! for new assignments. Everything else — listeners, addresses, the server
-//! list and its order, workers, cells, timers, health settings, balance,
+//! list and its order, workers, timers, health settings, balance,
 //! options, `log` — is the serving group's shape: a change to it is rejected,
 //! naming the first difference, and needs a restart. The serving group
 //! (listening sockets, workers, upstream bindings) is never touched.
