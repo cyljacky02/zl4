@@ -1,5 +1,0 @@
-Traceback (most recent call last):
-  File "/home/bread.guest/z167-lab/171-own-red1-tfnB7DWY/test/wire/control_ownership.py", line 20, in <module>
-    assert net == os.readlink('/proc/self/ns/net') != os.readlink('/proc/1/ns/net')
-                                                      ~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
-PermissionError: [Errno 13] Permission denied: '/proc/1/ns/net'

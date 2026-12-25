@@ -341,7 +341,7 @@ fn startConnect(w: *Worker, ci: u32) void {
     const fd = sys.makeUpstreamSocket(family, true, .{
         .nodelay = l.cfg.nodelay,
         .keepalive = l.cfg.keepalive,
-        .sndbuf = l.cfg.sndbuf,
+        .sndbuf = l.cfg.sendBuffer(),
         .rcvbuf = l.cfg.rcvbuf,
         .notsent_lowat = l.cfg.notsent_lowat,
     }) catch {

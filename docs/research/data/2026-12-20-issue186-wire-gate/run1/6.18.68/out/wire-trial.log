@@ -1,2 +1,0 @@
-{"kind": "summary", "status": "pass", "passed": 691, "failed": 0, "invalid": 0, "phases_done": ["wire", "refusal"], "phases_not_run": []}
-gate rc=0 out=out/trial-6.18.68-061868-generic-1797756601.jsonl

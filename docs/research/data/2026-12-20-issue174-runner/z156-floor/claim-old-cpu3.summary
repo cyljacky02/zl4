@@ -1,4 +1,0 @@
-same_port_udp              pass   
-other_port                 pass   
-withdrawal                 fail   ['early_names_owner', 'incumbent_clean_exit']
-limit_after_start          fail   ['clean_exit']

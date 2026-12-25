@@ -1,2 +1,0 @@
-[error] inherited descriptor 3 is a UDP socket (127.0.0.1:21000): zl4 borrows TCP listeners only. A successor handed a UDP socket would receive datagrams of flows it never saw while the replies owed to them were lost; restart a UDP listener by letting its run stop and the next bind it
-[error] the inherited sockets were left as they were: nothing was bound, shut down or changed

@@ -44,7 +44,7 @@ manifest() {
     'case	control	planted-absent-workload	FAIL absent-workload'
 }
 
-live="$here/../docs/research/data/2026-12-20-release-gate"
+live="$here/release-gate-test"
 # Use the peer observations from a real good attempt, not an invented summary.
 attempt() { # file in its lane's directory, suite, case, outcome line, sha
   local file=$1 suite=$2 case=$3 outcome=$4 sha=$5 kernel boot
@@ -65,7 +65,7 @@ attempt() { # file in its lane's directory, suite, case, outcome line, sha
     echo "kernel $kernel"
     echo "boot-id $boot"
     echo 'policy uid=501 cap_eff=0000000000000000 no_new_privs=1 io_uring_disabled=0 netns=net:[4026532300] init_netns=net:[4026531840]'
-    sed -n '/^workload /,/^outcome /{ /^outcome /!p; }' "$live/live/evidence/6.12.115/$suite.$case.1.log"
+    sed -n '/^workload /,/^outcome /{ /^outcome /!p; }' "$live/evidence/6.12.115/$suite.$case.1.log"
     echo "outcome $outcome"
     echo 'end'
   } > "$file"
@@ -96,12 +96,12 @@ good() { # root
 # For a mutation: the first lane's records become the archive's own, as the
 # proxy's peers wrote them in the guest. Only what names the build is
 # relabelled, because the binary is not in the repository.
-archived() { # evidence directory under $live/live
+archived() { # evidence directory under $live
   local record
   for record in $records; do
     sed -e "s/^revision .*/revision $rev/" -e "s/^binary-sha256 .*/binary-sha256 $sha/" \
       -e "s/^version zl4 [^ ]* ([0-9a-f]*)/version zl4 $version (${rev:0:12})/" \
-      "$live/live/$1/6.12.115/$record.1.log" > "$lane/$record.1.log"
+      "$live/$1/6.12.115/$record.1.log" > "$lane/$record.1.log"
   done
   seal "$lane"
 }
@@ -460,13 +460,13 @@ captured() { # name, evidence, then the lines the output must hold exactly
 # Its lab manifest names the one kernel that guest boots, so it could not
 # qualify a release of its own binary either.
 one_lane='::error::the manifest does not name the required kernel lane 6.18.60'
-captured captured-live-receipt "$live/live/evidence" "$one_lane"
-captured captured-defective-binary "$live/live/neg-mutant" "$one_lane" \
+captured captured-live-receipt "$live/evidence" "$one_lane"
+captured captured-defective-binary "$live/neg-mutant" "$one_lane" \
   '::error::6.12.115 control/planted-missing-pressure attempt 1: observations do not establish FAIL missing-pressure' \
   '::error::6.12.115 control/planted-wrong-recipient attempt 1: observations do not establish FAIL wrong-recipient' \
   '::error::6.12.115 udp/established-under-port-exhaustion attempt 1: FAIL altered-payload, expected PASS' \
   '::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS'
-grep -q "binary-sha256 $live_sha" "$live/live/evidence/6.12.115/udp.exact-recipient.1.log" \
+grep -q "binary-sha256 $live_sha" "$live/evidence/6.12.115/udp.exact-recipient.1.log" \
   || { echo "FAIL captured-live-receipt: the receipt does not name $live_sha"; echo captured-identity >> "$failed"; }
 
 if [ "${RELEASE_GATE_TEST_CANARY-}" = 1 ]; then

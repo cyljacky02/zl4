@@ -1,3 +1,0 @@
-launcher: denied TCP_NODELAY on fd 4: EPERM
-[error] inherited descriptor 4: cannot read TCP_NODELAY: PERM
-[error] the inherited sockets were left as they were: nothing was bound, shut down or changed

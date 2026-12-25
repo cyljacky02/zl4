@@ -1,7 +1,0 @@
-PASS many:fwd:BQ
-PASS many:rev:QB
-PASS scarce:fwd:BQ
-PASS scarce:rev:BQ
-PASS stop:fwd:BQ
-PASS stop:fwd:QB
-PASS stop:rev:B

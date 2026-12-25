@@ -1,0 +1,43 @@
+{
+ "version": 1,
+ "seed": 193,
+ "reps": 5,
+ "attempts": 3,
+ "witness": {"gen_lag_p99_us": 5000, "overload_lag_share": 0.2, "step_late_frac": 0.01, "gen_rx_drops": 0, "sink_drops": 0, "steal_frac": 0.02},
+ "ontime_us": 50000,
+ "kinds": {
+  "udp64":   {"mode": "udp",   "opts": {"sizes": "64",   "flows": 64}},
+  "udp1400": {"mode": "udp",   "opts": {"sizes": "1400", "flows": 64}},
+  "rr64":    {"mode": "tcp",   "opts": {"sizes": "64",   "flows": 64}},
+  "up64k":   {"mode": "tcp",   "opts": {"sizes": "65536", "rsizes": "64", "flows": 16}},
+  "down64k": {"mode": "tcp",   "opts": {"sizes": "64", "rsizes": "65536", "flows": 16}},
+  "churn":   {"mode": "churn", "opts": {"sizes": "64"}}
+ },
+ "W1": {
+  "step_s": 2.0, "gap_s": 0.5, "gap_rate": 500, "warm_s": 1.0,
+  "grid": {
+   "udp64":   [20000, 40000, 80000, 120000, 160000, 200000, 250000],
+   "udp1400": [20000, 40000, 80000, 120000, 160000, 200000, 250000],
+   "rr64":    [20000, 40000, 80000, 120000, 160000, 200000],
+   "up64k":   [5000, 10000, 20000, 40000, 60000],
+   "down64k": [5000, 10000, 20000, 40000, 60000, 80000, 100000],
+   "churn":   [2000, 5000, 10000, 15000, 20000, 30000, 40000]
+  },
+  "contenders": {"udp": ["direct", "zl4", "zl4-aa", "nginx"], "tcp": ["direct", "zl4", "zl4-aa", "nginx"]}
+ },
+ "W2": {
+  "secs": 6.0, "quiet_rate": 500, "quiet_flows": 8, "quiet_sizes": "64,1400",
+  "overload": {"o1": [250000], "o2": [150000, 150000], "all": [50000, 100000]}, "overload_size": "64", "overload_flows": 64,
+  "churn_overload": 40000,
+  "slow_tcp": {"rate": 16, "flows": 8, "rsizes": "1048576", "read_rate": 1048576, "rcvbuf": 16384},
+  "slow_udp": {"rate": 8000, "flows": 256, "sizes": "64", "rsizes": "1400"},
+  "conditions": ["base", "o1", "o2", "oc", "st", "sx", "all"],
+  "contenders": ["zl4", "zl4-aa", "zl4-2p", "nginx"]
+ },
+ "W3": {
+  "iv_ms": 50, "pre_s": 3, "over_s": 4, "post_s": 8, "udp_rates": [2000, 250000], "churn_rates": [500, 40000],
+  "quiet_rate": 500, "hold_s": 1.0, "epsilon": 0.01,
+  "conditions": ["udp", "churn"],
+  "contenders": ["zl4", "zl4-aa", "zl4-2p", "nginx"]
+ }
+}

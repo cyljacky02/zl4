@@ -1,4 +1,0 @@
-base PASS late:fwd:BQ
-base PASS paused:fwd:BQ
-base PASS cutoff:fwd:BQ
-base FAIL greeting:fwd:BQ (exit 1)

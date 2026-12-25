@@ -1,7 +1,0 @@
-FAIL late:fwd:BQ (exit 1)
-FAIL cutoff:fwd:BQ (exit 1)
-FAIL paused:fwd:BQ (exit 1)
-PASS late:fwd:BQ
-PASS cutoff:fwd:BQ
-FAIL paused:fwd:BQ (exit 1)
-RUN_DIR /home/bread.guest/z167-lab/170clock-naive-1797773902-327294 status 1

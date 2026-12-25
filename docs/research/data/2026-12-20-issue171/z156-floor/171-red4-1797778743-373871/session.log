@@ -1,5 +1,0 @@
-r1 FAIL saturate:AB:small:unfunded (exit 1)
-r1 FAIL saturate:BA:actual:unfunded (exit 1)
-r1 FAIL saturate:AB:small:funded (exit 1)
-r1 FAIL shortfall:BA:small:funded (exit 1)
-RUN_DIR /home/bread.guest/z167-lab/171-red4-1797778743-373871 status 1

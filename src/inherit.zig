@@ -222,7 +222,7 @@ fn match(cfg: *const config.Config, fd: sys.fd_t) ?usize {
         .{ .name = "defer_accept", .on = l.defer_accept != 0 },
         .{ .name = "fastopen", .on = l.fastopen != 0 },
         .{ .name = "rcvbuf", .on = l.rcvbuf != 0 },
-        .{ .name = "sndbuf", .on = l.sndbuf != 0 },
+        .{ .name = "sndbuf", .on = (l.sndbuf orelse 0) != 0 },
         .{ .name = "notsent_lowat", .on = l.notsent_lowat != 0 },
         .{ .name = "transparent", .on = l.transparent },
     };

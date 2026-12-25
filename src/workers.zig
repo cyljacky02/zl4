@@ -19,7 +19,6 @@
 const std = @import("std");
 const sys = @import("sys.zig");
 const wrk = @import("worker.zig");
-const recovery = @import("recovery.zig");
 const plan = @import("plan.zig");
 const stop_deadline = @import("stop_deadline.zig");
 const linux = sys.linux;
@@ -74,8 +73,8 @@ pub const Workers = struct {
 
     // The partial-start policy: a run may serve with fewer workers than
     // configured, as long as one serves, unless its plan relies on fixed
-    // capacity (`plan.membership`: an evidence build, `reuseport_steer cpu`
-    // or an enforced cell), which needs every configured worker (#178).
+    // capacity (`plan.membership`: an evidence build or `reuseport_steer
+    // cpu`), which needs every configured worker (#178).
     // Where a partial start applies, `activate` says so, with the
     // configured count.
 
@@ -212,8 +211,7 @@ pub const Workers = struct {
         // failed, refuses the start before anything serves.
         const needs = plan.membership(cfg, wrk.evidence_enabled);
         if (needs != .partial_permitted and live != nworkers) {
-            var why: [192]u8 = undefined;
-            sys.err("{d} of {d} configured workers initialized ({d} started), and this plan needs every worker it configured: {s}; a partial start is refused", .{ live, nworkers, self.started, needs.describe(&why) });
+            sys.err("{d} of {d} configured workers initialized ({d} started), and this plan needs every worker it configured: {s}; a partial start is refused", .{ live, nworkers, self.started, needs.describe() });
             return error.PartialStartRefused;
         }
 
@@ -298,15 +296,6 @@ pub const Workers = struct {
         }
         stop_deadline.waitingFor(.nothing);
         self.joined = true;
-    }
-
-    /// Every running worker's Recovery reservations (#173), acquired by main
-    /// while the workers wait at the gate, whose release hands them over: so
-    /// before any serves, and Data has not taken what is free.
-    pub fn acquireRecovery(self: *Workers) void {
-        for (self.threads[0..self.started]) |*t| {
-            if (t.worker.ready.load(.acquire) == 1) recovery.acquire(&t.worker);
-        }
     }
 
     /// What the running workers actually set up, summed: the slots each one

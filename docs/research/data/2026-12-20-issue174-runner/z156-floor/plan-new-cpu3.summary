@@ -1,7 +1,0 @@
-disjoint_tcp           pass   
-disjoint_v6            pass   
-mapped_disjoint        pass   
-cross_proto            pass   
-other_port             pass   
-stats_other_port       pass   
-steer_ok               fail   ['check_ok', 'became_ready', 'all_answered', 'backend_receipts', 'clean_exit']

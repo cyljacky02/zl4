@@ -1,5 +1,7 @@
 # #184 matched-cost contract v4: the final candidate, on two kernels (lab only)
 
+*(2026-12-25: the drivers in `test/wire/` that this contract names are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 Committed **before any v4 row**. It repeats the comparison of
 [v3](2026-12-21-issue184-matched-cost-contract-v3.md) on the final #167
 candidate, once per kernel. The [ab9672d contract](2026-12-21-issue184-matched-cost-contract.md),

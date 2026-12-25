@@ -17,7 +17,7 @@ cd "$work"
 mkdir bin evidence evidence/6.12.115
 printf '#!/bin/bash\nexit 71\n' > bin/sudo
 chmod +x bin/sudo
-cp "$here/../docs/research/data/2026-12-20-release-gate/live/evidence/6.12.115/udp.exact-recipient.1.log" evidence/6.12.115/
+cp "$here/release-gate-test/evidence/6.12.115/udp.exact-recipient.1.log" evidence/6.12.115/
 (cd evidence/6.12.115 && sha256sum -- *.log > SHA256SUMS && cp SHA256SUMS ../../original)
 # Also intercept the root-only timeout adapter if tests run as root locally.
 cp bin/sudo bin/timeout
@@ -37,7 +37,7 @@ echo 'ok   failed attempt left previous evidence intact but unsealed'
 # record of the case, relabelled as this build's, and then does what $FAULT
 # says. The real wire-lane.sh seals the lanes and the real gate reads them.
 # Archived aarch64 evidence: this authorizes nothing.
-export RAW="$here/../docs/research/data/2026-12-20-release-gate/live"
+export RAW="$here/release-gate-test"
 REAL_SHA256SUM=$(command -v sha256sum)
 export REAL_SHA256SUM
 rev=0123456789abcdef0123456789abcdef01234567

@@ -46,114 +46,25 @@ pub const Health = struct {
     fall: u8 = 3,
 };
 
-/// What a cell promises when its declared limits bind. `best_effort` (the
-/// default, and the implicit cell's) reports the requests without promising
-/// them. `enforced` opts the cell into hierarchical admission (#182): its
-/// budgets bind at the flow, listener, cell and worker, within the envelope
-/// `plan.compile` states, and the plan refuses a request outside it.
-pub const Guarantee = enum { best_effort, enforced };
-
-/// `refuse_new` (default) covers new binding admission, not send limits.
-/// `shed` explicitly permits whole datagram shedding before queueing in
-/// either direction, including established flows. `queue` is unsupported.
-pub const Overload = enum { refuse_new, shed, queue };
-
-/// What happens to an established flow when its backend fails. `pinned` is
-/// what zl4 does today: health decides only new assignments, and an existing
-/// TCP relay or UDP binding keeps its backend. `move` is an unapproved
-/// migration policy (#162, #167) and is refused.
-pub const Recovery = enum { pinned, move };
-
-/// The work a cell declares it protects.
-pub const Protect = struct {
-    data: bool = false,
-    control: bool = false,
-    recovery: bool = false,
-};
-
-/// One `cell <name> { ... }` block: listeners that may interfere with each
-/// other, and what the operator asks of them. A declaration states intent;
-/// `plan.compile` decides whether it can be honoured.
-pub const Cell = struct {
-    name: []const u8 = "",
-    /// The `cell` directive's line; 0 when not parsed, or for the implicit cell.
-    line: u32 = 0,
-    /// The plan's cell for every listener without a `cell` directive.
-    implicit: bool = false,
-    guarantee: Guarantee = .best_effort,
-    overload: Overload = .refuse_new,
-    recovery: Recovery = .pinned,
-    protect: Protect = .{},
-    /// Flows the cell may hold at once; null when the cell asks for no cap.
-    max_flows: ?u32 = null,
-    /// Flows the cell asks to keep room for.
-    min_flows: u32 = 0,
-    /// The cell's Control minimum (#171): health checks it keeps funded at
-    /// once, per address family its checks use. Each is a socket held from
-    /// the start, a descriptor and a TCP source port that only this cell's
-    /// checks use. 0 funds nothing: checks then take what is free, as
-    /// before. Needs `protect control`.
-    min_checks: u32 = 0,
-    /// The cell's Recovery minimum (#173): UDP binding replacements it keeps
-    /// funded at once on each worker (recovery.zig). Needs `protect recovery`
-    /// and a build that moves flows, which the product is not: it refuses the
-    /// directive. 0 when not given.
-    min_moves: u32 = 0,
-    /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
-    /// hold at once on each worker; null when uncapped.
-    max_buffers: ?u32 = null,
-    /// Relay buffers each worker keeps for this cell: every other holder on
-    /// the worker leaves them.
-    min_buffers: u32 = 0,
-    /// UDP sends the cell may have in flight at once on each worker, an
-    /// empty datagram's included; null when uncapped.
-    max_pending: ?u32 = null,
-    /// Retained UDP payload bytes in both directions, per worker. Not
-    /// buffer capacity, packet headers or a rate.
-    max_bytes: ?u64 = null,
-    /// The same payload limit for a single flow, including retiring sends.
-    flow_max_bytes: ?u64 = null,
-    /// UDP sends one flow may have in flight at once; null for the
-    /// relay's own bound (`udp.MAX_INFLIGHT`).
-    flow_max_pending: ?u32 = null,
-    /// `guarantee enforced` only (#187). Retiring bindings, replaced or
-    /// closed but still owed a completion, the cell may hold at once on each
-    /// worker before a move of one of its flows waits; null when uncapped.
-    max_retiring: ?u32 = null,
-    /// The same limit for one logical flow: its replaced generations still
-    /// retiring. A move that would retire one more waits.
-    flow_max_retiring: ?u32 = null,
-    /// `guarantee enforced` only (#187). UDP source ports the cell may have
-    /// at once on each worker: its open flows', its retiring bindings' and
-    /// those that rest; null when uncapped.
-    max_source_ports: ?u32 = null,
-    /// A service objective: `burst` bytes delivered within `deadline_ms`.
-    deadline_ms: ?u32 = null,
-    burst: ?u64 = null,
-    /// The link's rate in bits per second as the operator declares it; null
-    /// when unknown. zl4 never measures it.
-    link_rate: ?u64 = null,
-};
+/// A UDP socket's send buffer when `sndbuf` is not set. UDP does not wait for
+/// room (`udp.SEND_FLAGS`), so this is what absorbs a burst that the link takes
+/// up more slowly than it comes. The kernel doubles it, up to twice
+/// `net.core.wmem_max`, and charges a datagram of 1,200 bytes 2,304: room for
+/// 455, where its own default has room for 92. Bursts of 512 at 1 Gbit/s were
+/// then lost no more, where half had been. Under lasting overload a buffer is
+/// only delay, here 45 ms at 100 Mbit/s; twice as much, twice that.
+pub const udp_sndbuf = 512 * 1024;
 
 pub const Listener = struct {
     id: u16 = 0,
     /// The line of its `listen` directive, for messages; 0 when not parsed.
     line: u32 = 0,
-    /// The `cell` directive's name as written; empty when the block has none.
-    cell: []const u8 = "",
-    /// A second `cell` directive in the same block, which the plan refuses.
-    cell_also: []const u8 = "",
-    /// Index into `Config.cells`, set by `plan.compile`.
-    cell_index: u16 = 0,
-    /// In a `guarantee enforced` cell only (#182): relay buffers this
-    /// listener's flows may hold at once on each worker, and UDP sends they
-    /// may have in flight; null when uncapped.
-    max_buffers: ?u32 = null,
-    max_pending: ?u32 = null,
-    max_bytes: ?u64 = null,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
+    /// UDP only: source ports the listener may use or keep, over all workers
+    /// (`reuse.PortLimit`); null for no limit.
+    max_source_ports: ?u32 = null,
 
     balance: Balance = .p2c,
     proxy_protocol: ProxyProtocol = .none,
@@ -177,7 +88,8 @@ pub const Listener = struct {
     /// 0 disables zero-copy transmit.
     zerocopy_min: u32 = 0,
     rcvbuf: u32 = 0,
-    sndbuf: u32 = 0,
+    /// Null when the block does not say: `sendBuffer`.
+    sndbuf: ?u32 = null,
     /// TCP_NOTSENT_LOWAT: cap unsent bytes queued in the socket, so a bulk
     /// stream cannot build a deep buffer ahead of interactive traffic.
     notsent_lowat: u32 = 0,
@@ -185,7 +97,13 @@ pub const Listener = struct {
 
     health: Health = .{},
 
-    /// Identity shared by the plan, cell and health reports. Port zero
+    /// What SO_SNDBUF is asked on the listener's sockets and its flows'
+    /// upstream sockets; 0 leaves the kernel's default.
+    pub fn sendBuffer(self: *const Listener) u32 {
+        return self.sndbuf orelse if (self.proto == .udp) udp_sndbuf else 0;
+    }
+
+    /// Identity shared by the plan and health reports. Port zero
     /// requests a separate ephemeral port per bind, so identify that
     /// directive by its one-based position, not a made-up bound port.
     pub fn label(self: *const Listener, buf: *[64]u8) []const u8 {
@@ -289,10 +207,6 @@ pub const Config = struct {
     /// The level the file's `log` directive asks for; null without one.
     /// Applied by the start only, never by parsing.
     log_level: ?sys.Level = null,
-    /// The `cell` blocks as written, then, after `plan.compile`, the run's
-    /// cells: each declared one, and the implicit `default` when a listener
-    /// names none.
-    cells: []Cell = &.{},
     listeners: []Listener = &.{},
     /// Flat view of every server across every listener (health checker input).
     servers: []Server = &.{},
@@ -479,25 +393,11 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
     var servers = try alloc.alloc(Server, MAX_SERVERS);
     var nservers: usize = 0;
     var gid: u16 = 0;
-    var cells = try alloc.alloc(Cell, MAX_LISTENERS);
-    var ncells: usize = 0;
     var stop_timeout: ?u32 = null;
 
     var lx = Lexer{ .text = text };
 
     while (lx.next()) |tok| {
-        if (std.mem.eql(u8, tok, "cell")) {
-            const cell_line = lx.line;
-            if (ncells == MAX_LISTENERS) return error.TooMany;
-            const name = try cellName(lx.next() orelse return error.BadSyntax, cell_line);
-            const open = lx.next() orelse return error.BadSyntax;
-            if (!std.mem.eql(u8, open, "{")) return error.BadSyntax;
-            var c = Cell{ .name = try alloc.dupe(u8, name), .line = cell_line };
-            try parseCellBlock(&lx, &c);
-            cells[ncells] = c;
-            ncells += 1;
-            continue;
-        }
         if (std.mem.eql(u8, tok, "listen")) {
             const listen_line = lx.line;
             if (nlisteners == MAX_LISTENERS) return error.TooMany;
@@ -605,89 +505,8 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
     cfg.stop_timeout_ms = stop_timeout orelse defaultStopTimeout(cfg.drain_timeout_ms);
     cfg.listeners = listeners[0..nlisteners];
     cfg.servers = servers[0..nservers];
-    cfg.cells = cells[0..ncells];
-    for (cfg.listeners) |*l| {
-        if (l.cell.len > 0) l.cell = try alloc.dupe(u8, l.cell);
-        if (l.cell_also.len > 0) l.cell_also = try alloc.dupe(u8, l.cell_also);
-    }
     try validate(&cfg);
     return cfg;
-}
-
-/// A cell's name: letters, digits, `_` and `-`, at most 64 bytes, so it can
-/// stand in a log line and a metric label as written.
-fn cellName(txt: []const u8, line: u32) ParseError![]const u8 {
-    const ok = txt.len > 0 and txt.len <= 64 and for (txt) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and ch != '_' and ch != '-') break false;
-    } else true;
-    if (!ok) {
-        sys.err("cell name '{s}' near line {d}: use letters, digits, '_' and '-', at most 64", .{ txt, line });
-        return error.BadValue;
-    }
-    return txt;
-}
-
-fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
-    while (lx.next()) |tok| {
-        if (std.mem.eql(u8, tok, "}")) return;
-        const val = lx.next() orelse return error.BadSyntax;
-        if (std.mem.eql(u8, tok, "protect")) {
-            // Repeated, one class each: `protect data` then `protect control`.
-            if (std.mem.eql(u8, val, "data")) {
-                c.protect.data = true;
-            } else if (std.mem.eql(u8, val, "control")) {
-                c.protect.control = true;
-            } else if (std.mem.eql(u8, val, "recovery")) {
-                c.protect.recovery = true;
-            } else return error.BadValue;
-        } else if (std.mem.eql(u8, tok, "guarantee")) {
-            c.guarantee = std.meta.stringToEnum(Guarantee, val) orelse return error.BadValue;
-        } else if (std.mem.eql(u8, tok, "overload")) {
-            c.overload = std.meta.stringToEnum(Overload, val) orelse return error.BadValue;
-        } else if (std.mem.eql(u8, tok, "recovery")) {
-            c.recovery = std.meta.stringToEnum(Recovery, val) orelse return error.BadValue;
-        } else if (std.mem.eql(u8, tok, "max_flows")) {
-            c.max_flows = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_flows")) {
-            c.min_flows = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_checks")) {
-            c.min_checks = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_moves")) {
-            c.min_moves = try parseU32(val);
-            if (c.min_moves == 0) {
-                sys.err("cell {s}: min_moves 0 near line {d} holds nothing: remove it", .{ c.name, lx.line });
-                return error.BadValue;
-            }
-        } else if (std.mem.eql(u8, tok, "max_buffers")) {
-            c.max_buffers = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_buffers")) {
-            c.min_buffers = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_pending")) {
-            c.max_pending = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_bytes")) {
-            c.max_bytes = try parseSize(val);
-        } else if (std.mem.eql(u8, tok, "flow_max_bytes")) {
-            c.flow_max_bytes = try parseSize(val);
-        } else if (std.mem.eql(u8, tok, "flow_max_pending")) {
-            c.flow_max_pending = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_retiring")) {
-            c.max_retiring = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "flow_max_retiring")) {
-            c.flow_max_retiring = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
-            c.max_source_ports = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "deadline")) {
-            c.deadline_ms = try parseMillis(val);
-        } else if (std.mem.eql(u8, tok, "burst")) {
-            c.burst = try parseSize(val);
-        } else if (std.mem.eql(u8, tok, "link_rate")) {
-            c.link_rate = if (std.mem.eql(u8, val, "unknown")) null else try parseSize(val);
-        } else {
-            sys.err("unknown directive '{s}' in cell block near line {d}", .{ tok, lx.line });
-            return error.BadSyntax;
-        }
-    }
-    return error.BadSyntax; // unterminated block
 }
 
 fn parseListenerBlock(
@@ -736,10 +555,7 @@ fn parseListenerBlock(
         }
 
         const val = lx.next() orelse return error.BadSyntax;
-        if (std.mem.eql(u8, tok, "cell")) {
-            // Kept, not overwritten: the plan refuses a block in two cells.
-            if (l.cell.len == 0) l.cell = val else if (l.cell_also.len == 0) l.cell_also = val;
-        } else if (std.mem.eql(u8, tok, "balance")) {
+        if (std.mem.eql(u8, tok, "balance")) {
             l.balance = if (std.mem.eql(u8, val, "round_robin") or std.mem.eql(u8, val, "rr"))
                 .round_robin
             else if (std.mem.eql(u8, val, "least_conn"))
@@ -781,12 +597,8 @@ fn parseListenerBlock(
             l.idle_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "recv_high")) {
             l.recv_high = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_buffers")) {
-            l.max_buffers = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_pending")) {
-            l.max_pending = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "max_bytes")) {
-            l.max_bytes = try parseSize(val);
+        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
+            l.max_source_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {
@@ -860,6 +672,13 @@ fn validate(cfg: *Config) ParseError!void {
 // tests
 // ---------------------------------------------------------------------------
 
+test "sndbuf: a UDP listener asks for a buffer that takes up bursts, unless its block says otherwise" {
+    var cfg = try parse(std.testing.allocator, "listen udp :1 { server 127.0.0.1:2 }\nlisten udp :3 { sndbuf 0 server 127.0.0.1:2 }\n" ++
+        "listen udp :4 { sndbuf 64k server 127.0.0.1:2 }\nlisten tcp :5 { server 127.0.0.1:2 }\nlisten tcp :6 { sndbuf 64k server 127.0.0.1:2 }");
+    defer cfg.deinit();
+    for (cfg.listeners, [_]u32{ udp_sndbuf, 0, 65536, 0, 65536 }) |*l, want| try std.testing.expectEqual(want, l.sendBuffer());
+}
+
 test "parse a full config" {
     const text =
         \\workers 4
@@ -903,7 +722,16 @@ test "parse a full config" {
     try std.testing.expectEqual(@as(usize, 3), cfg.servers.len);
 }
 
+test "max_source_ports is its listener's, and there is no limit unless it is set" {
+    var cfg = try parse(std.testing.allocator, "listen udp :53 { max_source_ports 4k server 10.0.0.1:1 }\nlisten udp :54 { server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(?u32, 4096), cfg.listeners[0].max_source_ports);
+    try std.testing.expectEqual(@as(?u32, null), cfg.listeners[1].max_source_ports);
+    try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { max_source_ports 4294967296 server 10.0.0.1:1 }"));
+}
+
 test "scalar parsers" {
+    try std.testing.expectEqual(@as(u64, 18446744073709550592), try parseSize("18014398509481983k"));
     try std.testing.expectEqual(@as(u64, 65536), try parseSize("64k"));
     try std.testing.expectEqual(@as(u64, 1500), try parseDuration("1500ms"));
     try std.testing.expectEqual(@as(u64, 90_000), try parseDuration("90s"));
@@ -934,14 +762,10 @@ test "a duration or size out of its field's range is refused, and the largest th
         // a number times its unit past 2^64 - 1
         "drain_timeout 18446744073709551615h\nlisten udp :1 { server 127.0.0.1:2 }",
         "drain_timeout 2305843009213693953s\nlisten udp :1 { server 127.0.0.1:2 }",
-        "cell c { deadline 2305843009213693953s }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
         "max_conns 18014398509481984k\nlisten udp :1 { server 127.0.0.1:2 }",
         "buffers 17179869184g\nlisten udp :1 { server 127.0.0.1:2 }",
         "listen udp :1 { server 127.0.0.1:2 weight=18014398509481984k }",
         "listen udp :1 { recv_high 18014398509481984k server 127.0.0.1:2 }",
-        "listen udp :1 { max_bytes 18014398509481984k server 127.0.0.1:2 }",
-        "cell c { max_bytes 18014398509481984k }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
-        "cell c { link_rate 17179869184g }\nlisten udp :1 { cell c server 127.0.0.1:2 }",
     }) |text| {
         if (parse(t.allocator, text)) |parsed| {
             var bad = parsed;
@@ -952,9 +776,7 @@ test "a duration or size out of its field's range is refused, and the largest th
     }
     var top = try parse(t.allocator,
         \\drain_timeout 4294967295ms
-        \\cell c { max_bytes 18014398509481983k }
         \\listen tcp :1 {
-        \\  cell c
         \\  connect_timeout 4294967295ms
         \\  idle_timeout 4294967295ms
         \\  defer_accept 4294967295s
@@ -964,7 +786,6 @@ test "a duration or size out of its field's range is refused, and the largest th
     );
     defer top.deinit();
     try t.expectEqual(@as(u32, 4294967295), top.drain_timeout_ms);
-    try t.expectEqual(@as(?u64, 18446744073709550592), top.cells[0].max_bytes);
     const l = top.listeners[0];
     try t.expectEqual(@as(u32, 4294967295), l.connect_timeout_ms);
     try t.expectEqual(@as(u32, 4294967295), l.idle_timeout_ms);
@@ -1033,49 +854,23 @@ test "static tracking without a poll is refused" {
     return error.TestUnexpectedResult;
 }
 
-test "a cell block parses each request, and a listener keeps a second cell for the plan to refuse" {
-    var cfg = try parse(std.testing.allocator,
-        \\cell dns-a {
-        \\  protect data
-        \\  protect recovery
-        \\  guarantee best_effort
-        \\  overload refuse_new
-        \\  recovery pinned
-        \\  max_flows 1k
-        \\  min_flows 16
-        \\  deadline 500ms
-        \\  burst 64k
-        \\  link_rate 10m
-        \\}
-        \\cell b { link_rate unknown }
-        \\listen udp :53 { cell dns-a cell b server 10.0.0.1:1 }
-    );
-    defer cfg.deinit();
-    try std.testing.expectEqual(@as(usize, 2), cfg.cells.len);
-    const c = cfg.cells[0];
-    try std.testing.expectEqualStrings("dns-a", c.name);
-    try std.testing.expectEqual(@as(u32, 1), c.line);
-    try std.testing.expect(c.protect.data and c.protect.recovery and !c.protect.control);
-    try std.testing.expectEqual(@as(?u32, 1024), c.max_flows);
-    try std.testing.expectEqual(@as(u32, 16), c.min_flows);
-    try std.testing.expectEqual(@as(?u32, 500), c.deadline_ms);
-    try std.testing.expectEqual(@as(?u64, 65536), c.burst);
-    try std.testing.expectEqual(@as(?u64, 10 * 1024 * 1024), c.link_rate);
-    try std.testing.expectEqual(@as(?u64, null), cfg.cells[1].link_rate);
-    try std.testing.expectEqualStrings("dns-a", cfg.listeners[0].cell);
-    try std.testing.expectEqualStrings("b", cfg.listeners[0].cell_also);
+// What an earlier build knew is as unknown as any other word: a file that still
+// asks for it is refused, never served without what it asks for.
+test "an unknown directive is refused, in a listen block or outside one, and so is an unterminated block" {
+    const listen = "listen udp :53 { server 10.0.0.1:1 }";
     for ([_][]const u8{
-        "cell a { overload maybe }\nlisten udp :53 { server 10.0.0.1:1 }",
-        "cell a { protect everything }\nlisten udp :53 { server 10.0.0.1:1 }",
-        "cell a { colour red }\nlisten udp :53 { server 10.0.0.1:1 }",
-        "cell a.b { }\nlisten udp :53 { server 10.0.0.1:1 }",
-        "cell a { max_flows 1\nlisten udp :53 { server 10.0.0.1:1 }",
+        "colour red\n" ++ listen,
+        "listen udp :53 { colour red server 10.0.0.1:1 }",
+        "cell a { max_flows 8 }\n" ++ listen,
+        "listen udp :53 { cell a server 10.0.0.1:1 }",
+        "listen udp :53 { max_buffers 8 server 10.0.0.1:1 }",
+        "listen udp :53 { server 10.0.0.1:1",
     }) |text| {
         if (parse(std.testing.allocator, text)) |parsed| {
             var bad = parsed;
             bad.deinit();
             std.debug.print("parsed:\n{s}\n", .{text});
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |e| try std.testing.expectEqual(error.BadSyntax, e);
     }
 }

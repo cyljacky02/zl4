@@ -175,23 +175,6 @@ udp_reply_identity	setup	precondition pressure bound.pressure pressure-engaged
 udp_reply_identity	setup	precondition pressure defaults.pressure pressure-engaged
 udp_reply_identity	setup	precondition pressure small.pressure pressure-engaged
 udp_reply_identity	setup	precondition pressure vip.pressure pressure-engaged
-cell_budget	time	quiet_whole_before_relief
-cell_budget	time	tcp_done_before_relief
-cell_budget	gave up	two 1200-byte replies must remain pending
-cell_budget	gave up	binding did not expire while its replies were pending
-cell_sustain	time	protected_tcp_on_time
-cell_sustain	time	protected_udp_on_time
-cell_sustain	time	recovered_tcp_within_1s
-cell_sustain	time	recovered_udp_within_1s
-cell_sustain	setup	valid
-cell_sustain	setup	precondition.probe_sent_on_time
-cell_sustain	setup	precondition.offers_on_schedule
-cell_sustain	setup	precondition.past_the_plateau
-cell_sustain	setup	precondition.shaped_link_lost_nothing
-cell_sustain	setup	precondition.flows_retired_with_replies_pending
-cell_sustain	setup	precondition.relays_stuck
-cell_sustain	setup	precondition.cell_at_its_cap
-cell_sustain	gave up	assertion: *said nothing in * s*
 credit	time	B_complete_before_relief
 credit	time	short0_complete_before_relief
 credit	time	short1_complete_before_relief
@@ -242,4 +225,3 @@ credit	gave up	H's pressure changed: held *, not *
 credit	gave up	the pressure took * s: the sessions were idle before anything waited
 credit	gave up	the client wrote only * bytes
 credit	gave up	pressure changed during the window: held *
-adapter_recovery	time	probes.go_on

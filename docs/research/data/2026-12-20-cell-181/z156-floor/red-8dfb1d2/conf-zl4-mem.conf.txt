@@ -1,7 +1,0 @@
-[info ] zero-copy transmit: 4 notification slots per direction (build-time; default 4)
-[info ] listen tcp 127.0.0.1:8400  balance=p2c servers=1
-[info ]     server 127.0.0.1:9500 weight=1
-[info ] listen udp 127.0.0.1:8401  balance=p2c servers=1
-[info ]     datagrams are relayed whole up to 32724 bytes from clients and 32768 from servers; longer ones are dropped and counted in zl4_udp_oversized (`buffer_size 65k` has room for any UDP datagram)
-[info ]     server 127.0.0.1:9101 weight=1
-[info ] configuration OK: this checked the plan only. Nothing was bound, and no kernel feature, permission or capacity was checked or acquired; a start does that and reports what it got

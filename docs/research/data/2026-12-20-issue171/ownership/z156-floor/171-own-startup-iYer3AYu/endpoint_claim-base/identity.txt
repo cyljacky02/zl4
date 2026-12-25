@@ -1,9 +1,0 @@
-Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
-Python 3.13.5
-strace -- version 6.13
-75d070ec7035801bef055b6f1d4a1a599c6676389d6139c57c61fb9a103430a8  /home/bread.guest/z167-lab/171-own-red5-oRag2WAK/zig-out/bin/zl4
-ee28dd169755f39b9b84f619f0803f875ab3f99b1e82b2f355c8e8bcfa58d217  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/endpoint_claim.py
-3ccaabae56471949833c3107c7b4653aa92bddd33b659f20e2f90ed0d96ad889  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/endpoint_claim.sh
-e547ebaf4161befdee1a8605cff61f5114c5210e385aff370e43d4c96355e64e  /home/bread.guest/z167-lab/171-own-final5-Hy4ACJX2/test/wire/plan_wire.py
-zl4 1.0.0-beta.1 (80f1eb6) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

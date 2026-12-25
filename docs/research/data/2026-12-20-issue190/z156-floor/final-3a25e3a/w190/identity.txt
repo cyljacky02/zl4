@@ -1,8 +1,0 @@
-Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux
-7d8c4f7b-e26b-4c53-a16b-7c985cfe129b
-Python 3.13.5
-4f0795fc015c8873dbaa3340a506e169afd0f9a139a33b73d42d1b02d72ed644  /home/bread.guest/z167-lab/190-m-3a25e3a-1797767535-257613/out/bin/zl4
-c2fbdc6d1a43c63d4f68d66a21e93d6109cc80e73788dccffce052057218953f  /home/bread.guest/z167-lab/190-m-3a25e3a-1797767535-257613/src/test/wire/listener_withdrawal.py
-d224d00f7de3533c1b6fecc7544f54d3ea5863881d03d9b1e6c74a39b4718f0f  /home/bread.guest/z167-lab/190-m-3a25e3a-1797767535-257613/src/test/wire/listener_withdrawal.sh
-d3a40c680c205ef2dcc699818673cb92dc9fcda0b78e58254e0c195118a8f62b  /home/bread.guest/z167-lab/190-m-3a25e3a-1797767535-257613/src/test/wire/control_retirement.py
-zl4 1.0.0-beta.1 (3a25e3a) -Dtarget=aarch64-linux.6.12.115...6.12.115-gnu.2.41 -Dcpu=generic+aes+bf16+bti+ccdp+ccpp+complxnum+crc+dit+dotprod+flagm+fp16fml+fptoint+fullfp16+i8mm+jsconv+lse+pauth+rcpc+rcpc_immo+rdm+sb+sha2+sha3

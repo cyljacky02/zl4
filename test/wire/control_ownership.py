@@ -1,8 +1,8 @@
 """#171 Process / Wire: held slots and the other users of a process's fds
 and ports.
 
-Run via docs/research/data/2026-12-20-issue171/ownership/run.sh in a fresh
-loopback namespace. The proxy gets only 0..2 as allocatable descriptor numbers
+Run by .github/process_wire.py, suite control_ownership, in a fresh loopback
+namespace. The proxy gets only 0..2 as allocatable descriptor numbers
 under pressure, all occupied; existing descriptors above the limit still work.
 
 Rows: `mixed-*`/`wait-*` (a held check slot against unfunded checks),

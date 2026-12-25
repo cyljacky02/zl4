@@ -1,9 +1,0 @@
-::error::the evidence holds a lane the manifest does not name: ._6.18.68
-::error::6.18.68: ._SHA256SUMS is not in SHA256SUMS
-::error::6.18.68: ._control.planted-absent-workload.1.log is not in SHA256SUMS
-::error::6.18.68: ._control.planted-altered-payload.1.log is not in SHA256SUMS
-::error::6.18.68: ._control.planted-missing-pressure.1.log is not in SHA256SUMS
-::error::6.18.68: ._control.planted-wrong-recipient.1.log is not in SHA256SUMS
-::error::6.18.68: ._tcp.bytes-and-eof.1.log is not in SHA256SUMS
-::error::6.18.68: ._udp.established-under-port-exhaustion.1.log is not in SHA256SUMS
-::error::6.18.68: ._udp.exact-recipient.1.log is not in SHA256SUMS

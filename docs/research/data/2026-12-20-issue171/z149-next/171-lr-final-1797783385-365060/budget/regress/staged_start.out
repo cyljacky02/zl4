@@ -1,6 +1,0 @@
-steer_attach_refused   pass   
-steer_unpinned         pass   
-steer_worker_init_failed pass   
-valid                  pass   
-partial_spawn          pass   
-incumbent              pass   

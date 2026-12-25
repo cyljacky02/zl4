@@ -1,6 +1,0 @@
-src.tgz sha256 db201be783694c65f7e9658a2b0b7ae52f77fe45b426e0103744a681d41e70c4
-guest: Linux lima-z156-floor 6.12.115+deb13.1-cloud-arm64 #1 SMP Debian 6.12.115-2 (2026-11-01) aarch64 GNU/Linux boot_id=7d8c4f7b-e26b-4c53-a16b-7c985cfe129b uid=501 src.tgz=db201be783694c65f7e9658a2b0b7ae52f77fe45b426e0103744a681d41e70c4 zig=0.17.0
-start 2026-12-20T09:45:14Z flock -x -w 1200 /tmp/zl4-167-timing.lock timeout 3600 zig build --release -Dtarget=aarch64-linux -Dcommit=4ca9552 -j1 --summary all
-end 2026-12-20T09:50:45Z rc=0
-zl4 sha256 4fe5c18df3e997674edc6f92f25bb62786fd70446bfc1dbe4833fef7599cf183
-zl4 -V: zl4 1.0.0-beta.1 (4ca9552) -Dtarget=aarch64-linux.5.10...7.2-musl

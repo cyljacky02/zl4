@@ -1,4 +1,0 @@
-r1 PASS greeting:fwd:BQ
-r1 PASS paused:fwd:BQ
-r1 PASS late:fwd:BQ
-r1 PASS cutoff:fwd:BQ
