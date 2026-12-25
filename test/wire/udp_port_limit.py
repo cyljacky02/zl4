@@ -80,7 +80,7 @@ CASES = {
 # fault: (its case, the checks it turns red, all and no others); none where the row is an error
 FAULTS = {
     'one_more': ('flood_2w', 'never_more_ports_than_the_limit gauge_never_above_the_limit gauges_say_the_limit'),
-    'no_flood': ('flood_2w', ''),
+    'no_flood': ('flood_2w', '? flooded, limit_reached'),
     'stranger': ('flood_2w', 'gauge_is_the_count_at_rest'),
     'swallow': ('flood_2w', 'other_udp_listener_serves_new_clients tcp_listener_serves_new_clients established_flows_keep_exchanging'),
     'late': ('flood_2w', 'other_udp_listener_on_time tcp_listener_on_time established_flows_on_time'),
@@ -91,7 +91,7 @@ FAULTS = {
     'no_route': ('flood_2w', 'io_errors_0 established_flows_keep_exchanging'),
     'wide_range': ('flood_unlimited', 'without_the_limit_the_other_is_starved'),
     'one_less': ('cycles', 'the_limit_is_let_in_each_time resting_ports_count'),
-    'rested': ('cycles', ''),
+    'rested': ('cycles', '? asked_while_the_ports_rested'),
     'leak': ('refused_connect', 'nothing_held_after_the_refusals the_limit_is_let_in_after_them'),
     'other_reason': ('refused_connect', 'refused_for_their_own_reasons'),
     'none_too_young': ('earlier_run', 'too_young_ports_count refused_while_they_rest'),

@@ -58,6 +58,11 @@ def keep_log(path, text, how='complete'):
     write(path.with_name('hostload.log.seal'), f'{hashlib.sha256(text.encode()).hexdigest()} {how}\n')
 
 
+def quiet_row(n=200, **kw):
+    """What a row of `udp_isolation` counts of the quiet services."""
+    return dict(quiet={f'{k}.{p}': [n, n, n, 1, 2] for k in ('udp', 'tcp') for p in q.QUIET_PHASES} | kw)
+
+
 def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
     """One lane's evidence, as process_wire_test makes it, for this machine."""
     pwt.KERNEL, pwt.SHA, pwt.BOOT = f'{kernel}-generic', sha, f'boot-{arch}-{kernel}'
@@ -71,8 +76,7 @@ def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
         s = pw.SUITES[name]
         status += json.dumps(dict(suite=name, began=at + long * n, ended=at + long * n + long, seconds=float(long), steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                   rcs={i or name: int(s.fails) for i, _, _ in s.steps})) + '\n'
-        quiet = dict(quiet={'udp.quiet': [1000, 1000, 1000, 1, 2], 'tcp.quiet': [1000, 1000, 1000, 1, 2]}) if name == 'udp_isolation' else {}
-        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident) | quiet) + '\n' for r in s.rows))
+        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident) | (quiet_row() if name == 'udp_isolation' and r in q.QUIET_CASES else {})) + '\n' for r in s.rows))
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
     if arch == 'aarch64':
@@ -470,11 +474,14 @@ CASES = {
     'one digest changed': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
         (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
-    'quiet services late more than once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(quiet={'udp.quiet': [1000, 992, 1000, 1, 60], 'tcp.quiet': [1000, 1000, 1000, 1, 2]})),
-                                                        ('failed', 'udp: 8 of 7000 took longer')),
-    'quiet services late once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(quiet={'udp.quiet': [1000, 993, 1000, 1, 60], 'tcp.quiet': [1000, 1000, 1000, 1, 2]})), None),
-    'too few quiet exchanges to say': (lambda e: rows_of(e, 'udp_isolation', lambda rs: [r | dict(quiet={'udp.quiet': [100, 100, 100, 1, 2], 'tcp.quiet': [1000, 1000, 1000, 1, 2]}) for r in rs]),
-                                       ('failed', 'udp: only 700 exchanges')),
+    'quiet services late more than once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(**quiet_row(**{'udp.relief': [200, 193, 200, 1, 60]}))),
+                                                        ('failed', 'udp: 7 of 6000 took longer')),
+    'quiet services late once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(**quiet_row(**{'udp.relief': [200, 194, 200, 1, 60]}))), None),
+    'too few quiet exchanges to say': (lambda e: rows_of(e, 'udp_isolation', lambda rs: [r | (quiet_row(100) if r.get('quiet') else {}) for r in rs]), ('failed', 'udp: only 3000 exchanges')),
+    'a phase of the quiet services not counted': (lambda e: rows_of(e, 'udp_isolation', lambda rs: [rs[0] | dict(quiet={k: x for k, x in rs[0]['quiet'].items() if k != 'tcp.relief'})] + rs[1:]),
+                                                  ('failed', 'not one count of each phase')),
+    'more quiet exchanges in time than there were': (lambda e: rows_of(e, 'udp_isolation', pwt.first(**quiet_row(**{'udp.relief': [200, 201, 200, 1, 2]}))), ('failed', 'udp.relief counts 200, 201')),
+    'a row of quiet services without counts': (lambda e: rows_of(e, 'udp_isolation', lambda rs: [{k: x for k, x in rs[0].items() if k != 'quiet'}] + rs[1:]), ('failed', 'measured in')),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
     'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.dropped_for_want_of_room': {'ok': False}})),

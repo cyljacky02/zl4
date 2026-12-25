@@ -107,10 +107,10 @@ CASES = {
     'burst': dict(flows=8, listeners=4, idle='60s'),
 }
 TIMELY = ' '.join(f'quiet_{kind}_on_time.{phase}' for kind in ('udp', 'tcp') for phase in PHASES)
-# fault: (its case, the checks it turns red, all and no others); none where the row is an error
+# fault: (its case, the checks it turns red, all and no others; or, after `?`, the preconditions it breaks)
 FAULTS = {
-    'no_pressure': ('replies', ''),
-    'path_loss': ('replies', ''),
+    'no_pressure': ('replies', '? congested, down_refused_by_a_full_send_buffer'),
+    'path_loss': ('replies', '? down_refused_by_a_full_send_buffer, path_lost_nothing'),
     'late': ('replies', TIMELY),
     'swallow': ('replies', 'quiet_udp_exact quiet_udp_on_time.overload every_loss_counted'),
     'cut_stream': ('replies', 'quiet_tcp_exact'),

@@ -633,7 +633,9 @@ class Round:
         m = re.search(r'start waited (\d+) ms', z.text())
         self.seen['successor'] = dict(exit_to_launch_ms=ms(base, z.launched), start_waited_ms=int(m[1]) if m else 0,
                                       **{f'{k}_ms': ms(base, v) if v else None for k, v in t.items()})
-        self.check('the first successor launched serves TCP and UDP', all(t.values()), self.seen['successor'] if all(t.values()) else z.text()[-500:])
+        # Within 1 s of the exit, on the machines where times are claimed.
+        soon = platform.machine() != 'aarch64' or all(ms(base, v) <= 1000 for v in t.values() if v)
+        self.check('the first successor launched serves TCP and UDP', all(t.values()) and soon, self.seen['successor'] if all(t.values()) else z.text()[-500:])
         if z.t_exit is None:
             os.kill(z.pid, signal.SIGTERM)
         self.check('the successor stops clean', z.wait(10) == 0, z.status)

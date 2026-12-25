@@ -29,7 +29,8 @@ affinity       on            # pin each worker to its CPU (NUMA-local memory)
 # -28.8%, and the README's "Tuning" section says what to check instead.
 # reuseport_steer cpu
 
-max_conns      262144        # global cap, divided evenly across workers
+max_conns      262144        # TCP connections, and as many UDP flows; divided
+                             # over the workers, each at least 16, rounded up
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer; also the longest UDP
                              # reply; requests reserve 44 bytes on bound

@@ -133,6 +133,7 @@ pub const Slot = struct {
         std.debug.assert(self.busy);
         self.busy = false;
         if (target.scope != 0) {
+            sys.resetOnClose(self.fd); // or its port is in TIME_WAIT when it is asked for
             self.drop();
             self.next_try_ms = 0;
             return self.acquire();

@@ -36,9 +36,9 @@
 //! that family. So checks go on through any shortage of descriptors and ports,
 //! one at a time for each family in the worst case. Due targets go oldest first,
 //! so every other target of the family goes at most once before a due one:
-//! between two turns of a backend lie at most its `health_interval` and the
-//! `health_timeout` of every other checked backend of the family (plus one tick
-//! for each). `health_fall` such rounds and one timeout later at most, an outage
+//! between two turns of a backend lie at most the longer of its
+//! `health_interval` and `health_timeout`, and the `health_timeout` of every
+//! other checked backend of the family (plus one tick for each). `health_fall` such rounds and one timeout later at most, an outage
 //! is DOWN. No result is guessed meanwhile: what is not checked grows stale.
 //! Only where no slot is held is a turn spent as an unknown, unless this
 //! checker's own probes hold what is short: then it waits for one to settle.
@@ -383,10 +383,12 @@ const Sweep = struct {
     /// own, or on its family's check slot when this host has none for it
     /// (#171). False if it must wait for a probe to settle; it keeps its place.
     fn start(self: *Sweep, i: u32) bool {
-        const now = sys.nowMs();
         const t = &self.targets[i];
         const slot = &self.slots[@backingInt(t.family)];
         slot.acquireNow();
+        // The search for the slot's port can take milliseconds; they are not
+        // the backend's.
+        const now = sys.nowMs();
         const rc = linux.socket(
             self.group(t).servers[t.server].check_addr.family,
             linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
@@ -432,8 +434,9 @@ const Sweep = struct {
             _ = g.health_in_flight.fetchAdd(1, .monotonic);
             return null;
         }
+        const alone = e == .SUCCESS and toItself(fd);
         self.release(t, fd, on_slot);
-        const outcome: Outcome = if (e == .SUCCESS) .pass else connectRefusal(e);
+        const outcome: Outcome = if (e == .SUCCESS) (if (alone) .fail else .pass) else connectRefusal(e);
         if (outcome == .unknown) return outcome.unknown;
         self.turn(t, now, true);
         self.recordTarget(t, .{ .outcome = outcome, .at_ms = now });
@@ -588,6 +591,7 @@ fn answer(fd: sys.fd_t, revents: i16, probe: Probe, seen: u64) Settled {
         // at the latest the deadline.
         return .{ .outcome = completionRefusal(so_error), .at_ms = @min(seen, probe.deadline_ms) };
     }
+    if (toItself(fd)) return .{ .outcome = .fail, .at_ms = @min(seen, probe.deadline_ms) };
     const window = handshakeWindow(fd, probe.issued_ms, seen);
     const earliest = if (window) |w| w.earliest else probe.issued_ms;
     if (seen <= probe.deadline_ms) return .{ .outcome = .pass, .at_ms = earliest };
@@ -599,6 +603,15 @@ fn answer(fd: sys.fd_t, revents: i16, probe: Probe, seen: u64) Settled {
         .late_ms = seen - probe.deadline_ms,
         .ack_after_ms = if (window) |w| w.last_ack_ms -| probe.issued_ms else null,
     } }, seen);
+}
+
+/// Whether `fd` is connected to itself. With no listener on a local port, a
+/// connect to it from a socket the kernel gave that same port succeeds, rarely
+/// with ports to spare and surely when that one is the last free: nobody else
+/// answered.
+fn toItself(fd: sys.fd_t) bool {
+    const peer = sys.peerAddr(fd) catch return false;
+    return peer.eql(sys.localAddr(fd) catch return false);
 }
 
 fn unresolved(why: Unresolved, seen: u64) Settled {
@@ -1035,6 +1048,30 @@ test "what comes back while no slot is held goes to the slot, not to a check" {
     try testing.expect(slot.checks.load(.monotonic) >= 2);
     try testing.expectEqual(upstream.Result.pass, rig.evidence(0).lastResult());
     try testing.expectEqual(@as(u64, 0), rig.evidence(0).unknowns());
+}
+
+// A connect to a local port that nobody listens on, from a socket the kernel
+// happened to give that very port, succeeds: the socket talks to itself.
+test "a check that is connected to itself is no pass" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var a = try sys.Addr.parse("127.0.0.1:0");
+    const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    const fd: sys.fd_t = @intCast(rc);
+    defer sys.closeFd(fd);
+    var ss: std.posix.sockaddr.storage = undefined;
+    try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.bind(fd, @ptrCast(&ss), a.toSockaddr(&ss))));
+    a = try sys.localAddr(fd);
+    _ = linux.connect(fd, @ptrCast(&ss), a.toSockaddr(&ss));
+    const now = sys.nowMs();
+    const s = look(fd, POLLOUT, .{ .target = 0, .issued_ms = now, .deadline_ms = now + 1000, .on_slot = false }, now).?;
+    try testing.expectEqual(Outcome.fail, s.outcome);
+
+    const up = try TestPeer.open(128);
+    defer up.close();
+    const good = try TestProbe.connect(up, true);
+    defer sys.closeFd(good.fd);
+    try testing.expectEqual(Outcome.pass, look(good.fd, POLLOUT, .{ .target = 0, .issued_ms = now, .deadline_ms = now + 1000, .on_slot = false }, sys.nowMs()).?.outcome);
 }
 
 test "a check on a socket of its own while no slot is held leaves nothing in TIME_WAIT" {

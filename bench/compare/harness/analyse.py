@@ -40,6 +40,7 @@ def failures(r):
     bad = [] if r["status"] == "ok" else [f"{r['status']}: {r.get('error')}"]
     bad += r.get("failures") or []
     bad += [f"{n}: {a[k]} {k} messages" for n, a in services(r).items() for k in ("foreign", "corrupt") if a.get(k)]
+    bad += [f"{n}: {a['up']['corrupt']} corrupt messages at the backend" for n, a in services(r).items() if (a.get("up") or {}).get("corrupt")]
     bad += [x for x in r.get("invalid") or [] if not any(e.fullmatch(x) for e in EXCUSES)]
     return list(dict.fromkeys(bad))
 

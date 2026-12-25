@@ -50,6 +50,9 @@ def witness(gens, sinks, d=None, secs=None):
             if g[k]:
                 to.append(f"{n}: {g[k]} {k} messages")
     for n, s in sinks.items():
+        # Damage on the way up is known to the backend alone: its client only misses the answer.
+        if isinstance(s, dict) and s.get("corrupt"):
+            failures.append(f"{n}: {s['corrupt']} corrupt messages at the backend")
         if isinstance(s, dict) and "/udp" in n and s["sock_drops"] > w["sink_drops"]:
             bad.append(f"{n}: receiver dropped {s['sock_drops']}")
     if d and secs:

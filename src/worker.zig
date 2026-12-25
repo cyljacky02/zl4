@@ -3787,7 +3787,6 @@ fn udpSearchRested(fx: *Fixture) !void {
     const refused = datagram(w, 1, try sys.Addr.parse("127.0.0.1:4001"), "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(refused), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.source));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.source));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.admission));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());

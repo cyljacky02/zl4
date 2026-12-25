@@ -30,7 +30,16 @@ chosen with those in sight. That is why nothing of them counts.
 | "Never deliver to a different recipient" | the guarantee below | the same |
 | Checks hold slots as a cell asks | one socket held for each address family, for all checks together, without a setting: a backend that goes DOWN during a shortage is seen within the documented bound | simpler; checks of several listeners take turns on it |
 | The comparison asks whether cells earn their place | it compares with main, the cell version and NGINX | decided |
+| `credit`: an expired session's socket is closed within 3.5 s | within 10.5 s, in the pressed `strand-retire` row alone | the row now keeps the port at rest for 3 s, not 1, so that it can show what is not read from it, and a late reply starts that rest again, as it should |
+| Admission of new work and of parked receives within 1 s of the relief, as `cell_sustain` had it | quiet services from the relief on, `udp_isolation`; each busy flow exchanges within 2 s of it; an overloaded listener in `together` within 5 s, as before; parked receives by `credit`, whose bounds are unchanged | `cell_sustain` is gone |
+| A successor serves within 1 s, but the driver waited 6 | the driver asks for 1 s | it said more than it asked |
 | `timed` and `adapter` sets | gone; two arm64 sets a kernel become one | their rows are gone |
+
+**What the verdict trusts.** Each set is made by one script, in an empty
+directory, with one binary whose digest it records; the rows are read again,
+not their verdicts alone. Rows of another build that somebody put among them
+by hand would not all be noticed. That is a premise of both versions, not a
+claim.
 
 Everything else of version 1 holds: exactly the checks each case is listed
 with; judged again from the raw rows; no retry of a row; planted faults that
@@ -53,7 +62,7 @@ version, kernel, boot or architecture than its lane's is no evidence.
 | Environment | Kernel | What it is for |
 | --- | --- | --- |
 | x86_64, CI guest | 6.12.115 (Kernel floor) and 6.18.60 (Recommended kernel) | every correctness suite, and the unit suites in Debug and ReleaseFast. **No deadline is claimed here.** |
-| arm64, laboratory guest | 6.12.115 and 6.18.68 | the same suites and **every claim about time** |
+| arm64, laboratory guest | 6.12.115 and 6.18.68 | the same correctness suites, not the unit suites, and **every claim about time** |
 | arm64, comparison guest | 6.18.68 | the comparison below, nothing else |
 
 All of them are required. None stands in for another.
@@ -69,7 +78,7 @@ All of them are required. None stands in for another.
 | UDP delivery | no misdelivery caused by zl4's own mapping, sockets, completions or lifecycles. A reply that comes while its source port rests reaches nobody. One that comes later than that is outside the guarantee | `udp_reply_identity`, `udp_port_reuse`, `udp_early_datagram`, `udp_isolation` |
 | Source ports | a listener with `max_source_ports` never has more, counted outside zl4 over all workers: pending, open, retiring and resting, also those of an earlier run that it drew. What is refused is counted; the others keep taking new work | `udp_port_limit` |
 | Reuse of a UDP source port | never before `udp_reuse_after` of silence; a new flow is refused instead | `udp_port_reuse` |
-| Stop | exit within `stop_timeout`; status 0 only if all work settled; a successor launched at the exit serves TCP and UDP within **1 s** | `stop_deadline`, `together` |
+| Stop | exit within `stop_timeout`, read with 100 ms of tolerance; with 2,000 and 8,000 relays open the kernel closes them after the exit call, and there the status alone is asked (`release_lag_*`), as in version 1; status 0 only if all work settled; a successor launched at the exit serves TCP and UDP within **1 s** | `stop_deadline`, `together` |
 | Memory | the relay arena as configured. In the comparison every contender has 1 GiB and no swap, and zl4 may not be killed for it | comparison |
 | CPU | one worker on one CPU in the comparison, busy time reported. No bound | comparison |
 

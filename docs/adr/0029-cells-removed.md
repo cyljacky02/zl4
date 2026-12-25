@@ -50,9 +50,10 @@ return is seen in bounded time, while Data or another program has every
 descriptor or source port; that no result is guessed meanwhile; and that the
 sockets are really held, not counted. One socket keeps all of it, because due
 checks take turns on it, oldest first: between two turns of a backend lie at
-most its `health_interval` and the `health_timeout` of every other checked
-backend of the address family, plus one tick for each. With interval I, timeouts
-T and `health_fall` F, an outage is DOWN within F x (I + the others' T) + T. One
+most the longer of its `health_interval` and `health_timeout`, and the
+`health_timeout` of every other checked backend of the address family, plus one
+tick for each. With interval I, timeouts T and `health_fall` F, an outage is DOWN
+within F x (max(I, T) + the others' T) + T. One
 for each listener would shorten that to the listener's own backends, at up to
 256 times the sockets and with pools, labels and a bound for the plan again.
 What was lost is that independence: during such a shortage, and only then,

@@ -368,20 +368,32 @@ def built(v, where, path, commit, what):
 def on_time(v, where, rows):
     """The contract's bound over the rows of `udp_isolation` on one arm64 kernel together: 99.9 % of the quiet services'
     exchanges within 50 ms, each service apart. One row has too few of them to say so by itself."""
-    got = dict(udp=[0, 0], tcp=[0, 0])
+    got, bad, measured = dict(udp=[0, 0], tcp=[0, 0]), [], []
     try:
         for ln in rows.read_text().splitlines():
-            for name, (offered, within, *_) in (json.loads(ln).get('quiet') or {}).items():
+            r = json.loads(ln)
+            if not r.get('quiet'):
+                continue
+            measured.append(r['case'])
+            if set(r['quiet']) != {f'{k}.{p}' for k in got for p in QUIET_PHASES}:
+                bad.append(f'{r["case"]}: not one count of each phase')
+            for name, (offered, within, within_all, *_) in r['quiet'].items():
+                if not 0 <= within <= within_all <= offered or not offered:
+                    bad.append(f'{r["case"]}: {name} counts {offered}, {within} and {within_all}')
                 got[name.split('.')[0]][0] += offered
                 got[name.split('.')[0]][1] += within
     except (OSError, ValueError, KeyError, TypeError) as e:
         return v.add(where, QUIET_BOUND, [f'unreadable: {type(e).__name__}: {e}'])
-    bad = [f'{k}: only {n} exchanges' for k, (n, _) in got.items() if n < 5000]
+    if sorted(measured) != sorted(QUIET_CASES):
+        bad.append(f'measured in {sorted(measured)}')
+    bad += [f'{k}: only {n} exchanges' for k, (n, _) in got.items() if n < 5000]
     bad += [f'{k}: {n - ok} of {n} took longer' for k, (n, ok) in got.items() if n and ok < .999 * n]
     v.add(where, QUIET_BOUND, bad, note=', '.join(f'{k} {ok}/{n}' for k, (n, ok) in got.items()))
 
 
 QUIET_BOUND = 'quiet services beside congested UDP: 99.9 % within 50 ms'
+QUIET_CASES = 'replies requests_deep requests_small two_listeners both_mixed stuck_tcp'.split()
+QUIET_PHASES = 'quiet overload blocked relief after'.split()
 
 
 def arm64(v, root, commit, work):

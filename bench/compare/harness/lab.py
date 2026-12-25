@@ -271,6 +271,9 @@ class Zl4Main(Zl4):
     name = binary = "zl4-main"
     reuse_dir = False
 
+    def is_ready(self, g):
+        return " workers running" in self.log(f"g{g}")
+
 
 class Zl4Cell(Zl4):
     """The cell version, f2a351e7, with the profile it was judged by: every busy UDP listener in one enforced cell whose cap leaves

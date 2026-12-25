@@ -436,8 +436,9 @@ def adapt_planted(driver, steps, out):
         got = [wv.loads(ln) for ln in path.read_text().splitlines()] if path.exists() else []
         one = got[0] if got else {}
         failed, error = sorted(one.get('failed') or []), str(one.get('error') or '')
-        # A fault of the setup leaves a row that says nothing: an error, by its reason.
-        named = one.get('verdict') == 'fail' and failed == sorted(red.split()) if red else one.get('verdict') == 'error' and error.startswith('precondition: ')
+        # A fault of the setup leaves a row that says nothing: an error, by exactly its reasons.
+        named = one.get('verdict') == 'error' and error == f'precondition: {red[2:]}' if red.startswith('? ') else \
+            one.get('verdict') == 'fail' and failed == sorted(red.split())
         checks = dict(one_row=len(got) == 1, runner_failed=st['rc'] == 1, its_checks_red_and_no_others=named)
         rows.append(judged(dict(case=st['id'], driver_case=case, said=(error + ' ' + ' '.join(failed)).strip()[:600], checks=checks),
                            {'case': st['id']}, 0 if all(checks.values()) else 1, PLANTED_ROW))
