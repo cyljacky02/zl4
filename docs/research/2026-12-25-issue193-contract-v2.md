@@ -63,7 +63,7 @@ All of them are required. None stands in for another.
 | | Bound | Decided by |
 | --- | --- | --- |
 | What is protected | established TCP relays and UDP flows, and new work, of every listener that is not itself overloaded; established flows of a listener that is flooded with new ones; health checks; an incumbent beside a refused start | |
-| On time | at least **99.9 %** of the protected exchanges within **50 ms**, UDP and TCP apart, over the rows of `udp_isolation` on one arm64 kernel together; and each single one within 250 ms | `udp_isolation`, `udp_port_limit`, `together` |
+| On time | at least **99.9 %** of the protected exchanges within **50 ms**, UDP and TCP apart, over the rows of `udp_isolation` on one arm64 kernel together, at least 5,000 of each; and each single one within 250 ms | `udp_isolation`, `udp_port_limit`, `together` |
 | Recovery | on time again within **1 s** of the relief; nothing held or pending after **10 s**; a UDP send holds no relay buffer **while** the path is still blocked | `udp_isolation`, `together` |
 | UDP loss | whole datagrams, each one zl4 sees counted once under a reason. A burst of 128 datagrams of 1,200 B on a listener behind 1 Gbit/s loses **none**. Under lasting overload at least **90 %** of what the link carries arrives. **TCP bytes: none lost, ever** | `udp_isolation`, every accounting row |
 | UDP delivery | no misdelivery caused by zl4's own mapping, sockets, completions or lifecycles. A reply that comes while its source port rests reaches nobody. One that comes later than that is outside the guarantee | `udp_reply_identity`, `udp_port_reuse`, `udp_early_datagram`, `udp_isolation` |

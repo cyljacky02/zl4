@@ -71,7 +71,8 @@ def lane(root, kernel, sha, arch, names, suffix='', only='', at=T0):
         s = pw.SUITES[name]
         status += json.dumps(dict(suite=name, began=at + long * n, ended=at + long * n + long, seconds=float(long), steps=len(s.steps), want_steps=len(s.steps), problems=[],
                                   rcs={i or name: int(s.fails) for i, _, _ in s.steps})) + '\n'
-        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident)) + '\n' for r in s.rows))
+        quiet = dict(quiet={'udp.quiet': [1000, 1000, 1000, 1, 2], 'tcp.quiet': [1000, 1000, 1000, 1, 2]}) if name == 'udp_isolation' else {}
+        write(d / name / 'run/rows.jsonl', ''.join(json.dumps(pwt.row(name, r, ident) | quiet) + '\n' for r in s.rows))
     write(d / 'status.jsonl', status)
     write(d / 'complete.json', dict(suites=names))
     if arch == 'aarch64':
@@ -469,6 +470,11 @@ CASES = {
     'one digest changed': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
         (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
+    'quiet services late more than once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(quiet={'udp.quiet': [1000, 992, 1000, 1, 60], 'tcp.quiet': [1000, 1000, 1000, 1, 2]})),
+                                                        ('failed', 'udp: 8 of 7000 took longer')),
+    'quiet services late once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(quiet={'udp.quiet': [1000, 993, 1000, 1, 60], 'tcp.quiet': [1000, 1000, 1000, 1, 2]})), None),
+    'too few quiet exchanges to say': (lambda e: rows_of(e, 'udp_isolation', lambda rs: [r | dict(quiet={'udp.quiet': [100, 100, 100, 1, 2], 'tcp.quiet': [1000, 1000, 1000, 1, 2]}) for r in rs]),
+                                       ('failed', 'udp: only 700 exchanges')),
     'one failed row': (lambda e: rows_of(e, 'credit', pwt.first(verdict='fail', driver_rc=1, violations=['late'], checks={'late': False})),
                        ('failed', 'credit-stop: fail')),
     'a pass that contradicts itself': (lambda e: rows_of(e, 'together', pwt.first(checks={'isolation.dropped_for_want_of_room': {'ok': False}})),

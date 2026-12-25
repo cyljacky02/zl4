@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The verdict on #167's integrated candidate (#193), by the rules of
-docs/research/2026-12-22-issue193-contract.md.
+docs/research/2026-12-25-issue193-contract-v2.md, and of version 1 where that
+file says so.
 
     qualify.py list
         Every required piece of evidence, and where `verdict` looks for it.
@@ -48,7 +49,8 @@ sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import process_wire as pw  # noqa: E402
 
-CONTRACT = 'docs/research/2026-12-22-issue193-contract.md'
+CONTRACT = 'docs/research/2026-12-25-issue193-contract-v2.md'
+VERSION_1 = 'docs/research/2026-12-22-issue193-contract.md'  # the host's load, and what else version 2 takes from it
 COMPARE = 'bench/compare'
 REPO = 'cyljacky02/zl4'
 X86_KERNELS, ARM_KERNELS = ('6.12.115', '6.18.60'), ('6.12.115', '6.18.68')
@@ -59,15 +61,16 @@ TRIPLE = r' -Dtarget=aarch64-linux\S* -Dcpu=generic\+lse'
 # taken from process_wire.py, so that one lost there is missing here.
 GROUPS = {
     '1 no phantom sessions': 'udp_source_exhaustion udp_admission_pressure udp_local_refusals',
-    '2 health and recovery': 'control_capacity control_ownership health_turns health_evidence',
+    '2 health under contention': 'control_capacity control_ownership health_turns health_evidence',
+    '3 admission and overload': 'udp_port_limit udp_retiring',
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
-    '6 isolation': 'credit',
+    '6 isolation without cells': 'udp_isolation credit',
     '7 wire semantics': 'udp_reply_identity udp_reply_identity_controls udp_port_stranger udp_early_datagram udp_port_reuse relay_end',
     '8 shutdown': 'stop_deadline control_retirement udp_blocked udp_accounting lifecycle_receipts',
-    '9 release evidence': 'negative_driver_outputs negative_policy_faults negative_together driver_selftests',
+    '9 release evidence': 'negative_driver_outputs negative_policy_faults negative_together negative_udp_isolation negative_udp_port_limit driver_selftests',
     'all together': 'together',
-    'in the same lanes': 'runner_check udp_retiring',
+    'in the same lanes': 'runner_check',
 }
 PRODUCT = ' '.join(GROUPS.values()).split()
 # test.yml's Required steps: the log each keeps, and what it asks of it with
@@ -117,7 +120,7 @@ def candidate(v, commit):
     if not bad and git('cat-file', '-e', f'{commit}^{{commit}}')[0]:
         bad.append('the commit is not in this checkout')
     if not bad:
-        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT]
+        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT, VERSION_1]
         rc, out = git('diff', '--name-only', commit, '--', *same)
         _, new = git('ls-files', '--others', '--exclude-standard', '--', *same)
         bad += [f'{f} is not the candidate\'s' for f in (out + '\n' + new).split()]
@@ -362,6 +365,25 @@ def built(v, where, path, commit, what):
     return sha256(data)
 
 
+def on_time(v, where, rows):
+    """The contract's bound over the rows of `udp_isolation` on one arm64 kernel together: 99.9 % of the quiet services'
+    exchanges within 50 ms, each service apart. One row has too few of them to say so by itself."""
+    got = dict(udp=[0, 0], tcp=[0, 0])
+    try:
+        for ln in rows.read_text().splitlines():
+            for name, (offered, within, *_) in (json.loads(ln).get('quiet') or {}).items():
+                got[name.split('.')[0]][0] += offered
+                got[name.split('.')[0]][1] += within
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return v.add(where, QUIET_BOUND, [f'unreadable: {type(e).__name__}: {e}'])
+    bad = [f'{k}: only {n} exchanges' for k, (n, _) in got.items() if n < 5000]
+    bad += [f'{k}: {n - ok} of {n} took longer' for k, (n, ok) in got.items() if n and ok < .999 * n]
+    v.add(where, QUIET_BOUND, bad, note=', '.join(f'{k} {ok}/{n}' for k, (n, ok) in got.items()))
+
+
+QUIET_BOUND = 'quiet services beside congested UDP: 99.9 % within 50 ms'
+
+
 def arm64(v, root, commit, work):
     digest = built(v, 'arm64', root / 'bin/aarch64/zl4', commit, 'zl4')
     for kernel in ARM_KERNELS:
@@ -388,6 +410,7 @@ def arm64(v, root, commit, work):
         except (OSError, ValueError, KeyError, TypeError):
             pass  # `lane` says what is missing or wrong
         lane(v, where, d, kernel, dict(sha256=digest, revision=commit, arch='aarch64', only='', lab_suffix=suffix), PRODUCT)
+        on_time(v, where, d / kernel / 'udp_isolation/run/rows.jsonl')
 
 
 # A cell of the comparison that ended without a result because it took too long.
