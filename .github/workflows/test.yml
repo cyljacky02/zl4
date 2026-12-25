@@ -56,13 +56,12 @@ jobs:
       fail-fast: false
       matrix:
         # runner: whatever ubuntu-24.04 boots (7.0.0-1017-azure on
-        # 2026-11-01). The others are kernel.org versions booted in a guest:
-        # the kernel floor at the 6.12 line's latest stable sublevel, and the
-        # recommended kernel. A bump changes the lanes here, in
-        # .github/release-evidence.tsv and in the release self-tests' fixtures,
-        # or the gate fails; keep the list on one line, which the gate reads.
+        # 2026-11-01). The other is the platform's (ADR-0027), as kernel.org
+        # released it, booted in a guest. A bump changes the lane here, in
+        # .github/release-evidence.tsv and in release-gate-test.sh, or the
+        # gate fails; keep the list on one line, which the gate reads.
         # The per-line skip allowances are in .github/expected-skips.tsv.
-        kernel: [runner, 6.12.115, 6.18.60]
+        kernel: [runner, 7.3.11]
         optimize: [debug, fast]
         include:
           - optimize: debug
@@ -397,10 +396,10 @@ jobs:
     needs: process-wire-build
     if: inputs.process_wire
     runs-on: ubuntu-24.04
-    # The suites took 42 minutes here on 2026-12-22, 12 of them the planted
-    # negatives, one runner after the other then. The lane stops itself after
-    # 50, so that this limit does not cost the evidence.
-    timeout-minutes: 75
+    # The suites took 43 to 50 minutes here on 2026-12-26, a slow runner's
+    # last suite not done by then. The lane stops itself after 65, so that this
+    # limit does not cost the evidence.
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -466,7 +465,7 @@ jobs:
           binary="$RUNNER_TEMP/process-wire-binary/zl4"
           printf '%s  %s\n' "$SHA256" "$binary" | sha256sum -c -
           chmod 0755 "$binary"
-          timeout -k 60 60m .github/lane.sh --process-wire "$binary" "$SHA256" "$GITHUB_SHA" 2>&1 \
+          timeout -k 60 75m .github/lane.sh --process-wire "$binary" "$SHA256" "$GITHUB_SHA" 2>&1 \
             | tee "$RUNNER_TEMP/process-wire-console.log"
       # From the evidence alone, on this side of the guest: a guest that
       # died, or a status that lied, fails here with what is missing.

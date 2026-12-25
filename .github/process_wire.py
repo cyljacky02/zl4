@@ -1098,7 +1098,7 @@ def main():
     r.add_argument('--binary', required=True)
     r.add_argument('--kernel', required=True)
     r.add_argument('--out', required=True)
-    r.add_argument('--minutes', type=int, default=50)
+    r.add_argument('--minutes', type=int, default=65)
     v.add_argument('--evidence', required=True)
     v.add_argument('kernels', nargs='+')
     c = sub.add_parser('checks')

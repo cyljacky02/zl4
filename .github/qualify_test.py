@@ -181,7 +181,7 @@ def cell(case, share):
 
 def comparison(root, sha):
     ids = {'zl4': dict(sha256=sha, version=[f'zl4 1 ({COMMIT}){TRIPLE}']), 'zl4-main': dict(sha256='cc' * 32), 'zl4-cell': dict(sha256='dd' * 32), 'nginx': dict(sha256='ee' * 32)}
-    env = dict(kernel='6.18.68-generic', boot='b', harness_sha256={f.name: q.sha256(f.read_bytes()) for f in analyse.HERE.iterdir() if f.is_file()})
+    env = dict(kernel='7.3.11-generic', boot='b', harness_sha256={f.name: q.sha256(f.read_bytes()) for f in analyse.HERE.iterdir() if f.is_file()})
     rows = []
 
     def add(case, name, **kw):
@@ -246,7 +246,7 @@ def shares(others):
 
 def edit_log(name, *pairs):
     def edit(e):
-        path = e / 'ci/correctness-6.12.115-fast-1' / name
+        path = e / 'ci/correctness-7.3.11-fast-1' / name
         text = path.read_text()
         for old, new in pairs:
             assert old in text, old
@@ -258,15 +258,15 @@ def edit_log(name, *pairs):
 def excuse_a_skip(e):
     """A test that must run skips, and the job's own list says that it may."""
     suite, test = 'test-zc-slots-8-evidence-256', 'config.test.parse a full config'
-    d = e / 'ci/correctness-6.12.115-fast-1'
+    d = e / 'ci/correctness-7.3.11-fast-1'
     edit_log('results.tsv', (f'{suite}\t{test}\tOK', f'{suite}\t{test}\tSKIP'))(e)
     write(d / 'skips-expected.tsv', (d / 'skips-expected.tsv').read_text() + f'{suite}\t{test}\n')
     log = (d / 'direct-lane.log').read_text()
     at = log.index(f'/{suite}\n')
-    write(d / 'direct-lane.log', log[:at] + log[at:].replace(f'{test}...OK', f'{test}...SKIP', 1).replace('1 passed; 2 skipped', '0 passed; 3 skipped', 1))
+    write(d / 'direct-lane.log', log[:at] + log[at:].replace(f'{test}...OK', f'{test}...SKIP', 1).replace('1 passed; 1 skipped', '0 passed; 2 skipped', 1))
     ran, all_ = re.search(r'; (\d+)/(\d+) tests', (d / 'all-suites.log').read_text()).groups()
     edit_log('all-suites.log', (f'{ran}/{all_} tests passed ({int(all_) - int(ran)} skipped)', f'{int(ran) - 1}/{all_} tests passed ({int(all_) - int(ran) + 1} skipped)'),
-             (f'run test {suite} 1 pass, 2 skip', f'run test {suite} 0 pass, 3 skip'))(e)
+             (f'run test {suite} 1 pass, 1 skip', f'run test {suite} 0 pass, 2 skip'))(e)
 
 
 def pack(d, lane_dir):
@@ -297,8 +297,8 @@ def evidence(e):
     comparison(e / 'comparison/1', binary['product'])
 
 
-def rows_of(e, suite, f, where='arm64/6.12.115/product/1'):
-    pwt.edit_rows(e / where / '6.12.115', suite, f)
+def rows_of(e, suite, f, where='arm64/7.3.11/product/1'):
+    pwt.edit_rows(e / where / '7.3.11', suite, f)
 
 
 def flip(path):
@@ -307,7 +307,7 @@ def flip(path):
 
 
 # The host-load rule (the contract, "The host's load"). A place is where one set belongs; its attempts are 1, 2 ...
-SET = 'arm64/6.12.115/product'
+SET = 'arm64/7.3.11/product'
 
 
 def relog(place, n=1, **kw):
@@ -357,7 +357,7 @@ def later(seconds):
 def broke_off(place, n=1):
     """Attempt `n` ended halfway: its last suites have no rows, and it has no complete.json."""
     def edit(e):
-        d = e / place / str(n) / '6.12.115'
+        d = e / place / str(n) / '7.3.11'
         st = (d / 'status.jsonl').read_text().splitlines(keepends=True)
         for ln in st[20:]:
             shutil.rmtree(d / json.loads(ln)['suite'])
@@ -412,8 +412,8 @@ CASES = {
     'a log that is none': (lines(SET, lambda x: x[:50] + ['1800000000 up 3 days\n'] + x[50:]), ('failed', 'not a sample')),
     'a log that goes back in time': (lines(SET, lambda x: x + x[-3:]), ('failed', 'back in time')),
     'a log of a sample a minute': (lines(SET, lambda x: x[::6] + x[-1:]), ('failed', 'fewer than half')),
-    'a set that does not say when it ran': (lambda e: (e / SET / '1/6.12.115/status.jsonl').write_text(''.join(
-        json.dumps({k: v for k, v in json.loads(ln).items() if k != 'ended'}) + '\n' for ln in (e / SET / '1/6.12.115/status.jsonl').read_text().splitlines())),
+    'a set that does not say when it ran': (lambda e: (e / SET / '1/7.3.11/status.jsonl').write_text(''.join(
+        json.dumps({k: v for k, v in json.loads(ln).items() if k != 'ended'}) + '\n' for ln in (e / SET / '1/7.3.11/status.jsonl').read_text().splitlines())),
         ('failed', 'do not say when they ran')),
     'two sets that are not void': (again(SET), ('failed', '2 sets that are not void')),
     'two comparisons that are not void': (again('comparison'), ('failed', '2 sets that are not void')),
@@ -463,16 +463,16 @@ CASES = {
         verdict='error', driver_rc=1, checks=None, error="TimeoutError('timed out')"))), None, "cohort: no account: TimeoutError('timed out')"),
     'a zl4 that crashed in a void set': (all_of(again(SET), relog(SET, **BUSY), lambda e: rows_of(e, 'udp_accounting', pwt.first(
         verdict='error', driver_rc=1, checks=None, error='proxy exited -11 before ready'))), ('failed', 'proxy exited -11')),
-    'a void set without rows': (all_of(again(SET), relog(SET, **BUSY), lambda e: shutil.rmtree(e / SET / '1/6.12.115')), None, 'it kept no rows'),
+    'a void set without rows': (all_of(again(SET), relog(SET, **BUSY), lambda e: shutil.rmtree(e / SET / '1/7.3.11')), None, 'it kept no rows'),
     'a wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4')), ('failed', 'W2-o1-zl4.0: quiet-udp: 1 foreign')),
     'the cell version\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('zl4-cell')), None, 'W2-o1-zl4-cell.0: quiet-udp: 1 foreign'),
     'NGINX\'s wrong recipient in a void comparison': (all_of(again('comparison'), relog('comparison', **BUSY), foreign('nginx')), None, 'W2-o1-nginx.0: quiet-udp: 1 foreign'),
-    'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/6.12.115/product/1/6.12.115/stop_deadline'),
-                                     pwt.drop_status(e / 'arm64/6.12.115/product/1/6.12.115', 'stop_deadline')), ('missing', 'stop_deadline')),
-    'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/6.18.60/6.18.60/together'),
-                                              pwt.drop_status(e / 'x86/6.18.60/6.18.60', 'together')), ('missing', 'together')),
-    'one digest changed': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
+    'one suite removed': (lambda e: (shutil.rmtree(e / 'arm64/7.3.11/product/1/7.3.11/stop_deadline'),
+                                     pwt.drop_status(e / 'arm64/7.3.11/product/1/7.3.11', 'stop_deadline')), ('missing', 'stop_deadline')),
+    'one suite removed on x86_64': (lambda e: (shutil.rmtree(e / 'x86/7.3.11/7.3.11/together'),
+                                              pwt.drop_status(e / 'x86/7.3.11/7.3.11', 'together')), ('missing', 'together')),
+    'one digest changed': (lambda e: write(e / 'arm64/7.3.11/product/1/7.3.11/identity.json', json.loads(
+        (e / 'arm64/7.3.11/product/1/7.3.11/identity.json').read_text()) | dict(sha256='cd' * 32)), ('failed', "the lane's sha256 is " + 'cd' * 32)),
     'another binary kept': (lambda e: flip(e / 'bin/aarch64/zl4'), ('failed', "the lane's sha256 is")),
     'quiet services late more than once in a thousand': (lambda e: rows_of(e, 'udp_isolation', pwt.first(**quiet_row(**{'udp.relief': [200, 193, 200, 1, 60]}))),
                                                         ('failed', 'udp: 7 of 6000 took longer')),
@@ -488,19 +488,19 @@ CASES = {
                                        ('failed', 'together: error')),
     'a control not caught': (lambda e: rows_of(e, 'negative_together', pwt.first(verdict='fail', driver_rc=1, checks={'not_a_pass': False}, failed=['x'])),
                              ('failed', 'port_left: fail')),
-    'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/6.18.68'), ('missing', 'no evidence of this environment')),
-    'a lane of two boots': (lambda e: write(e / 'arm64/6.18.68/product/1/6.18.68/identity.json', json.loads(
-        (e / 'arm64/6.18.68/product/1/6.18.68/identity.json').read_text()) | dict(boot_id='x')), ('failed', 'ran with boot_id')),
+    'an environment missing': (lambda e: shutil.rmtree(e / 'arm64/7.3.11'), ('missing', 'no evidence of this environment')),
+    'a lane of two boots': (lambda e: write(e / 'arm64/7.3.11/product/1/7.3.11/identity.json', json.loads(
+        (e / 'arm64/7.3.11/product/1/7.3.11/identity.json').read_text()) | dict(boot_id='x')), ('failed', 'ran with boot_id')),
     'a run of another commit': (lambda e: write(e / 'ci/run.json', dict(headSha='f' * 40, conclusion='success')), ('failed', 'the run is of ' + 'f' * 40)),
-    'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 6.12.115: ')),
-    'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
+    'a unit test that failed': (edit_log('direct-lane.log', ('...OK', '...FAIL (TestUnexpectedResult)')), ('failed', 'failed on 7.3.11: ')),
+    'a unit test skipped': (edit_log('direct-lane.log', ('...OK', '...SKIP')), ('failed', 'skips on 7.3.11 but is neither build-disabled nor allowed')),
     # #167's final review, 7: what is not in the job's own summaries.
     'a required test that leaked': (edit_log('worker-4.log', ('...OK', '...LEAK')), ('failed', 'worker-4: failed in worker-4.log: worker.test.a')),
-    'a skip that only the artifact allows': (excuse_a_skip, ('failed', 'skips on 6.12.115 but is neither build-disabled nor allowed')),
+    'a skip that only the artifact allows': (excuse_a_skip, ('failed', 'skips on 7.3.11 but is neither build-disabled nor allowed')),
     'a required test by another name': (edit_log('attempt-store.log', ('validation_store.test.7.', 'other.test.7.')), ('failed', 'ran 20 tests named')),
-    'a required log of another kernel': (edit_log('worker-8.log', ('6.12.115', '6.18.60')), ('failed', 'worker-8: wrong kernel')),
+    'a required log of another kernel': (edit_log('worker-8.log', ('7.3.11', '7.3.10')), ('failed', 'worker-8: wrong kernel')),
     'the debug logs in the place of the fast ones': (lambda e: shutil.copytree(
-        e / 'ci/correctness-6.12.115-debug-1', e / 'ci/correctness-6.12.115-fast-1', dirs_exist_ok=True), ('failed', "built ['debug'], not fast")),
+        e / 'ci/correctness-7.3.11-debug-1', e / 'ci/correctness-7.3.11-fast-1', dirs_exist_ok=True), ('failed', "built ['debug'], not fast")),
     'a build summary that is not its suites\'': (edit_log('all-suites.log', (' skipped)', '9 skipped)')), ('failed', 'the build summary is not the sum of its suites')),
     'a build step that failed': (edit_log('all-suites.log', ('35/35 steps', '34/35 steps')), ('failed', 'not one build whose every step succeeded')),
     # 6: a suite's rows without what they are there to show.

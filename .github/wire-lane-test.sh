@@ -42,7 +42,13 @@ REAL_SHA256SUM=$(command -v sha256sum)
 export REAL_SHA256SUM
 rev=0123456789abcdef0123456789abcdef01234567
 printf '\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02\x00\xb7\x00fixture' > candidate
-sed 's/^target	.*/target	aarch64	 -Dtarget=aarch64-linux.5.10...7.2-musl/' "$here/release-evidence.tsv" > manifest.tsv
+# Two synthetic lanes, one of them sound, in the manifest and in a copy of the
+# gate and what it reads; a release's own is one (release-gate-test.sh, own-lanes).
+sed -e 's/^target	.*/target	aarch64	 -Dtarget=aarch64-linux.5.10...7.2-musl/' \
+  -e '/^lane	/d' -e '/^target	/a lane	6.12.115\nlane	6.18.60' "$here/release-evidence.tsv" > manifest.tsv
+mkdir -p gate/workflows
+cp "$here"/{release-gate.py,wire_case.py,self-tests.sh} gate/
+sed 's/^\( *kernel: \)\[runner, .*\]$/\1[runner, 6.12.115, 6.18.60]/' "$here/workflows/test.yml" > gate/workflows/test.yml
 cat > bin/sudo <<'EOF'
 #!/bin/bash
 set -euo pipefail
@@ -84,7 +90,7 @@ wire() { # fault, wire-lane.sh's exit status on 6.12.115, then the gate's ::erro
     fi
   done
   if [ -z "$errors" ]; then gate_want=0; fi
-  python3 "$here/release-gate.py" manifest.tsv candidate "$rev" 1.0.0-beta.1 "$dir" > gate.log 2>&1 || gate=$?
+  python3 gate/release-gate.py manifest.tsv candidate "$rev" 1.0.0-beta.1 "$dir" > gate.log 2>&1 || gate=$?
   if [ "$gate" != "$gate_want" ] || [ "$(grep '^::error::' gate.log || true)" != "$errors" ]; then
     cat gate.log; echo "::error::$fault: the gate exited $gate, not $gate_want with exactly: $errors"; exit 1
   fi

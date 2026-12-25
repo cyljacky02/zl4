@@ -53,7 +53,7 @@ CONTRACT = 'docs/research/2026-12-25-issue193-contract-v2.md'
 VERSION_1 = 'docs/research/2026-12-22-issue193-contract.md'  # the host's load, and what else version 2 takes from it
 COMPARE = 'bench/compare'
 REPO = 'cyljacky02/zl4'
-X86_KERNELS, ARM_KERNELS = ('6.12.115', '6.18.60'), ('6.12.115', '6.18.68')
+X86_KERNELS, ARM_KERNELS = ('7.3.11',), ('7.3.11',)
 # What the lane's builds print after version and commit.
 TRIPLE = r' -Dtarget=aarch64-linux\S* -Dcpu=generic\+lse'
 
@@ -549,7 +549,7 @@ def main():
         print('\n'.join([f'x86_64 {", ".join(X86_KERNELS)} (ci/), arm64 {", ".join(ARM_KERNELS)} (arm64/<kernel>/product/):']
                         + [f'  {g}: {s}' for g, s in GROUPS.items()]
                         + [f'x86_64 runner, {", ".join(X86_KERNELS)}, debug and fast (ci/): unit suites',
-                           'arm64 6.18.68 (comparison/): the comparison']
+                           'arm64 7.3.11 (comparison/): the comparison']
                         + [f'not in this tree yet: {n}' for n in PRODUCT if n not in pw.SUITES]))
         return 0
     v, said = verdict(a.commit, a.evidence)

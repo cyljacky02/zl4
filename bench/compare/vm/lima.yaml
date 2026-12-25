@@ -1,13 +1,13 @@
-# Laboratory guest for the #167 architecture comparison.
-# Create: limactl create --name zl4-arch167 --tty=false vm/lima.yaml
+# Laboratory guest for the comparison: Debian 13, the platform of ADR-0027.
+# Create: compare.sh GUEST up
 # The image is pinned by digest; vm/provision.sh installs the pinned kernel.
 minimumLimaVersion: 2.0.0
 vmType: vz
 arch: aarch64
 images:
-- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20261016/ubuntu-26.04-server-cloudimg-arm64.img"
+- location: "https://cloud.debian.org/images/cloud/trixie/20261103-2651/debian-13-genericcloud-arm64-20261103-2651.qcow2"
   arch: "aarch64"
-  digest: "sha256:8eb876c2ccc4b6ff89e4a65d511815923b285e04503ba465809bf587f763da24"
+  digest: "sha512:5d3ecec46fd29605db4084388a1e2eb82fd19a80202898f962840ea73793261de721e505e3877c829ae86c37fdd2f6c205b0b3b1337a89d0d4b98d9081adc0c2"
 cpus: 4
 memory: 3GiB
 # The disk is sparse; its size is also the hard cap on what the guest can take

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise the packaging command, not just its gate. Synthetic transport
-# fixture only: relabel archived peers to stand in for both x86_64 lanes.
+# fixture only: relabel archived peers to stand in for two x86_64 lanes.
 # This neither executes the proxy nor produces a distributable archive.
 set -Eeuo pipefail
 # A command that fails outside an explicit check ends this test: name it, and
@@ -17,7 +17,10 @@ trap 'rm -rf "$work"' EXIT
 cd "$work"
 mkdir .github .github/workflows zig-out zig-out/bin evidence
 cp "$here"/{release-gate.py,release-evidence.tsv,wire_case.py,archive-release.sh,self-tests.sh} .github/
-cp "$here/workflows/test.yml" .github/workflows/
+# Two lanes, so that one can be missing or wrong beside a good one; a release's
+# own is one (release-gate-test.sh, own-lanes).
+sed 's/^\( *kernel: \)\[runner, .*\]$/\1[runner, 6.12.115, 6.18.60]/' "$here/workflows/test.yml" > .github/workflows/test.yml
+sed -i '/^lane	/d; /^target	/a lane	6.12.115\nlane	6.18.60' .github/release-evidence.tsv
 export VERSION=0.0.0-fixture NAME=fixture NOTES=notes
 touch LICENSE README.md zl4.conf.example notes
 git init -q

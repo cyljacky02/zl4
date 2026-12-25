@@ -17,7 +17,7 @@ import controls  # noqa: E402
 PLAN_FILE = HERE.parent / "plan.json"
 PLAN = json.loads(PLAN_FILE.read_text())
 MIN_PAIRS, MIN_RATIO = 4, 1.05
-KERNEL = "6.18.68"
+KERNEL = "7.3.11"
 
 
 def read(path):
@@ -223,7 +223,7 @@ def problems(rows, session, commit=None, sha256=None):
     if commit and not any(f"({commit})" in v for v in session.get("identities", {}).get("zl4", {}).get("version", [])):
         bad.append("the session's zl4 does not print the commit")
     env, seen = session.get("env", {}), collections.Counter()
-    if not str(env.get("kernel")).startswith(KERNEL + "-"):
+    if not str(env.get("kernel")).startswith((KERNEL + "-", KERNEL + "+")):
         bad.append(f"kernel {env.get('kernel')}, not {KERNEL}")
     for r in rows:
         i, e = r.get("identity") or {}, r.get("env") or {}

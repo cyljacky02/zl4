@@ -7,8 +7,10 @@
 # proxy. The live Process / Wire receipt is produced by .github/wire-lane.sh
 # (#192). The canary has a deliberately wrong expectation and must fail alone.
 #
-# The fixtures spell out the lanes and cases the gate requires, rather than
-# read them from where it does: dropping one from the policy fails here.
+# The fixtures spell out the cases the gate requires, rather than read them
+# from where it does: dropping one from the policy fails here. The kernel lanes
+# are synthetic as well, two of them, in a copy of test.yml: a release's own is
+# one (ADR-0027), and `own-lanes` below spells it out.
 set -euo pipefail
 export LC_ALL=C
 
@@ -135,7 +137,7 @@ refile() { # suite, case, outcome
 own_gate() {
   mkdir -p .github/workflows
   cp "$here/release-gate.py" "$here/wire_case.py" "$here/self-tests.sh" .github/
-  cp "$here/workflows/test.yml" .github/workflows/
+  sed 's/^\( *kernel: \)\[runner, .*\]$/\1[runner, 6.12.115, 6.18.60]/' "$here/workflows/test.yml" > .github/workflows/test.yml
 }
 
 report() { # name, problems
@@ -145,11 +147,12 @@ report() { # name, problems
 # name, expected exit, the ::error:: lines exactly (newline-separated; {lane}
 # is the first lane's directory), then a mutation script run in the case root.
 case_() {
-  local name=$1 want=$2 errors=$3 mutate=$4 root="$work/$1" got=0 problem='' gate="$here/release-gate.py"
+  local name=$1 want=$2 errors=$3 mutate=$4 root="$work/$1" got=0 problem=''
+  local gate="$root/.github/release-gate.py"
   mkdir -p "$root"
   good "$root"
+  (cd "$root" && own_gate)
   (cd "$root" && lane="$root/evidence/6.12.115" sha=$(sha256sum zl4 | cut -d' ' -f1) && eval "$mutate")
-  if [ -d "$root/.github" ]; then gate="$root/.github/release-gate.py"; fi
   python3 "$gate" "$root/manifest.tsv" "$root/zl4" "$rev" "$version" "$root/evidence" \
     > "$root/out.txt" 2>&1 || got=$?
   [ "$got" = "$want" ] || problem="exit $got, wanted $want"
@@ -447,7 +450,8 @@ captured() { # name, evidence, then the lines the output must hold exactly
   shift 2
   mkdir -p "$root"
   candidate "$root/zl4" b7 another-build
-  python3 "$here/release-gate.py" "$live/lab-6.12.115.tsv" "$root/zl4" "$live_rev" "$version" "$evidence" \
+  (cd "$root" && own_gate)
+  python3 "$root/.github/release-gate.py" "$live/lab-6.12.115.tsv" "$root/zl4" "$live_rev" "$version" "$evidence" \
     > "$root/out.txt" 2>&1 || got=$?
   [ "$got" = 1 ] || problem="exit $got, wanted 1"
   if [ "$(grep '^::error::' "$root/out.txt" | grep -v 'not the candidate' || true)" != "$(printf '%s\n' "$@" | sed '/^$/d')" ]; then
@@ -468,6 +472,14 @@ captured captured-defective-binary "$live/neg-mutant" "$one_lane" \
   '::error::6.12.115 udp/exact-recipient attempt 1: FAIL altered-payload, expected PASS'
 grep -q "binary-sha256 $live_sha" "$live/evidence/6.12.115/udp.exact-recipient.1.log" \
   || { echo "FAIL captured-live-receipt: the receipt does not name $live_sha"; echo captured-identity >> "$failed"; }
+
+# What a release does require, spelled out: the one kernel of ADR-0027, in the
+# workflow that boots it and in the manifest alike.
+lanes=$(sed -n 's/^lane	//p' "$here/release-evidence.tsv" | paste -sd ' ')
+matrix=$(sed -n 's/^ *kernel: \[runner, \(.*\)\]$/\1/p' "$here/workflows/test.yml")
+problem=
+[ "$lanes" = 7.3.11 ] && [ "$matrix" = 7.3.11 ] || problem="the manifest has '$lanes', test.yml '$matrix', wanted 7.3.11 alone"
+report own-lanes "$problem" /dev/null
 
 if [ "${RELEASE_GATE_TEST_CANARY-}" = 1 ]; then
   case_ canary 0 '' 'rm "$lane/udp.exact-recipient.1.log"; seal "$lane"'

@@ -20,7 +20,9 @@ both arm64 kernels, two x86_64 CI runs, and the comparison below twice over.
 The first of those CI runs was red: three faults of the checks and five
 packets lost by the guest itself, none of zl4's. The burst row was changed
 from 1 Gbit/s to 100 Mbit/s for it, which lets less of a burst drain while it
-comes. The bounds below were chosen with all this in sight. That is why
+comes. Then, on 7.3.11, every correctness suite once before and once
+after the limit on a TCP receive (ADR-0004), which that kernel made necessary,
+and that limit's own measurements. The bounds below were chosen with all this in sight. That is why
 nothing of it counts.
 
 ## What changed from version 1
@@ -39,6 +41,7 @@ nothing of it counts.
 | Admission of new work and of parked receives within 1 s of the relief, as `cell_sustain` had it | quiet services from the relief on, `udp_isolation`; each busy flow exchanges within 2 s of it; an overloaded listener in `together` within 5 s, as before; parked receives by `credit`, whose bounds are unchanged | `cell_sustain` is gone |
 | A successor serves within 1 s, but the driver waited 6 | the driver asks for 1 s | it said more than it asked |
 | `timed` and `adapter` sets | gone; two arm64 sets a kernel become one | their rows are gone |
+| Two kernels, the floor 6.12 and the recommended 6.18 | one, 7.3.11, and on arm64 on Debian 13 | the owner's decision of 2026-12-26: one platform (ADR-0027). zl4 no longer starts on 6.12 |
 
 **What the verdict trusts.** Each set is made by one script, in an empty
 directory, with one binary whose digest it records; the rows are read again,
@@ -66,9 +69,9 @@ version, kernel, boot or architecture than its lane's is no evidence.
 
 | Environment | Kernel | What it is for |
 | --- | --- | --- |
-| x86_64, CI guest | 6.12.115 (Kernel floor) and 6.18.60 (Recommended kernel) | every correctness suite, and the unit suites in Debug and ReleaseFast. **No deadline is claimed here.** |
-| arm64, laboratory guest | 6.12.115 and 6.18.68 | the same correctness suites, not the unit suites, and **every claim about time** |
-| arm64, comparison guest | 6.18.68 | the comparison below, nothing else |
+| x86_64, CI guest | 7.3.11 as kernel.org released it | every correctness suite, and the unit suites in Debug and ReleaseFast. **No deadline is claimed here.** |
+| arm64, laboratory guest | Debian 13 with Debian's 7.3.11 | the same correctness suites, not the unit suites, and **every claim about time** |
+| arm64, comparison guest | Debian 13 with Debian's 7.3.11 | the comparison below, nothing else |
 
 All of them are required. None stands in for another.
 
@@ -77,7 +80,7 @@ All of them are required. None stands in for another.
 | | Bound | Decided by |
 | --- | --- | --- |
 | What is protected | established TCP relays and UDP flows, and new work, of every listener that is not itself overloaded; established flows of a listener that is flooded with new ones; health checks; an incumbent beside a refused start | |
-| On time | at least **99.9 %** of the protected exchanges within **50 ms**, UDP and TCP apart, over the rows of `udp_isolation` on one arm64 kernel together, at least 5,000 of each; and each single one within 250 ms | `udp_isolation`, `udp_port_limit`, `together` |
+| On time | at least **99.9 %** of the protected exchanges within **50 ms**, UDP and TCP apart, over the rows of `udp_isolation` on arm64 together, at least 5,000 of each; and each single one within 250 ms | `udp_isolation`, `udp_port_limit`, `together` |
 | Recovery | on time again within **1 s** of the relief; nothing held or pending after **10 s**; a UDP send holds no relay buffer **while** the path is still blocked | `udp_isolation`, `together` |
 | UDP loss | whole datagrams, each one zl4 sees counted once under a reason. A burst of 128 datagrams of 1,200 B on each of two listeners behind 100 Mbit/s loses **none**. Under lasting overload at least **90 %** of what the link carries arrives. **TCP bytes: none lost, ever** | `udp_isolation`, every accounting row |
 | UDP delivery | no misdelivery caused by zl4's own mapping, sockets, completions or lifecycles. A reply that comes while its source port rests reaches nobody. One that comes later than that is outside the guarantee | `udp_reply_identity`, `udp_port_reuse`, `udp_early_datagram`, `udp_isolation` |
@@ -140,7 +143,7 @@ the verdict: what must hold of them is in the bounds above.
    that is not void for the host's load;
 2. every suite and row required there is present once, carries the checks
    listed for it, and passes when judged again from the raw row;
-3. the bound on 99.9 % within 50 ms holds on each arm64 kernel;
+3. the bound on 99.9 % within 50 ms holds on arm64;
 4. every planted fault was caught, for its own reason;
 5. the comparison is valid;
 6. no void set shows a failure that is not about time;
@@ -163,6 +166,9 @@ deployment.
   several services share.
 - That a burst above the send buffer survives. A host whose
   `net.core.wmem_max` is below 524,288 gives less than zl4 asks for.
+- Any kernel but 7.3.11, and any distribution but Debian 13.
+- That bulk TCP streams leave a quiet flow of the same worker unharmed: they
+  share its CPU. ADR-0004 has what was measured.
 - That a late reply is told from a new flow's once its port has rested.
 - That the defaults of `idle_timeout` and `udp_reuse_after` fit every UDP
   workload.
