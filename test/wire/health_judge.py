@@ -107,8 +107,9 @@ def stale_problems(samples, bound, receipts=None, near=60, tol=60):
     and there must be one within `near` ms on each side of it, so a bound
     that is a little off is seen. `receipts`: when the backend itself
     accepted each check; the age must be the time since the latest (one
-    accepted during or just after the scrape may be in it or not), within
-    `tol` ms, so the age the bound is applied to is the backend's too."""
+    accepted during or just before or after the scrape may be in it or not:
+    zl4 has yet to read its answer), within `tol` ms, so the age the bound is
+    applied to is the backend's too."""
     out = []
     wrong = [(a, s) for _, _, a, s in samples if s != int(a > bound)]
     if wrong:
@@ -121,8 +122,9 @@ def stale_problems(samples, bound, receipts=None, near=60, tol=60):
         off = []
         for t0, t1, a, _ in samples:
             before = [r for r in receipts if r <= t0]
-            maybe = [r for r in receipts if t0 < r <= t1 + .02]
-            if not any(abs(a - (t0 - r) * 1000) <= tol for r in before[-1:] + maybe):
+            settled = [r for r in before if r <= t0 - .02]
+            maybe = [r for r in receipts if t0 - .02 < r <= t1 + .02]
+            if not any(abs(a - (t0 - r) * 1000) <= tol for r in settled[-1:] + maybe):
                 off.append((a, round((t0 - before[-1]) * 1000) if before else None))
         if off:
             out.append(f'{len(off)} samples disagree with the backend\'s last receipt, (age, since receipt): {off[:4]}')
@@ -297,6 +299,10 @@ def selftest():
     expect('stale at the bound', stale_problems(good, 600, receipts), True)
     expect('stale at the bound, a receipt during the scrape',
            stale_problems([(9.749, 9.752, 1, 0)] + good, 600, receipts), True)
+    expect('stale at the bound, a receipt just before the scrape',
+           stale_problems([(9.7501, 9.7512, 750, 1)] + good, 600, receipts), True)
+    expect('stale: an answer not read 25 ms after its receipt',
+           stale_problems([(9.775, 9.777, 775, 1)] + good, 600, receipts), False)
     for name, samples, seen in (
             ('a longer bound', [(t0, t1, a, int(a > 700)) for t0, t1, a, _ in good], receipts),
             ('a shorter bound', [(t0, t1, a, int(a > 560)) for t0, t1, a, _ in good], receipts),

@@ -14,9 +14,14 @@ every required piece of evidence as present, missing or failed, and prints
 
 **What had been seen when this was written:** every counted row of the two
 candidates above, and uncounted runs of the simplified build: the rewritten
-suites, 10 to 30 times each, and exploratory measurements of send buffers,
-bursts, floods of new flows and congested egress. The bounds below were
-chosen with those in sight. That is why nothing of them counts.
+suites, 10 to 30 times each, exploratory measurements of send buffers,
+bursts, floods of new flows and congested egress, every correctness suite on
+both arm64 kernels, two x86_64 CI runs, and the comparison below twice over.
+The first of those CI runs was red: three faults of the checks and five
+packets lost by the guest itself, none of zl4's. The burst row was changed
+from 1 Gbit/s to 100 Mbit/s for it, which lets less of a burst drain while it
+comes. The bounds below were chosen with all this in sight. That is why
+nothing of it counts.
 
 ## What changed from version 1
 
