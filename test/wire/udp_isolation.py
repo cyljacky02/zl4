@@ -26,7 +26,7 @@ to C (replies), to S (requests) or both. The link to Q is never shaped.
   stuck_tcp       `replies`, beside TCP relays whose clients do not read before
                   the relief
   burst           none of the above: an ordinary burst is not lost. Bursts of 256
-                  replies of 1,200 bytes over 1 Gbit/s, 128 to each of two
+                  replies of 1,200 bytes over 100 Mbit/s, 128 to each of two
                   listeners and all at once, whose `sndbuf` has room for 184;
                   then the same through two listeners with `sndbuf 1`
 
@@ -687,7 +687,7 @@ def burst(lab, row, a, uid, gid, shm):
                 m, home[f] = back.recvfrom(65536)
                 require(m == datagram(UP[0], k, f, 0, OWN), 'every flow opens')
             back.setsockopt(socket.SOL_UDP, 103, 1200)      # UDP_SEGMENT: a flow's part leaves in one call
-        lab.sh('H', f'tc qdisc add dev down0 root tbf rate 1gbit burst 15400 limit {64 << 20}')
+        lab.sh('H', f'tc qdisc add dev down0 root tbf rate 100mbit burst 15400 limit {64 << 20}')     # 25 ms a burst: no sender is slower
         lab.enter('H')
         full = [0]
         for first, bursts in ((0, BURSTS), (2, TINY_BURSTS)):
@@ -698,7 +698,7 @@ def burst(lab, row, a, uid, gid, shm):
                     k = f // n
                     backs[k].sendto(b''.join(datagram(DOWN[1], k, f, b * per + i, 1200) for i in range(per)), home[f])
                 arrived.append(read(size, .05))
-                time.sleep(max(0, began + .02 - now()))
+                time.sleep(max(0, began + .04 - now()))
             read(size, .3)
             m = scrape()
             full.append(total(m, 'udp_failed', direction='down', reason='send_buffer_full'))

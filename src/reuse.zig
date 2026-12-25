@@ -938,7 +938,7 @@ test "a listener's limit counts its ports over all workers from the claim to the
     try testing.expectEqual(Ports.Turn.idle, b.turn(now + 200_000));
     // A flow that was silent for the distance leaves port and credit at once.
     try testing.expect(b.claim(0));
-    try testing.expect(!b.keep(try lab.flow(), 0, now - 60_100, now));
+    try testing.expect(!b.keep(try lab.flow(), 0, now, now + 60_100));
     try testing.expectEqual(@as(u32, 1), used.load(.monotonic));
     // The run ends: what rests is closed, and nothing is owed.
     a.deinit();

@@ -845,7 +845,7 @@ def preflight(a):
                  python=sys.version.split()[0], tools=tools, limits=output(['bash', '-c', 'ulimit -a; ulimit -Hn'])[1],
                  sysctl={k: output(['sysctl', '-n', k])[1] for k in (
                      'net.ipv4.ip_local_port_range', 'net.core.rmem_default', 'net.core.wmem_default', 'net.core.wmem_max',
-                     'net.core.default_qdisc', 'kernel.yama.ptrace_scope', 'kernel.io_uring_disabled', 'net.mptcp.enabled')},
+                     'net.core.default_qdisc', 'net.core.netdev_max_backlog', 'kernel.yama.ptrace_scope', 'kernel.io_uring_disabled', 'net.mptcp.enabled')},
                  memory=Path('/proc/meminfo').read_text().splitlines()[0],
                  lab=lab(a), problems=bad)
     return ident, bad

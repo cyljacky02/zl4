@@ -50,7 +50,11 @@ elif [[ ${1-} == --process-wire ]]; then
   mkdir "$RUNNER_TEMP/process-wire/$kernel"
   shared=("--rwdir=$RUNNER_TEMP/process-wire")
   guest_user=root
-  set -- bash .github/process-wire-guest.sh "$2" "$3" "$4" "$kernel" "$(uname -m)" \
+  # A runner's shared CPUs can leave a veth's receive queue unread for longer
+  # than the default 1,000 packets last. That loss is the path's, not zl4's,
+  # and a row that sees it has no verdict.
+  set -- bash -c 'sysctl -q -w net.core.netdev_max_backlog=10000 && exec bash .github/process-wire-guest.sh "$@"' \
+    process-wire-guest "$2" "$3" "$4" "$kernel" "$(uname -m)" \
     "$RUNNER_TEMP/process-wire" "$(id -u)" "$(id -g)"
 else
   for dir in "${ZIG_LOCAL_CACHE_DIR-}" "${ZIG_GLOBAL_CACHE_DIR-}"; do

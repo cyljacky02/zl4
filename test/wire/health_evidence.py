@@ -208,6 +208,12 @@ class Peer:
         if not got and port not in self.exclude:
             self.probes.append((accepted, port))
 
+    def catch_up(self):
+        """Everything that has reached this backend, read to its end."""
+        while now := select.select(self.sockets(), [], [], 0)[0]:
+            for s in now:
+                self.ready(s)
+
 
 peers = {k: Peer(k) for k in 'ABC'}
 udp_echo = None
@@ -537,6 +543,9 @@ def grab(k, held):
     if rc in (0, errno.EINPROGRESS):
         held.append(c)
         if peers[k].mode == 'responsive':
+            # The port may be one a check of zl4's has just left, that the
+            # backend has yet to read the end of: that one is zl4's still.
+            peers[k].catch_up()
             peers[k].exclude.add(c.getsockname()[1])
     else:
         c.close()
