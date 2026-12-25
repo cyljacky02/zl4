@@ -238,3 +238,27 @@ already supports.
   of an issue follows from this.
 - **Reopen when** a measured case needs one budget over several listeners, or
   services on one congested device need shares of it.
+
+## 2026-12-26: one platform, Debian 13 with the 7.3 kernel of trixie-backports
+
+- **Decision.** zl4 targets one operating system and one kernel line first:
+  Debian 13 (minimal) with Linux 7.3.y from trixie-backports, on physical
+  servers and on KVM virtual servers alike. Compatibility with other kernels
+  and distributions is no goal for now.
+- **Why.** The owner wants the most performance and features. NixOS was
+  recommended for pinning and faster updates; the owner does not weigh those,
+  and nothing showed it to be faster or more capable. eBPF and XDP matter:
+  mostly filtering in front of zl4, open to more where it has a tangible
+  benefit. Ease of installation does not count: hosts are installed with
+  bin456789/reinstall.
+- **Accepted risk.** Kernel security fixes reach backports late, and the owner
+  accepts that: hosts are behind a strict firewall and XDP filtering.
+- **What was known.** One run each on an arm64 virtual machine showed no clear
+  difference between 6.18.71 and 7.3.11 for zl4. The repeated comparison was
+  stopped by this decision. No physical NIC, x86_64 speed or provider's
+  native XDP was measured.
+- **Scope.** The deployment and qualification target. It replaces the floor
+  and the recommendation of ADR-0027, whose amendment is still to be written.
+  Past verdicts and Issue 77's decisions stand.
+- **Reopen when** 7.3 leaves backports, a fault of 7.3 hits zl4, or a
+  measurement on the owner's hardware contradicts it.
