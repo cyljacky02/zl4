@@ -95,7 +95,7 @@ pub const Plan = struct {
     /// resources requested and estimated. The same lines for `-t` and a start.
     pub fn report(self: Plan) void {
         const cfg = self.cfg;
-        sys.info("contention: every listener shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room", .{});
+        sys.info("contention: every listener shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room. Only max_source_ports keeps a flood of new clients at one UDP listener from leaving the others no source port", .{});
         for (cfg.listeners) |*l| reportListener(l);
         sys.info("resources requested: max_conns={d} workers={d} buffers={d} buffer_size={d} sq_entries={d}; max_conns is a limit, not an entitlement", .{
             cfg.max_conns, cfg.workers, cfg.buffers, cfg.buffer_size, cfg.sq_entries,
@@ -208,6 +208,13 @@ pub const Plan = struct {
             .nsec = @intCast((l.connect_timeout_ms % 1000) * 1_000_000),
         };
 
+        // One for all workers, and none at all unless a listener has a limit.
+        const limited = for (cfg.listeners) |*l| {
+            if (l.max_source_ports != null) break true;
+        } else false;
+        const port_limits = try gpa.alloc(reuse.PortLimit, if (limited) cfg.listeners.len else 0);
+        for (cfg.listeners[0..port_limits.len], port_limits) |*l, *p| p.* = .{ .max = l.max_source_ports };
+
         const stats = try gpa.alignedAlloc(metrics.Stats, .@"64", cfg.workers);
         for (stats) |*s| s.* = .{};
 
@@ -219,6 +226,7 @@ pub const Plan = struct {
             .connect_ts = connect_ts,
             .stop = stop,
             .stats = stats,
+            .port_limits = port_limits,
         };
     }
 };
@@ -293,8 +301,9 @@ pub const Acquired = struct {
 /// per CPU) in place. Refuses, logging every reason, when two endpoints would
 /// claim the same traffic, when there are more workers than a run starts, when
 /// `reuseport_steer` cannot hold whatever the kernel says, when `stop_timeout`
-/// leaves the drain no room (`boundsHold`), or when a listener asks for checks
-/// that cannot be funded (`checksFunded`).
+/// leaves the drain no room (`boundsHold`), when a listener asks for checks
+/// that cannot be funded (`checksFunded`), or when a `max_source_ports` leaves
+/// it no port or is not a UDP listener's (`portLimitsHold`).
 pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     if (cfg.workers == 0) cfg.workers = host.cpus;
     var refused = false;
@@ -315,6 +324,7 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
     if (!boundsHold(cfg)) refused = true;
     if (!checksFunded(cfg)) refused = true;
+    if (!portLimitsHold(cfg)) refused = true;
     if (refused) return error.PlanRefused;
     return .{ .cfg = cfg };
 }
@@ -336,6 +346,25 @@ fn boundsHold(cfg: *const config.Config) bool {
         sys.err("udp_reuse_after {d} ms is outside {d} ms to {d} ms: with none, or too little, a backend's late reply to a client that is gone reaches the client its source port went to; with more, a port is as good as used once", .{ ms, reuse.min_ms, reuse.max_ms });
         ok = false;
     };
+    return ok;
+}
+
+/// Whether each `max_source_ports` is a UDP listener's and lets it serve; logs
+/// why not.
+fn portLimitsHold(cfg: *const config.Config) bool {
+    var ok = true;
+    for (cfg.listeners) |*l| {
+        const max = l.max_source_ports orelse continue;
+        var lb: [128]u8 = undefined;
+        const who = (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb);
+        if (l.proto != .udp) {
+            sys.err("{s}: max_source_ports limits a UDP listener's source ports, which rest after each flow; a TCP listener has no such limit. Remove it", .{who});
+            ok = false;
+        } else if (max == 0) {
+            sys.err("{s}: max_source_ports 0 would refuse every flow, for each has a source port of its own. Give it at least 1, or remove it for no limit", .{who});
+            ok = false;
+        }
+    }
     return ok;
 }
 
@@ -730,6 +759,38 @@ test "acquired bounds follow descriptors and source ports, not the requested slo
     const blind = Acquired{ .workers_running = 1, .tcp_slots = 10, .udp_slots = 0, .buffers = 0, .nofile = 8, .descriptors_in_use = null, .source_ports = null };
     try testing.expectEqual(null, blind.bounds().descriptors_free);
     try testing.expectEqual(@as(u64, 4), blind.bounds().tcp_relays_at_most);
+}
+
+// `max_source_ports` (#167).
+
+test "max_source_ports must leave a UDP listener a port, and means nothing on a TCP one" {
+    for ([_][]const u8{
+        "listen udp :53 { max_source_ports 0 server 10.0.0.1:1 }",
+        "listen tcp :80 { max_source_ports 10 server 10.0.0.1:1 }",
+        "listen udp :53 { server 10.0.0.1:1 }\nlisten tcp :80 { max_source_ports 0 server 10.0.0.1:1 }",
+    }) |text| expectRefused(text) catch |e| {
+        std.debug.print("not refused:\n{s}\n", .{text});
+        return e;
+    };
+}
+
+test "one limit of source ports is shared by all workers, and a run without any has nothing to count" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    var none = try compileText("listen udp :53 { server 10.0.0.1:1 }", four_cpus);
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 0), (try (Plan{ .cfg = &none }).share(arena.allocator(), &stop)).port_limits.len);
+    var cfg = try compileText("workers 4\nlisten tcp :80 { server 10.0.0.1:1 }\nlisten udp :53 { max_source_ports 1 server 10.0.0.1:1 }\nlisten udp :54 { server 10.0.0.1:1 }", four_cpus);
+    defer cfg.deinit();
+    // It needs no worker in particular: a partial start keeps the same total.
+    try testing.expectEqual(Membership.partial_permitted, membership(&cfg, false));
+    const shared = try (Plan{ .cfg = &cfg }).share(arena.allocator(), &stop);
+    try testing.expectEqual(@as(usize, 3), shared.port_limits.len);
+    for (shared.port_limits, [_]?u32{ null, 1, null }) |*p, max| try testing.expectEqual(max, p.max);
+    // Each on cache lines of its own.
+    try testing.expect(@intFromPtr(&shared.port_limits[1].used) % std.atomic.cache_line == 0);
+    try testing.expect(@sizeOf(reuse.PortLimit) % std.atomic.cache_line == 0);
 }
 
 // Control minimum (#171), through `config.parse`, `compile` and the

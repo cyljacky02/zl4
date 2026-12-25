@@ -11,6 +11,7 @@ const build_options = @import("build_options");
 const upstream = @import("upstream.zig");
 const config = @import("config.zig");
 const control = @import("control.zig");
+const reuse = @import("reuse.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
 /// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
@@ -64,6 +65,9 @@ pub const UdpRefusal = enum {
     /// many resting ones as it may, or the run waits because an earlier one's
     /// uses are unknown (#187).
     reuse_distance,
+    /// The listener has as many source ports as its `max_source_ports` allows,
+    /// over all workers: in use, retiring and resting together.
+    source_port_limit,
 };
 
 pub const UdpRefusals = struct {
@@ -104,6 +108,7 @@ pub const UdpMoveRefusal = enum {
     source,
     connect,
     reuse_distance,
+    source_port_limit,
     /// Every buffer was held in userspace: the replacement's return receive
     /// would park instead of being armed.
     buffers,
@@ -464,11 +469,11 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 91 words (53 scalar counter/gauge fields, the histogram's 18 counter
-    // words, 9 flow and 11 move refusal reasons) plus the two directional
+    // 93 words (53 scalar counter/gauge fields, the histogram's 18 counter
+    // words, 10 flow and 12 move refusal reasons) plus the two directional
     // ledgers. Keep both
     // builds on whole cache lines; the size tests below guard the count.
-    _pad: [(64 - ((91 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    _pad: [(64 - ((93 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
         return &self.udp_work[@backingInt(direction)];
@@ -514,12 +519,14 @@ pub const Registry = struct {
     groups: []const upstream.Group = &.{},
     /// The funded check slots (#171), one pool per listener and family.
     control: []const control.Pool = &.{},
+    /// Per listener as `groups`, or empty when none has `max_source_ports`.
+    port_limits: []const reuse.PortLimit = &.{},
 
     /// Reserve 32 KiB for aggregate series and TYPE lines, then size all
     /// configuration-dependent families independently. A worker sample is
     /// at most 60 bytes (four-digit id and signed 64-bit value).
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.control.len * CONTROL_BYTES_PER_POOL;
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.control.len * CONTROL_BYTES_PER_POOL + self.port_limits.len * PORT_LIMIT_BYTES;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
             if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
@@ -536,6 +543,8 @@ const HEALTH_BYTES_PER_SERVER = 2048;
 const HEALTH_BYTES_PER_LISTENER = 1024;
 /// Eleven series of at most ~150 bytes each (a 62-byte listener label).
 const CONTROL_BYTES_PER_POOL = 2048;
+/// Two gauges of under 128 bytes each (a 62-byte listener label).
+const PORT_LIMIT_BYTES = 256;
 /// The routing policy's nine series and three TYPE lines (#180), fixed.
 const POLICY_BYTES = 1024;
 
@@ -688,6 +697,21 @@ fn emitMoveRefusals(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     return true;
 }
 
+/// The source ports that each listener with `max_source_ports` has, over all
+/// workers, and its limit: for the endpoint and the shutdown record alike.
+/// Absent when no listener has one.
+fn emitPortLimits(reg: *const Registry, out: *ZcSendSizeOutput) bool {
+    if (reg.port_limits.len == 0) return true;
+    inline for (.{ "zl4_udp_source_ports", "zl4_udp_source_ports_max" }, 0..) |name, i| {
+        if (!out.line("# TYPE {s} gauge", .{name})) return false;
+        for (reg.port_limits, reg.groups) |*p, *g| {
+            const max = p.max orelse continue;
+            if (!out.line("{s}{{listener=\"{s}\"}} {d}", .{ name, g.label(), if (i == 0) p.used.load(.monotonic) else max })) return false;
+        }
+    }
+    return true;
+}
+
 /// The live endpoint and shutdown record must expose exactly the same ledger.
 fn emitUdpWork(reg: *const Registry, out: *ZcSendSizeOutput) bool {
     inline for (@typeInfo(UdpWork).@"struct".field_names) |name| {
@@ -741,6 +765,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var udp_out = ZcSendSizeOutput{ .buffer = .{ .buf = buf[n..] } };
     if (!emitUdpWork(reg, &udp_out)) return buf[0..n];
     if (!emitMoveRefusals(reg, &udp_out)) return buf[0..n];
+    if (!emitPortLimits(reg, &udp_out)) return buf[0..n];
     n += udp_out.buffer.n;
     n += (std.mem.print(buf[n..], "# TYPE zl4_udp_flows_refused counter\n", .{}) catch return buf[0..n]).len;
     inline for (comptime std.enums.values(UdpRefusal)) |reason| {
@@ -1013,7 +1038,7 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
     }
     logZcSendSizeHistogramTo(reg, fd);
     var udp_out = ZcSendSizeOutput{ .log = fd };
-    _ = emitUdpWork(reg, &udp_out) and emitMoveRefusals(reg, &udp_out);
+    _ = emitUdpWork(reg, &udp_out) and emitMoveRefusals(reg, &udp_out) and emitPortLimits(reg, &udp_out);
     sys.infoTo(fd, "# TYPE zl4_udp_flows_refused counter", .{});
     inline for (comptime std.enums.values(UdpRefusal)) |reason| {
         sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
@@ -1998,7 +2023,8 @@ test "UDP flow refusals render one bounded series per reason" {
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "zl4_udp_flows_refused{")) lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 9), lines);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"source_port_limit\"} 0\n") != null);
+    try std.testing.expectEqual(@as(usize, 10), lines);
 }
 
 test "UDP move refusals render one bounded series per reason" {
@@ -2018,7 +2044,7 @@ test "UDP move refusals render one bounded series per reason" {
     while (it.next()) |line| {
         if (std.mem.startsWith(u8, line, "zl4_udp_moves_refused{")) lines += 1;
     }
-    try std.testing.expectEqual(@as(usize, 11), lines);
+    try std.testing.expectEqual(@as(usize, 12), lines);
 }
 
 // A flow can use only its own worker's slots, so the sum hides a full worker.
@@ -2032,6 +2058,26 @@ test "session slots render as retiring and allocatable, and the fewest on any on
     const out = render(&reg, &buf);
     for ([_][]const u8{ "zl4_udp_sessions_retiring 1\n", "zl4_udp_sessions_allocatable 7\n", "zl4_udp_sessions_allocatable_min 2\n" }) |want|
         try std.testing.expect(std.mem.find(u8, out, want) != null);
+}
+
+test "source ports in use and their limit render for the listeners that have one" {
+    var workers = [_]Stats{.{}};
+    var groups: [2]upstream.Group = undefined;
+    for (&groups, [_][]const u8{ "udp/127.0.0.1:53", "udp/127.0.0.1:54" }) |*g, name| {
+        g.* = .{ .servers = &.{}, .state = &.{}, .balance = .round_robin };
+        @memcpy(g.label_buf[0..name.len], name);
+        g.label_len = @intCast(name.len);
+    }
+    var limits = [_]reuse.PortLimit{ .{ .max = 50 }, .{} };
+    limits[0].used.store(7, .monotonic);
+    var buf: [32 * 1024]u8 = undefined;
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .groups = &groups, .port_limits = &limits };
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_udp_source_ports gauge\nzl4_udp_source_ports{listener=\"udp/127.0.0.1:53\"} 7\n# TYPE") != null);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_udp_source_ports_max gauge\nzl4_udp_source_ports_max{listener=\"udp/127.0.0.1:53\"} 50\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "127.0.0.1:54") == null);
+    const none = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .groups = &groups };
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_udp_source_ports") == null);
 }
 
 test "check slots render per listener and family, and only where a listener funds them" {

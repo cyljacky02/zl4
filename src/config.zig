@@ -58,6 +58,9 @@ pub const Listener = struct {
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
+    /// UDP only: source ports the listener may use or keep, over all workers
+    /// (`reuse.PortLimit`); null for no limit.
+    max_source_ports: ?u32 = null,
 
     balance: Balance = .p2c,
     proxy_protocol: ProxyProtocol = .none,
@@ -583,6 +586,8 @@ fn parseListenerBlock(
             l.idle_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "recv_high")) {
             l.recv_high = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
+            l.max_source_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {
@@ -709,6 +714,14 @@ test "health_min_checks belongs to its listener, and turns no check on" {
         try std.testing.expectEqual(on, l.health.enabled);
     }
     try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { health_min_checks 4294967296 server 10.0.0.1:1 }"));
+}
+
+test "max_source_ports is its listener's, and there is no limit unless it is set" {
+    var cfg = try parse(std.testing.allocator, "listen udp :53 { max_source_ports 4k server 10.0.0.1:1 }\nlisten udp :54 { server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(?u32, 4096), cfg.listeners[0].max_source_ports);
+    try std.testing.expectEqual(@as(?u32, null), cfg.listeners[1].max_source_ports);
+    try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { max_source_ports 4294967296 server 10.0.0.1:1 }"));
 }
 
 test "scalar parsers" {

@@ -481,8 +481,9 @@ fn refuse(w: *Worker, moving: bool, why: metrics.UdpMoveRefusal) Refusal {
 }
 
 /// Why no socket could be had, as a refusal's reason.
-fn noSocket(e: sys.FlowSocketError) metrics.UdpMoveRefusal {
+fn noSocket(e: (sys.FlowSocketError || reuse.Ports.AtLimit)) metrics.UdpMoveRefusal {
     return switch (e) {
+        error.PortLimit => .source_port_limit,
         error.DescriptorsUnavailable => .descriptors,
         error.MemoryUnavailable => .memory,
         error.Sys => .socket,
@@ -516,6 +517,16 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // wait for a rest to end, the kernel is not asked.
     freePorts(w, 2);
     if (w.ports.waits(w.now) or w.ports.full()) return refuse(w, moving, .reuse_distance);
+    // The credit of the listener's `max_source_ports` before anything is taken
+    // for the binding, a replacement's too: it needs a port of its own while
+    // the old one's is in use and rests. At the limit a flood's datagram ends
+    // here. A port that has rested on another worker is still counted until
+    // that worker frees it, at the latest by its next tick (`tick`), or one of
+    // the next if more than PORTS_PER_TICK are due there: so long can this
+    // refuse a flow for which there is room.
+    if (!w.ports.claim(lid)) return refuse(w, moving, .source_port_limit);
+    var claimed = true; // until `settle` takes it over with the socket
+    errdefer if (claimed) w.ports.unclaim(lid);
     if (moving) {
         // What a replacement needs from the ring, checked before a socket or
         // a source port is taken for it: room for one new receive, at most
@@ -615,7 +626,8 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // an earlier run used too recently. Then `fd` is another socket, or none
     // (-1).
     // The search this took is rested for like the kernel's own.
-    const port = w.ports.settle(&fd, server.addr, opts) catch |e| {
+    claimed = false;
+    const port = w.ports.settle(&fd, lid, server.addr, opts) catch |e| {
         searches.asked(charged_from, sys.nowNs(), true); // the ports were there
         return refuse(w, moving, noSocket(e));
     };
@@ -632,7 +644,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     if (port == null) return refuse(w, moving, .reuse_distance);
     // From here the port is marked in use, and `fd` can have been reached.
     errdefer {
-        w.ports.unused(fd);
+        w.ports.unused(fd, lid);
         fd = -1;
     }
     // A replacement goes only to a backend that is up. The view fails open
@@ -1039,7 +1051,7 @@ const Relay = struct {
         self.* = .{
             .stall = false,
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.testing.allocator) },
-            .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms },
+            .lc = .{ .proto = .udp, .addr = local, .idle_timeout_ms = idle_timeout_ms, .max_source_ports = 100 },
             .servers = .{ .{ .addr = try sys.localAddr(backend) }, .{ .addr = try sys.localAddr(backend2) } },
             .states = .{ .{}, .{} },
             .group = undefined,
@@ -1091,6 +1103,7 @@ const Relay = struct {
         try self.w.sess_wheel.init(64, self.cfg.tick_ms, sys.nowMs());
         self.w.buckets = &self.buckets;
         self.w.bucket_mask = self.buckets.len - 1;
+        try self.w.ports.init(&self.shared.ports, self.shared.port_limits);
         self.w.rng = pool.Rng.init(1);
         self.w.now = sys.nowMs();
     }
@@ -1179,6 +1192,10 @@ const Relay = struct {
         const r = try std.heap.page_allocator.create(Relay);
         try r.init(idle_timeout_ms, ring_flags);
         try scenario(r);
+        // Whatever was opened, moved, refused, rolled back or ended: each
+        // port in use, retiring or resting is counted once, and no other
+        // (#167).
+        try std.testing.expectEqual(r.w.sessions.live + r.w.ports.count(), r.shared.port_limits[0].used.load(.monotonic));
     }
 
     /// Queue a `ms` timer behind what the worker queued. The kernel reads
@@ -2454,7 +2471,7 @@ fn secondTryWithoutDescriptor(r: *Relay) !void {
     // Every port in use by a run that is gone.
     for (&table.ports[0]) |*p| p.store(std.math.maxInt(u64), .monotonic);
     r.shared.ports = .{ .after_ms = 60_000, .table = table };
-    try r.w.ports.init(&r.shared.ports);
+    try r.w.ports.init(&r.shared.ports, r.shared.port_limits);
     var limit: linux.rlimit = undefined;
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
     const tight: linux.rlimit = .{ .cur = @intCast(try lowestFreeFd() + 1), .max = limit.max };
@@ -2466,6 +2483,62 @@ fn secondTryWithoutDescriptor(r: *Relay) !void {
     try std.testing.expectEqual(@as(u64, 0), r.stats.udp_flows_refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 1), r.stats.udp_flows_refused.get(.descriptors));
     try std.testing.expectEqual(@as(u32, 0), r.w.sessions.live);
+}
+
+// #167. Whatever stands in the way of a flow once its port is claimed, the claim
+// is given back, once: `runScenario` counts. What other scenarios refuse for,
+// they refuse with a claim as well.
+test "a flow refused after its claim on a source port gives it back" {
+    const E = linux.E;
+    inline for (.{
+        .{ E.ACCES, metrics.UdpRefusal.connect },
+        .{ E.NOBUFS, metrics.UdpRefusal.memory },
+        .{ E.ADDRNOTAVAIL, metrics.UdpRefusal.source },
+        .{ E.NFILE, metrics.UdpRefusal.descriptors },
+        .{ E.AGAIN, metrics.UdpRefusal.source },
+    }) |case| try Relay.inChild(60_000, struct {
+        fn scenario(r: *Relay) !void {
+            try intercept(.connect, linux.SECCOMP.RET.ERRNO | @as(u32, @backingInt(case[0])));
+            const got = admitSession(&r.w, 0, try sys.localAddr(r.client), &.{}, null);
+            if (got) |_| return error.TestUnexpectedResult else |_| {}
+            try std.testing.expectEqual(@as(u64, 1), r.stats.udp_flows_refused.get(case[1]));
+            try std.testing.expectEqual(@as(u32, 0), r.shared.port_limits[0].used.load(.monotonic));
+        }
+    }.scenario);
+}
+
+// #167. A replacement's port is one more while the old one is in use, retires
+// and rests. At the limit the move waits, and the flow keeps its binding.
+test "a move waits at the listener's limit of source ports, and goes once a port is free" {
+    try Relay.inChild(60_000, portLimitDefersMove);
+}
+
+fn portLimitDefersMove(r: *Relay) !void {
+    try r.twoBackends();
+    r.shared.ports = .{ .after_ms = 60_000 };
+    try r.w.ports.init(&r.shared.ports, r.shared.port_limits);
+    r.shared.port_limits[0].max = 2;
+    const used = &r.shared.port_limits[0].used;
+    _ = try r.open();
+    const key = try sys.localAddr(r.client);
+    const first = (try Binding.of(r, key)).si;
+    const second = try replaceSession(&r.w, first);
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
+    const before = try Binding.of(r, key);
+    for (0..2) |i| {
+        // The old binding retires, then its port rests.
+        const fd_free = try lowestFreeFd();
+        try std.testing.expectError(error.Deferred, replaceSession(&r.w, second));
+        try std.testing.expectEqual(before, try Binding.of(r, key));
+        try std.testing.expectEqual(fd_free, try lowestFreeFd());
+        if (i == 0) try r.settle();
+    }
+    try std.testing.expectEqual(@as(u32, 1), r.w.ports.count());
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_refused.get(.source_port_limit));
+    try std.testing.expectEqual(@as(u64, 2), r.stats.udp_moves_deferred.get());
+    r.w.now += 60_100;
+    _ = try replaceSession(&r.w, second);
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
 }
 
 // #171. A guess is no search: however long its bind takes, no rest is charged
@@ -2539,7 +2612,7 @@ fn heldUpGuessThenNoDescriptor(r: *Relay) !void {
         if (n != guess) p.store(std.math.maxInt(u64), .monotonic);
     }
     r.shared.ports = .{ .after_ms = 60_000, .table = table };
-    try r.w.ports.init(&r.shared.ports);
+    try r.w.ports.init(&r.shared.ports, r.shared.port_limits);
     const key = try sys.localAddr(r.client);
     const searches = &r.w.port_searches[0];
     var limit: linux.rlimit = undefined;
@@ -2572,10 +2645,11 @@ test "a move waits while resting ports fill the worker's share or an earlier run
 fn restingPortsDeferMove(r: *Relay) !void {
     try r.twoBackends();
     r.shared.ports = .{ .after_ms = 60_000, .limit = 1 };
-    try r.w.ports.init(&r.shared.ports);
+    try r.w.ports.init(&r.shared.ports, r.shared.port_limits);
     _ = try r.open();
     const key = try sys.localAddr(r.client);
     const before = try Binding.of(r, key);
+    try std.testing.expect(r.w.ports.claim(0));
     const ended = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
     try sys.connectDatagram(ended, r.servers[0].addr);
     try std.testing.expect(r.w.ports.keep(ended, 0, r.w.now, r.w.now));
@@ -2618,7 +2692,7 @@ test "a stop ends at once with a reply still queued and a port at rest" {
 fn stopWithPortAtRest(r: *Relay) !void {
     const w = &r.w;
     r.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&r.shared.ports);
+    try w.ports.init(&r.shared.ports, r.shared.port_limits);
     try r.twoBackends();
     const left = sys.Addr.fromSockaddr(&(try r.open()).sa).port;
     const key = try sys.localAddr(r.client);

@@ -162,6 +162,9 @@ pub const Shared = struct {
     borrowed: []const bool = &.{},
     /// When a UDP source port may carry another flow (reuse.zig).
     ports: reuse.Rule = .{},
+    /// Each listener's `max_source_ports`, for all workers together; empty
+    /// when none has one.
+    port_limits: []reuse.PortLimit = &.{},
     /// The ports the kernel may choose for a UDP flow, read at the start:
     /// where a worker may guess one (`port_search.Neighbour`).
     automatic_ports: sys.AutomaticPorts = .{},
@@ -516,7 +519,7 @@ pub const Worker = struct {
         if (self.has_udp) {
             try self.sessions.init(per_worker);
             self.stats.udp_sessions_allocatable.set(per_worker);
-            try self.ports.init(&self.shared.ports);
+            try self.ports.init(&self.shared.ports, self.shared.port_limits);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
             // A power of two of u32s ends on the alignment `ReplyMsg` needs.
@@ -3205,6 +3208,7 @@ const Fixture = struct {
         backends: u16 = 1,
         sq_entries: u16 = 16,
         sessions: u32 = 2,
+        max_source_ports: ?u32 = null,
     };
 
     fn init(fx: *Fixture, opts: Options) !void {
@@ -3218,7 +3222,7 @@ const Fixture = struct {
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10, .workers = 1 },
             .stats = undefined,
             .shared = undefined,
-            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin },
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin, .max_source_ports = opts.max_source_ports },
             .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
             .listeners = undefined,
             .w = undefined,
@@ -3701,7 +3705,7 @@ fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
     const shift = linux.IORING_CQE_BUFFER_SHIFT;
     fx.lc.idle_timeout_ms = 100;
     fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     w.dispatch(posted(look, negErrno(.AGAIN), 0));
     var seen = w.now;
@@ -3918,7 +3922,7 @@ fn youngNeighbourIsNotGuessed(fx: *Fixture) !void {
     for ([_]u16{ g.at + 1, g.at + 4 }) |p| table.ports[0][p].store(in_use, .monotonic);
     // One more port may rest, and then no flow gets one.
     fx.shared.ports = .{ .after_ms = 60_000, .limit = 1, .table = table };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     g.found(0, g.at);
     try g.kernels();
     try std.testing.expectEqual(@as(u32, 0), w.ports.count());
@@ -4044,7 +4048,7 @@ test "a flow ended by a look that failed rests its port from its request, howeve
 fn failedLookRestsPort(fx: *Fixture) !void {
     const w = &fx.w;
     fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
     w.dispatch(posted(look, negErrno(.NOMEM), 0));
@@ -4160,7 +4164,7 @@ test "an ended flow's port rests after its slot is free, and new flows wait for 
 fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const w = &fx.w;
     fx.shared.ports = .{ .after_ms = 60_000, .limit = 1 };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const opened = &fx.stats.udp_sessions_opened;
     const refused = &fx.stats.udp_flows_refused;
 
@@ -4200,6 +4204,86 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     w.dispatch(posted(listen, @intCast(datagram(w, 3, try sys.Addr.parse("127.0.0.1:4002"), "ping")), F_MORE | F_BUFFER | (3 << shift)));
     try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 2), opened.get());
+}
+
+// #167. `max_source_ports` is the listener's total: a port counts while its flow
+// is open, retires or has ended and rests, on whichever worker it is. At the
+// limit a new flow is refused for that, once, and nothing is asked of the kernel.
+test "at its limit of source ports a listener refuses new flows and serves the ones it has, until a port is free" {
+    try Fixture.inChild(.{ .proto = .udp, .sq_entries = 64, .sessions = 4, .max_source_ports = 2 }, limitOfSourcePorts);
+}
+
+fn limitOfSourcePorts(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
+    const used = &fx.shared.port_limits[0].used;
+    const refused = &fx.stats.udp_flows_refused;
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    try std.testing.expectEqual(@as(u32, 1), used.load(.monotonic));
+    // The other port is another worker's.
+    var other = reuse.Ports{};
+    try other.init(&fx.shared.ports, fx.shared.port_limits);
+    try std.testing.expect(other.claim(0));
+    const theirs = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try sys.connectDatagram(theirs, fx.servers[0].addr);
+
+    const Refused = struct {
+        fn once(worker: *Worker, bid: u16, n: u64) !void {
+            const st = worker.stats;
+            const sqes = st.sqes.get();
+            const dropped = st.udp_dropped.get();
+            const live = worker.sessions.live;
+            const held = worker.br.held;
+            // A socket, even one closed again, would show as a search.
+            worker.port_searches[0] = .{ .short_until = std.math.maxInt(u64) };
+            const newcomer = try sys.Addr.parse("127.0.0.1:4009");
+            worker.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(worker, bid, newcomer, "ping")), F_MORE | F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT)));
+            try std.testing.expectEqual(@as(u64, 0), worker.port_searches[0].ask_at);
+            worker.port_searches[0] = .{};
+            try std.testing.expectEqual(n, st.udp_flows_refused.get(.source_port_limit));
+            try std.testing.expectEqual(n, st.udp(.up).rejected.get(.admission));
+            try std.testing.expectEqual(dropped + 1, st.udp_dropped.get());
+            try std.testing.expectEqual(sqes, st.sqes.get());
+            try std.testing.expectEqual(live, worker.sessions.live);
+            try std.testing.expectEqual(held, worker.br.held);
+            try std.testing.expectEqual(@as(u32, 2), worker.shared.port_limits[0].used.load(.monotonic));
+        }
+    };
+    try Refused.once(w, 1, 1);
+    // The flow that is there is served.
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    w.dispatch(posted(listen, @intCast(datagram(w, 2, try sys.Addr.parse("127.0.0.1:4000"), "more")), F_MORE | F_BUFFER | (2 << shift)));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_packets_up.get());
+    const more = UD.unpack(queued(w, 0).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, more.op);
+
+    // Retiring, then resting: the port is the listener's all the while.
+    udp.closeSession(w, 0);
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
+    try Refused.once(w, 3, 2);
+    w.dispatch(posted(more, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
+    try Refused.once(w, 4, 3);
+    // The other worker's rests as well, and is freed there: room for one.
+    const now = w.now;
+    try std.testing.expect(other.keep(theirs, 0, now, now));
+    try Refused.once(w, 5, 4);
+    try std.testing.expectEqual(@as(u16, 0), other.turn(now + 60_100).freed);
+    w.dispatch(posted(listen, @intCast(datagram(w, 6, try sys.Addr.parse("127.0.0.1:4009"), "ping")), F_MORE | F_BUFFER | (6 << shift)));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
+    // This worker's own, once rested, is freed by the flow that needs it.
+    w.now += 60_100;
+    _ = try opensFlow(w, 4010, 7);
+    try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), refused.get(.reuse_distance));
 }
 
 test "UDP cancellation settles only its target and does not consume another pending send" {

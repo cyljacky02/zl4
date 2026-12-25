@@ -371,6 +371,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .start_ms = sys.nowMs(),
         .groups = shared.groups,
         .control = held_control.pools,
+        .port_limits = shared.port_limits,
         .worker_counts = &shared.worker_counts,
     };
     if (wrk.evidence_enabled)
