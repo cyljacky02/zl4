@@ -44,11 +44,6 @@ pub const Health = struct {
     timeout_ms: u32 = 1000,
     rise: u8 = 2,
     fall: u8 = 3,
-    /// `health_min_checks` (#171): checks the listener keeps funded at once,
-    /// for each address family its checks use. Each is a socket held from the
-    /// start, a descriptor and a TCP source port that only this listener's
-    /// checks use (control.zig). 0 funds nothing: checks take what is free.
-    min_checks: u32 = 0,
 };
 
 pub const Listener = struct {
@@ -609,8 +604,6 @@ fn parseListenerBlock(
             l.health.rise = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "health_fall")) {
             l.health.fall = try parseSmall(u8, val);
-        } else if (std.mem.eql(u8, tok, "health_min_checks")) {
-            l.health.min_checks = try parseU32(val);
         } else {
             sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -704,16 +697,6 @@ test "parse a full config" {
     try std.testing.expectEqual(Proto.udp, cfg.listeners[1].proto);
     try std.testing.expectEqual(@as(u32, 30_000), cfg.listeners[1].idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 3), cfg.servers.len);
-}
-
-test "health_min_checks belongs to its listener, and turns no check on" {
-    var cfg = try parse(std.testing.allocator, "listen udp :53 { health on health_min_checks 2 server 10.0.0.1:1 }\nlisten tcp :80 { health_min_checks 3 server 10.0.0.1:1 }\nlisten tcp :81 { health on server 10.0.0.1:1 }");
-    defer cfg.deinit();
-    for (cfg.listeners, [_]u32{ 2, 3, 0 }, [_]bool{ true, false, true }) |l, n, on| {
-        try std.testing.expectEqual(n, l.health.min_checks);
-        try std.testing.expectEqual(on, l.health.enabled);
-    }
-    try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { health_min_checks 4294967296 server 10.0.0.1:1 }"));
 }
 
 test "max_source_ports is its listener's, and there is no limit unless it is set" {

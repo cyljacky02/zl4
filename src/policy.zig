@@ -555,7 +555,6 @@ test "unsupported live changes are rejected with the first difference, publishin
         .{ .text = replaced("workers 1", "workers 2"), .says = "workers differs" },
         .{ .text = replaced("listen udp 127.0.0.1:7002 {\n  balance round_robin", "listen udp 127.0.0.1:7002 {\n  balance hash"), .says = "listeners[1].balance differs" },
         .{ .text = replaced("127.0.0.1:7002 {", "127.0.0.1:7002 {\n  max_source_ports 100"), .says = "listeners[1].max_source_ports differs" },
-        .{ .text = replaced("127.0.0.1:7002 {", "127.0.0.1:7002 {\n  health on\n  health_min_checks 1"), .says = "listeners[1].health.enabled differs" },
         .{ .text = base_text ++ "\nlisten udp 127.0.0.1:7009 {\n  server 127.0.0.1:9109\n}\n", .says = "listeners (count 2 -> 3)" },
         .{ .text = replaced("  server 127.0.0.1:9102 assign=off\n", ""), .says = "listeners[1].servers (count 2 -> 1)" },
         .{ .text = replaced("workers 1", "workers 1\nlog debug"), .says = "log_level differs" },

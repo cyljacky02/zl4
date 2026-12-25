@@ -11,9 +11,8 @@
 //! target that could not be probed goes ahead of one that was, whatever its
 //! position in the configuration. At most `MAX_IN_FLIGHT` checks are in
 //! flight, and every listener with checks keeps one slot for itself. With
-//! N checked servers on H listeners sharing C slots in one fully acquired
-//! pool (C = 256 when no checks are funded), a due check starts within
-//! ceil(N / (C - H + 1)) x the longest
+//! N checked servers on H listeners, a due check starts within
+//! ceil(N / (256 - H + 1)) x the longest
 //! `health_timeout` (plus one tick), but only while this host can issue
 //! checks, this thread runs, and issuing and settling checks take next to no
 //! time: a pass starts checks for at most one tick and then looks at those in
@@ -30,10 +29,20 @@
 //! reason, and the result it could not refresh is reported stale once it is
 //! older than `upstream.freshnessBoundMs`.
 //!
-//! An unfunded probe refused a descriptor or socket memory waits only if
-//! other unfunded probes are in flight: their sockets close when settled.
-//! Returning a funded slot does not free a descriptor for anyone else. With
-//! no unfunded check in flight the turn is spent as an unknown. Turns more than one
+//! Shortage (#171). A probe that cannot have a socket of its own, because the
+//! descriptors, the source ports or the kernel's memory for one are used up,
+//! runs on the check slot that is held for its address family (`control.zig`).
+//! While another probe is on it, it waits, and so does everything due later in
+//! that family. So checks go on through any shortage of descriptors and ports,
+//! one at a time for each family in the worst case. Due targets go oldest first,
+//! so every other target of the family goes at most once before a due one:
+//! between two turns of a backend lie at most its `health_interval` and the
+//! `health_timeout` of every other checked backend of the family (plus one tick
+//! for each). `health_fall` such rounds and one timeout later at most, an outage
+//! is DOWN. No result is guessed meanwhile: what is not checked grows stale.
+//! Only where no slot is held is a turn spent as an unknown, unless this
+//! checker's own probes hold what is short: then it waits for one to settle.
+//! Turns more than one
 //! interval late are counted, and what is waiting is on /metrics. A stop ends
 //! the sweep within one tick: no probe starts after it, and the checks in
 //! flight, including any the last poll saw settle, are closed without a
@@ -52,17 +61,6 @@
 //! fail by the deadline it missed. An unreadable SO_ERROR is an unknown,
 //! never a pass. See `answer` for the kernel assumptions.
 //!
-//! Funded checks (#171). A listener with `health_min_checks` checks only
-//! through the slots `control.zig` holds for that listener: a socket each,
-//! with its own descriptor and TCP source port, taken before the workers
-//! run. A funded check needs no new descriptor or port, so Data that fills
-//! the process's table or another program that takes the namespace's ports
-//! cannot starve it, nor can another listener's checks. Due targets still go
-//! oldest first. A due funded target with no free slot waits for one; with no slot
-//! acquired at all its turn is an unknown, with the reason the slots could
-//! not be acquired. A settled funded check returns its slot with a reset
-//! (`connect(AF_UNSPEC)`), not a close. All requested slots count against
-//! the same 256 checks in flight. Unfunded listeners share the remainder.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -73,6 +71,7 @@ const control = @import("control.zig");
 
 const linux = sys.linux;
 const Unissued = upstream.Unissued;
+const Family = control.Family;
 
 const POLLOUT: i16 = linux.POLL.OUT;
 const POLLERR: i16 = linux.POLL.ERR;
@@ -81,8 +80,7 @@ const POLLHUP: i16 = linux.POLL.HUP;
 pub const MAX_IN_FLIGHT = 256;
 /// The longest the checker sleeps, and so how late it can notice a stop.
 pub const TICK_MS = 50;
-/// How soon a target that waited on the checker's own probes asks again if
-/// none of them settles first.
+/// How long the checker rests after a poll that failed.
 const RETRY_MS = 10;
 
 comptime {
@@ -99,8 +97,8 @@ pub const Outcome = union(enum) {
 
 pub const Checker = struct {
     shared: *wrk.Shared,
-    /// The listeners' held check slots (#171); empty when none funds checks.
-    control: *control.Control,
+    /// The held check slots (#171).
+    slots: *control.Slots,
     /// What `prepare` allocated: one entry per checked backend.
     targets: []Target = &.{},
     order: []u32 = &.{},
@@ -139,7 +137,7 @@ pub const Checker = struct {
     /// asked once per address family the checks use, on the caller's thread
     /// before anything is staged (#177): a TCP socket opened as `start`
     /// opens it, a connect on it and its socket error read back. The
-    /// connect is to AF_UNSPEC (what a funded slot's reset asks): it reaches
+    /// connect is to AF_UNSPEC (what a check slot's reset asks): it reaches
     /// no address and sends nothing, so it needs no backend, yet it is the
     /// same connect(2) a seccomp filter or an LSM is asked about. A refusal
     /// refuses the start, naming the call and its errno; a shortage (EMFILE,
@@ -201,12 +199,12 @@ pub const Checker = struct {
     /// Sweeps until the stop flag is set, with what `prepare` allocated.
     pub fn run(self: *Checker) void {
         if (self.targets.len == 0) return;
-        var sweep = Sweep{ .shared = self.shared, .control = self.control, .targets = self.targets, .order = self.order, .since = sys.nowMs() };
+        var sweep = Sweep{ .shared = self.shared, .slots = self.slots, .targets = self.targets, .order = self.order, .since = sys.nowMs() };
         sweep.init();
         sys.info("health checker started", .{});
         sweep.run();
-        // Every check has given its slot back; close them and say so.
-        self.control.close();
+        // Every check has given its slot back.
+        control.close(self.slots);
     }
 };
 
@@ -219,20 +217,16 @@ const Target = struct {
     /// When a probe last left this host for it; 0 before the first.
     issued_ms: u64 = 0,
     in_flight: bool = false,
-    /// The control pool that funds its checks, or null for an unfunded one.
-    pool: ?u16 = null,
+    family: Family,
 };
-
-/// A funded check's slot: its pool and the slot within it.
-const Held = struct { pool: u16, slot: u32 };
 
 const Probe = struct {
     target: u32,
     /// When this probe's turn began, just before its connect.
     issued_ms: u64,
     deadline_ms: u64,
-    /// The held slot a funded check runs on; null for a socket of its own.
-    held: ?Held = null,
+    /// It runs on its family's check slot, not on a socket of its own.
+    on_slot: bool = false,
 };
 
 /// What a probe found, and when the backend gave that answer.
@@ -258,7 +252,7 @@ const Unresolved = union(enum) {
 
 const Sweep = struct {
     shared: *wrk.Shared,
-    control: *control.Control,
+    slots: *control.Slots,
     targets: []Target,
     /// Scratch for ordering the due targets.
     order: []u32,
@@ -271,27 +265,22 @@ const Sweep = struct {
     /// each listener's first: the part of the slots the listeners share.
     per_group: [config.MAX_LISTENERS_HINT]u16 = @splat(0),
     shared_used: usize = 0,
-    /// Unfunded listeners with checks; each keeps one slot.
+    /// Listeners with checks; each keeps one of the checks in flight.
     checked_groups: usize = 0,
-    /// Unfunded checks in flight, and how many of the 256 they may use: the
-    /// rest are the funded listeners' held slots.
-    unfunded_n: usize = 0,
-    unfunded_cap: usize = MAX_IN_FLIGHT,
-    /// Only unfunded starts wait on another probe's transient descriptor.
-    unfunded_retry_ms: u64 = 0,
+    /// By family: when a target that waits for a socket asks again, unless a
+    /// probe settles first. Until then none of its family is started.
+    wait_until: [2]u64 = .{ 0, 0 },
     /// Due targets were left for the next pass when its time ran out.
     more: bool = false,
     stale_ms: u64 = 0,
 
     fn init(self: *Sweep) void {
         var k: usize = 0;
-        for (self.control.pools) |*p| self.unfunded_cap -= p.requested();
         for (self.shared.cfg.listeners, 0..) |*l, gi| {
             if (!l.health.enabled) continue;
-            if (l.health.min_checks == 0) self.checked_groups += 1;
+            self.checked_groups += 1;
             for (l.servers, 0..) |srv, si| {
-                const pool = self.control.poolOf(@intCast(gi), control.Family.of(srv.check_addr));
-                self.targets[k] = .{ .group = @intCast(gi), .server = @intCast(si), .due_ms = self.since, .pool = pool };
+                self.targets[k] = .{ .group = @intCast(gi), .server = @intCast(si), .due_ms = self.since, .family = .of(srv.check_addr) };
                 k += 1;
             }
         }
@@ -305,40 +294,41 @@ const Sweep = struct {
         return &self.shared.groups[t.group];
     }
 
-    fn run(self: *Sweep) void {
-        const stop = self.shared.stop;
-        while (!stop.load(.acquire)) {
-            // What the start could not hold is asked for again (#171).
-            self.control.retry(sys.nowMs());
-            self.startDue(sys.nowMs());
-            // Starting takes time of its own: wait from when it ended.
-            var now = sys.nowMs();
-            const wake = self.nextWake(now);
-            const rc = linux.poll(&self.fds, @intCast(self.n), @intCast(wake -| now));
-            // A stop that arrived while polling: nothing it saw is a result.
-            if (stop.load(.acquire)) break;
-            now = sys.nowMs();
-            switch (linux.errno(rc)) {
-                .SUCCESS => self.settle(now),
-                .INTR => {},
-                // This host stopped watching for a reason of its own: what
-                // was in flight is unknown, not unanswered.
-                .NOMEM => {
-                    self.closeAll(.{ .unknown = .send_resource });
-                    sys.sleepMs(RETRY_MS);
-                },
-                else => {
-                    self.closeAll(.{ .unknown = .local_other });
-                    sys.sleepMs(RETRY_MS);
-                },
-            }
-            if (now >= self.stale_ms) {
-                self.stale_ms = now + TICK_MS;
-                for (self.shared.cfg.listeners, self.shared.groups) |*l, *g| {
-                    if (l.health.enabled) noteStale(g, self.since, now);
-                }
-            }
+    /// One pass: start what is due, wait, settle what has answered.
+    fn lap(self: *Sweep) void {
+        // What the start could not hold is asked for again (#171).
+        control.acquire(self.slots);
+        self.startDue(sys.nowMs());
+        // Starting takes time of its own: wait from when it ended.
+        var now = sys.nowMs();
+        const wake = self.nextWake(now);
+        const rc = linux.poll(&self.fds, @intCast(self.n), @intCast(wake -| now));
+        // A stop that arrived while polling: nothing it saw is a result.
+        if (self.shared.stop.load(.acquire)) return;
+        now = sys.nowMs();
+        switch (linux.errno(rc)) {
+            .SUCCESS => self.settle(now),
+            .INTR => {},
+            // This host stopped watching for a reason of its own: what
+            // was in flight is unknown, not unanswered.
+            .NOMEM => {
+                self.closeAll(.{ .unknown = .send_resource });
+                sys.sleepMs(RETRY_MS);
+            },
+            else => {
+                self.closeAll(.{ .unknown = .local_other });
+                sys.sleepMs(RETRY_MS);
+            },
         }
+        if (now < self.stale_ms) return;
+        self.stale_ms = now + TICK_MS;
+        for (self.shared.cfg.listeners, self.shared.groups) |*l, *g| {
+            if (l.health.enabled) noteStale(g, self.since, now);
+        }
+    }
+
+    fn run(self: *Sweep) void {
+        while (!self.shared.stop.load(.acquire)) self.lap();
         // Stopped: nothing starts, and nothing in flight becomes a result.
         const abandoned = self.n;
         self.closeAll(null);
@@ -352,8 +342,7 @@ const Sweep = struct {
         self.more = false;
         var m: usize = 0;
         for (self.targets, 0..) |*t, i| {
-            if (t.in_flight or t.due_ms > now) continue;
-            if (t.pool == null and now < self.unfunded_retry_ms) continue;
+            if (t.in_flight or t.due_ms > now or now < self.wait_until[@backingInt(t.family)]) continue;
             self.order[m] = @intCast(i);
             m += 1;
         }
@@ -365,14 +354,11 @@ const Sweep = struct {
                 self.more = true;
                 return;
             }
-            if (self.targets[i].pool) |pi| {
-                if (!self.canStartFunded(pi)) continue;
-                self.startFunded(i, pi);
-                continue;
-            }
-            // A refusal earlier in this pass blocks only fresh sockets.
-            if (now < self.unfunded_retry_ms or !self.canStart(self.targets[i].group)) continue;
-            if (!self.start(i)) self.unfunded_retry_ms = sys.nowMs() + RETRY_MS;
+            // One that waits keeps every later one of its family waiting, and
+            // so its place; the other family goes on.
+            const until = &self.wait_until[@backingInt(self.targets[i].family)];
+            if (now < until.* or !self.canStart(self.targets[i].group)) continue;
+            if (!self.start(i)) until.* = sys.nowMs() + TICK_MS;
         }
     }
 
@@ -389,126 +375,67 @@ const Sweep = struct {
     /// A listener with nothing in flight may always start one check; beyond
     /// that it draws on the slots every listener's own one leaves over.
     fn canStart(self: *const Sweep, gi: u16) bool {
-        if (self.unfunded_n == self.unfunded_cap) return false;
         if (self.per_group[gi] == 0) return true;
-        return self.shared_used < self.unfunded_cap - self.checked_groups;
+        return self.shared_used < MAX_IN_FLIGHT - self.checked_groups;
     }
 
-    /// A funded listener's checks take its own held slots and nothing else.
-    /// With no slot acquired the turn goes ahead, to be spent as an unknown.
-    fn canStartFunded(self: *const Sweep, pi: u16) bool {
-        const p = &self.control.pools[pi];
-        return p.acquired.load(.monotonic) == 0 or p.free() > 0;
-    }
-
-    /// A funded target's turn, on one of its listener's held slots. It never
-    /// waits on the checker's own probes: its slot is its descriptor and
-    /// port.
-    fn startFunded(self: *Sweep, i: u32, pi: u16) void {
-        const now = sys.nowMs();
-        const t = &self.targets[i];
-        const pool = &self.control.pools[pi];
-        if (pool.acquired.load(.monotonic) == 0) {
-            // Nothing held to check with: an unknown, with the reason the
-            // slots could not be acquired (#169), never a pass or a fail.
-            const why = switch (pool.unavailableReason()) {
-                .none => Unissued.local_other,
-                else => |r| r,
-            };
-            self.turn(t, now, false);
-            self.recordTarget(t, .{ .outcome = .{ .unknown = why }, .at_ms = now });
-            return;
-        }
-        const k = pool.take() orelse return;
-        const fd = pool.slots[k].fd;
-        const srv = self.group(t).servers[t.server];
-        var ss: std.posix.sockaddr.storage = undefined;
-        const len = srv.check_addr.toSockaddr(&ss);
-        switch (linux.errno(linux.connect(fd, @ptrCast(&ss), len))) {
-            .SUCCESS => {
-                pool.give(k);
-                self.turn(t, now, true);
-                self.recordTarget(t, .{ .outcome = .pass, .at_ms = now });
-            },
-            .INPROGRESS => {
-                self.turn(t, now, true);
-                t.in_flight = true;
-                self.per_group[t.group] += 1;
-                self.fds[self.n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
-                self.probes[self.n] = .{
-                    .target = i,
-                    .issued_ms = now,
-                    .deadline_ms = now + self.listener(t).health.timeout_ms,
-                    .held = .{ .pool = pi, .slot = k },
-                };
-                self.n += 1;
-                _ = self.group(t).health_in_flight.fetchAdd(1, .monotonic);
-            },
-            else => |e| {
-                pool.give(k);
-                const outcome = connectRefusal(e);
-                self.turn(t, now, outcome != .unknown);
-                self.recordTarget(t, .{ .outcome = outcome, .at_ms = now });
-            },
-        }
-    }
-
-    /// One target's turn, timed when it actually begins. False if it must
-    /// wait for the checker's own probes to release what it needs; it keeps
-    /// its place.
+    /// One target's turn, timed when it actually begins: on a socket of its
+    /// own, or on its family's check slot when this host has none for it
+    /// (#171). False if it must wait for a probe to settle; it keeps its place.
     fn start(self: *Sweep, i: u32) bool {
         const now = sys.nowMs();
         const t = &self.targets[i];
-        const g = self.group(t);
-        const srv = g.servers[t.server];
-        const src = linux.socket(
-            srv.check_addr.family,
+        const rc = linux.socket(
+            self.group(t).servers[t.server].check_addr.family,
             linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
             0,
         );
-        if (linux.errno(src) != .SUCCESS) return self.refused(t, socketRefusal(linux.errno(src)), now);
-        const fd: sys.fd_t = @intCast(src);
-        var ss: std.posix.sockaddr.storage = undefined;
-        const len = srv.check_addr.toSockaddr(&ss);
-        switch (linux.errno(linux.connect(fd, @ptrCast(&ss), len))) {
-            .SUCCESS => {
-                sys.closeFd(fd);
-                self.turn(t, now, true);
-                self.recordTarget(t, .{ .outcome = .pass, .at_ms = now });
-            },
-            .INPROGRESS => {
-                self.turn(t, now, true);
-                t.in_flight = true;
-                if (self.per_group[t.group] > 0) self.shared_used += 1;
-                self.per_group[t.group] += 1;
-                self.unfunded_n += 1;
-                self.fds[self.n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
-                self.probes[self.n] = .{ .target = i, .issued_ms = now, .deadline_ms = now + self.listener(t).health.timeout_ms };
-                self.n += 1;
-                _ = g.health_in_flight.fetchAdd(1, .monotonic);
-            },
-            else => |e| {
-                sys.closeFd(fd);
-                switch (connectRefusal(e)) {
-                    .unknown => |why| return self.refused(t, why, now),
-                    else => |outcome| {
-                        self.turn(t, now, true);
-                        self.recordTarget(t, .{ .outcome = outcome, .at_ms = now });
-                    },
-                }
-            },
+        var why = if (linux.errno(rc) == .SUCCESS)
+            self.issue(i, @intCast(rc), false, now) orelse return true
+        else
+            socketRefusal(linux.errno(rc));
+        // This host's policy would refuse the slot's check as well.
+        if (why != .denied) {
+            const slot = &self.slots[@backingInt(t.family)];
+            if (slot.take()) |fd| {
+                why = self.issue(i, fd, true, now) orelse return true;
+            } else if (slot.busy or (self.n > 0 and (why == .descriptor or why == .send_resource))) return false;
         }
-        return true;
-    }
-
-    /// This host could not issue the probe. A descriptor or socket memory
-    /// the checker's own probes hold comes back when one of them settles, so
-    /// the target waits for it. Otherwise the turn is spent as an unknown.
-    fn refused(self: *Sweep, t: *Target, why: Unissued, now: u64) bool {
-        if (self.unfunded_n > 0 and (why == .descriptor or why == .send_resource)) return false;
         self.turn(t, now, false);
         self.recordTarget(t, .{ .outcome = .{ .unknown = why }, .at_ms = now });
         return true;
+    }
+
+    /// Connects `fd` to target `i`, whose turn this is unless this host could
+    /// not issue the probe: then the reason, with `fd` given back.
+    fn issue(self: *Sweep, i: u32, fd: sys.fd_t, on_slot: bool, now: u64) ?Unissued {
+        const t = &self.targets[i];
+        const g = self.group(t);
+        var ss: std.posix.sockaddr.storage = undefined;
+        const len = g.servers[t.server].check_addr.toSockaddr(&ss);
+        const e = linux.errno(linux.connect(fd, @ptrCast(&ss), len));
+        if (e == .INPROGRESS) {
+            self.turn(t, now, true);
+            t.in_flight = true;
+            if (self.per_group[t.group] > 0) self.shared_used += 1;
+            self.per_group[t.group] += 1;
+            self.fds[self.n] = .{ .fd = fd, .events = POLLOUT, .revents = 0 };
+            self.probes[self.n] = .{ .target = i, .issued_ms = now, .deadline_ms = now + self.listener(t).health.timeout_ms, .on_slot = on_slot };
+            self.n += 1;
+            _ = g.health_in_flight.fetchAdd(1, .monotonic);
+            return null;
+        }
+        self.release(t.family, fd, on_slot);
+        const outcome: Outcome = if (e == .SUCCESS) .pass else connectRefusal(e);
+        if (outcome == .unknown) return outcome.unknown;
+        self.turn(t, now, true);
+        self.recordTarget(t, .{ .outcome = outcome, .at_ms = now });
+        return null;
+    }
+
+    /// A probe is over: the slot's socket is reset and kept, any other closed.
+    fn release(self: *Sweep, family: Family, fd: sys.fd_t, on_slot: bool) void {
+        if (on_slot) self.slots[@backingInt(family)].give() else sys.closeFd(fd);
     }
 
     /// A turn begins; the next falls due one interval later. A probe that
@@ -534,7 +461,6 @@ const Sweep = struct {
         // A pass that ran out of time continues at once.
         var wake = if (self.more) now else now + TICK_MS;
         for (self.probes[0..self.n]) |p| wake = @min(wake, p.deadline_ms);
-        if (self.unfunded_retry_ms > now) wake = @min(wake, self.unfunded_retry_ms);
         var waiting: [config.MAX_LISTENERS_HINT]u32 = @splat(0);
         var oldest: [config.MAX_LISTENERS_HINT]u64 = @splat(0);
         for (self.targets) |*t| {
@@ -587,15 +513,10 @@ const Sweep = struct {
         const t = &self.targets[self.probes[k].target];
         t.in_flight = false;
         self.per_group[t.group] -= 1;
-        if (self.probes[k].held) |h| {
-            // A funded check's socket is its listener's: reset, kept, returned.
-            self.control.pools[h.pool].give(h.slot);
-        } else {
-            sys.closeFd(self.fds[k].fd);
-            if (self.per_group[t.group] > 0) self.shared_used -= 1;
-            self.unfunded_n -= 1;
-            self.unfunded_retry_ms = 0;
-        }
+        if (self.per_group[t.group] > 0) self.shared_used -= 1;
+        self.release(t.family, self.fds[k].fd, self.probes[k].on_slot);
+        // What it held is free: whoever waits asks again.
+        self.wait_until = .{ 0, 0 };
         self.n -= 1;
         self.fds[k] = self.fds[self.n];
         self.probes[k] = self.probes[self.n];
@@ -913,40 +834,172 @@ fn testProbe(issued_ms: u64, deadline_ms: u64) Probe {
     return .{ .target = 0, .issued_ms = issued_ms, .deadline_ms = deadline_ms };
 }
 
-// #171. One listener's checks cannot take what another's hold, nor can the
-// unfunded ones: each funded target runs on its own listener's slots alone.
-test "a listener's funded checks use its own slots, one another's never, and leave the rest of the 256 to the unfunded" {
+/// A sweep over a configuration, run lap by lap as the checker thread would.
+const Rig = struct {
+    cfg: config.Config,
+    arena: std.heap.ArenaAllocator,
+    stop: std.atomic.Value(bool) = .init(false),
+    shared: wrk.Shared,
+    slots: control.Slots,
+    targets: [8]Target = undefined,
+    order: [8]u32 = undefined,
+    sweep: Sweep,
+
+    fn init(rig: *Rig, text: []const u8) !void {
+        rig.* = .{ .cfg = try config.parse(testing.allocator, text), .arena = .init(testing.allocator), .shared = undefined, .slots = undefined, .sweep = undefined };
+        const run_plan = try @import("plan.zig").compile(&rig.cfg, .{ .cpus = 1 });
+        rig.shared = try run_plan.share(rig.arena.allocator(), &rig.stop);
+        rig.slots = control.wantedBy(&rig.cfg);
+        const n = Checker.checkedTargets(&rig.cfg);
+        rig.sweep = .{ .shared = &rig.shared, .slots = &rig.slots, .targets = rig.targets[0..n], .order = rig.order[0..n], .since = sys.nowMs() };
+        rig.sweep.init();
+    }
+
+    fn deinit(rig: *Rig) void {
+        rig.sweep.closeAll(null);
+        control.close(&rig.slots);
+        rig.arena.deinit();
+        rig.cfg.deinit();
+    }
+
+    fn run(rig: *Rig, ms: u64) void {
+        const until = sys.nowMs() + ms;
+        while (sys.nowMs() < until) rig.sweep.lap();
+    }
+
+    fn evidence(rig: *Rig, server: usize) *upstream.Evidence {
+        return &rig.shared.groups[0].evidence[server];
+    }
+};
+
+/// No descriptor is to be had while this holds: every number below the limit is
+/// in use.
+const NoDescriptors = struct {
+    limit: linux.rlimit,
+
+    fn begin() !NoDescriptors {
+        var limit: linux.rlimit = undefined;
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getrlimit(.NOFILE, &limit)));
+        const free = linux.dup(0);
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(free));
+        sys.closeFd(@intCast(free));
+        const tight: linux.rlimit = .{ .cur = free, .max = limit.max };
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.setrlimit(.NOFILE, &tight)));
+        return .{ .limit = limit };
+    }
+
+    fn end(self: *const NoDescriptors) void {
+        _ = linux.setrlimit(.NOFILE, &self.limit);
+    }
+};
+
+/// A backend that drops every SYN: its accept queue is full.
+const Silent = struct {
+    peer: TestPeer,
+    fill: [2]TestProbe,
+
+    fn open() !Silent {
+        const peer = try TestPeer.open(0);
+        var self = Silent{ .peer = peer, .fill = undefined };
+        self.fill[0] = try TestProbe.connect(peer, true);
+        self.fill[1] = try TestProbe.connect(peer, false);
+        return self;
+    }
+
+    fn close(self: *Silent) void {
+        for (self.fill) |p| sys.closeFd(p.fd);
+        self.peer.close();
+    }
+};
+
+// #171. Data can take every descriptor. The one held socket then carries every
+// check in turn: an outage is seen, a backend that answers stays UP, one that
+// does not is failed by its own deadline, and nothing is guessed.
+test "with no descriptor to be had every backend is still checked in its turn, and each result is its own" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    var cfg = try config.parse(std.testing.allocator,
-        \\listen udp 127.0.0.1:53 { health on health_min_checks 1 server 127.0.0.1:1 server 127.0.0.1:2 }
-        \\listen tcp 127.0.0.1:80 { health on health_min_checks 2 server 127.0.0.1:3 server [::1]:3 }
-        \\listen tcp 127.0.0.1:81 { health on server 127.0.0.1:4 }
-    );
-    defer cfg.deinit();
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var stop = std.atomic.Value(bool).init(false);
-    const run_plan = try @import("plan.zig").compile(&cfg, .{ .cpus = 1 });
-    var shared = try run_plan.share(arena.allocator(), &stop);
-    var held = try control.Control.init(arena.allocator(), &cfg, shared.groups);
-    held.acquire();
-    defer held.close();
-    var targets: [5]Target = undefined;
-    var order: [5]u32 = undefined;
-    const sweep = try arena.allocator().create(Sweep);
-    sweep.* = .{ .shared = &shared, .control = &held, .targets = &targets, .order = &order, .since = 0 };
-    sweep.init();
-    // One pool for each listener and family: 1, 2 and 2 slots.
-    for (targets, [_]?u16{ 0, 0, 1, 2, null }) |t, pool| try std.testing.expectEqual(pool, t.pool);
-    try std.testing.expectEqual(@as(usize, MAX_IN_FLIGHT - 5), sweep.unfunded_cap);
-    try std.testing.expectEqual(@as(usize, 1), sweep.checked_groups);
-    // The first listener's one slot is taken: its other target waits, and
-    // nobody else does.
-    const k = held.pools[0].take().?;
-    try std.testing.expect(!sweep.canStartFunded(0) and sweep.canStartFunded(1) and sweep.canStart(2));
-    try std.testing.expectEqual(@as(?u32, null), held.pools[0].take());
-    held.pools[0].give(k);
-    try std.testing.expect(sweep.canStartFunded(0));
+    const up = try TestPeer.open(128);
+    defer up.close();
+    const gone = try TestPeer.open(128);
+    gone.close();
+    var silent = try Silent.open();
+    defer silent.close();
+    var text: [256]u8 = undefined;
+    const rig = try testing.allocator.create(Rig);
+    defer testing.allocator.destroy(rig);
+    try rig.init(try std.mem.print(&text, "listen udp 127.0.0.1:53 {{ health_interval 20ms health_timeout 60ms server 127.0.0.1:{d} server 127.0.0.1:{d} server 127.0.0.1:{d} }}", .{ silent.peer.addr.port, up.addr.port, gone.addr.port }));
+    defer rig.deinit();
+    control.acquire(&rig.slots);
+    const slot = &rig.slots[0];
+    {
+        const none = try NoDescriptors.begin();
+        defer none.end();
+        rig.run(1000);
+    }
+    // A round takes the silent one's 60 ms and at most two ticks: at least
+    // five in a second even here.
+    var results: u64 = 0;
+    for (0..3, [_]bool{ false, true, false }) |i, passes| {
+        const ev = rig.evidence(i);
+        const good = ev.passes.load(.monotonic);
+        const bad = ev.fails.load(.monotonic);
+        try testing.expect((if (passes) good else bad) >= 5);
+        try testing.expectEqual(@as(u64, 0), if (passes) bad else good);
+        try testing.expectEqual(@as(u64, 0), ev.unknowns());
+        try testing.expectEqual(passes, rig.shared.groups[0].isUp(@intCast(i)));
+        results += good + bad;
+    }
+    // Each ran on the slot, one at a time.
+    const ran = slot.checks.load(.monotonic);
+    try testing.expectEqual(results + @intFromBool(slot.busy), ran);
+    // With descriptors to be had again, none does.
+    rig.run(200);
+    try testing.expect(slot.checks.load(.monotonic) == ran and !slot.busy);
+    try testing.expect(rig.evidence(1).passes.load(.monotonic) + rig.evidence(2).fails.load(.monotonic) > results - rig.evidence(0).fails.load(.monotonic));
+}
+
+test "a check slot that is busy holds up its own address family alone" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const six = sys.makeListener(try sys.Addr.parse("[::1]:0"), .{ .reuseport = false, .nodelay = false }) catch return error.SkipZigTest; // no IPv6 here
+    defer sys.closeFd(six);
+    var silent = try Silent.open();
+    defer silent.close();
+    var text: [256]u8 = undefined;
+    const rig = try testing.allocator.create(Rig);
+    defer testing.allocator.destroy(rig);
+    // The silent one would hold the only turn for the whole test.
+    try rig.init(try std.mem.print(&text, "listen udp 127.0.0.1:53 {{ health_interval 20ms health_timeout 10s server 127.0.0.1:{d} server 127.0.0.1:{d} server [::1]:{d} }}", .{ silent.peer.addr.port, silent.peer.addr.port, (try sys.localAddr(six)).port }));
+    defer rig.deinit();
+    control.acquire(&rig.slots);
+    try testing.expectEqual(@as(u32, 2), control.count(&rig.slots));
+    const none = try NoDescriptors.begin();
+    defer none.end();
+    rig.run(400);
+    try testing.expect(rig.slots[0].busy);
+    try testing.expectEqual(@as(u64, 1), rig.slots[0].checks.load(.monotonic));
+    try testing.expect(rig.evidence(2).passes.load(.monotonic) >= 3);
+    for (0..3) |i| try testing.expectEqual(@as(u64, 0), rig.evidence(i).unknowns());
+}
+
+test "without a held slot a check that finds no descriptor is an unknown with that reason, until the slot can be had" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const up = try TestPeer.open(128);
+    defer up.close();
+    var text: [128]u8 = undefined;
+    const rig = try testing.allocator.create(Rig);
+    defer testing.allocator.destroy(rig);
+    try rig.init(try std.mem.print(&text, "listen udp 127.0.0.1:53 {{ health_interval 20ms server 127.0.0.1:{d} }}", .{up.addr.port}));
+    defer rig.deinit();
+    {
+        const none = try NoDescriptors.begin();
+        defer none.end();
+        rig.run(150);
+        try testing.expectEqual(@as(u32, 0), control.count(&rig.slots));
+        try testing.expect(rig.evidence(0).unissued[@backingInt(Unissued.descriptor) - 1].load(.monotonic) > 0);
+        try testing.expectEqual(upstream.Result.none, rig.evidence(0).lastResult());
+    }
+    rig.run(150);
+    try testing.expectEqual(@as(u32, 1), control.count(&rig.slots));
+    try testing.expectEqual(upstream.Result.pass, rig.evidence(0).lastResult());
 }
 
 test "a probe whose socket error cannot be read is unknown, never a pass" {

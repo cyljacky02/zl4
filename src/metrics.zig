@@ -461,8 +461,8 @@ pub const Registry = struct {
     start_ms: u64,
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
-    /// The funded check slots (#171), one pool per listener and family.
-    control: []const control.Pool = &.{},
+    /// The sockets that health checks hold in reserve (#171).
+    slots: []const control.Slot = &.{},
     /// Per listener as `groups`, or empty when none has `max_source_ports`.
     port_limits: []const reuse.PortLimit = &.{},
 
@@ -470,7 +470,7 @@ pub const Registry = struct {
     /// configuration-dependent families independently. A worker sample is
     /// at most 60 bytes (four-digit id and signed 64-bit value).
     pub fn bodyBytes(self: *const Registry) usize {
-        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.control.len * CONTROL_BYTES_PER_POOL + self.port_limits.len * PORT_LIMIT_BYTES;
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.port_limits.len * PORT_LIMIT_BYTES;
         for (self.groups) |*g| {
             n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
             if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
@@ -485,8 +485,6 @@ pub const Registry = struct {
 const HEALTH_BYTES_PER_SERVER = 2048;
 /// Five per-listener series of at most ~140 bytes each.
 const HEALTH_BYTES_PER_LISTENER = 1024;
-/// Eleven series of at most ~150 bytes each (a 62-byte listener label).
-const CONTROL_BYTES_PER_POOL = 2048;
 /// Two gauges of under 128 bytes each (a 62-byte listener label).
 const PORT_LIMIT_BYTES = 256;
 /// The routing policy's nine series and three TYPE lines (#180), fixed.
@@ -718,7 +716,7 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     }
 
     n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
-    n += renderControl(reg, buf[n..]) orelse return buf[0..n];
+    n += renderSlots(reg, buf[n..]) orelse return buf[0..n];
     n += renderPolicy(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
@@ -887,43 +885,22 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     return out.buffer.n;
 }
 
-/// What each funded listener's check slots are doing (#171), per listener and
-/// address family, absent when none funds its checks:
+/// The check slot of each checked address family (#171), absent without checks:
 ///
-///   zl4_control_slots           state="requested|acquired|in_use"
-///   zl4_control_unavailable     reason="none" when every requested slot is
-///                               held, else why the rest are not
-///   zl4_control_granted         checks started on a held slot
-///   zl4_control_returned        slots given back when their check settled,
-///                               was abandoned at stop or failed to start;
-///                               granted - returned is in_use
-///   zl4_control_acquire_refused attempts to hold a slot refused, by reason
-fn renderControl(reg: *const Registry, buf: []u8) ?usize {
+///   zl4_health_slot_held    1 while it is held. At 0 a shortage of descriptors
+///                           or source ports leaves checks unissued
+///   zl4_health_slot_checks  checks that ran on it, for no other socket was to
+///                           be had: rising, the process is short of them
+fn renderSlots(reg: *const Registry, buf: []u8) ?usize {
     var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
-    if (reg.control.len == 0) return 0;
-    if (!out.line("# TYPE zl4_control_slots gauge", .{})) return null;
-    for (reg.control) |*p| {
-        const fam = @tagName(p.family);
-        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"requested\"}} {d}", .{ p.listener, fam, p.requested() })) return null;
-        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"acquired\"}} {d}", .{ p.listener, fam, p.acquired.load(.monotonic) })) return null;
-        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"in_use\"}} {d}", .{ p.listener, fam, p.in_use.load(.monotonic) })) return null;
-    }
-    if (!out.line("# TYPE zl4_control_unavailable gauge", .{})) return null;
-    for (reg.control) |*p| {
-        if (!out.line("zl4_control_unavailable{{listener=\"{s}\",family=\"{s}\",reason=\"{s}\"}} 1", .{ p.listener, @tagName(p.family), @tagName(p.unavailableReason()) })) return null;
-    }
-    if (!out.line("# TYPE zl4_control_granted counter", .{})) return null;
-    for (reg.control) |*p| {
-        if (!out.line("zl4_control_granted{{listener=\"{s}\",family=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), p.granted.load(.monotonic) })) return null;
-    }
-    if (!out.line("# TYPE zl4_control_returned counter", .{})) return null;
-    for (reg.control) |*p| {
-        if (!out.line("zl4_control_returned{{listener=\"{s}\",family=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), p.returned.load(.monotonic) })) return null;
-    }
-    if (!out.line("# TYPE zl4_control_acquire_refused counter", .{})) return null;
-    for (reg.control) |*p| {
-        for (upstream.Unissued.reasons, 0..) |r, k| {
-            if (!out.line("zl4_control_acquire_refused{{listener=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
+    inline for (.{ .{ "held", "gauge" }, .{ "checks", "counter" } }) |series| {
+        var typed = false;
+        for (reg.slots) |*s| {
+            if (!s.wanted) continue;
+            if (!typed and !out.line("# TYPE zl4_health_slot_{s} {s}", .{ series[0], series[1] })) return null;
+            typed = true;
+            const v: u64 = if (comptime std.mem.eql(u8, series[0], "held")) @intFromBool(s.held.load(.monotonic)) else s.checks.load(.monotonic);
+            if (!out.line("zl4_health_slot_{s}{{family=\"{s}\"}} {d}", .{ series[0], @tagName(s.family), v })) return null;
         }
     }
     return out.buffer.n;
@@ -1031,7 +1008,7 @@ pub const Server = struct {
 
     /// Everything the endpoint needs, acquired on the caller's thread before
     /// anything serves (#177): the listening socket, bound before the
-    /// control check slots (#171), and the storage for the largest document
+    /// check slots of the health checks (#171), and the storage for the largest document
     /// `reg` can render. A configured endpoint that cannot have either is a
     /// refused start, never a run without metrics. Then the calls a scrape
     /// makes are asked before anything serves: `preflight` (a client's I/O)
@@ -1829,17 +1806,17 @@ const TestPair = struct {
 };
 
 /// A registry whose document is several times the pair's buffers.
-fn testLargeRegistry(workers: []Stats, pools: []control.Pool) Registry {
-    for (pools) |*p| p.* = .{ .lid = 0, .listener = "tcp/198.51.100.255:65534", .family = .ipv4, .slots = &.{} };
-    return .{ .workers = workers, .start_ms = sys.nowMs(), .control = pools };
+fn testLargeRegistry() !Registry {
+    const workers = try std.testing.allocator.alloc(Stats, 2800);
+    for (workers) |*w| w.* = .{};
+    return .{ .workers = workers, .start_ms = sys.nowMs() };
 }
 
 test "stats endpoint: an answer has one write budget in all, however the client paces its reads" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     sys.ignoreSigpipe();
-    var workers = [_]Stats{.{}};
-    var pools: [120]control.Pool = undefined;
-    const reg = testLargeRegistry(&workers, &pools);
+    const reg = try testLargeRegistry();
+    defer std.testing.allocator.free(reg.workers);
     var stop = std.atomic.Value(bool).init(false);
     var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 500 };
     const body = try std.testing.allocator.alloc(u8, 256 * 1024);
@@ -1873,9 +1850,8 @@ test "stats endpoint: an answer has one write budget in all, however the client 
 test "stats endpoint: a stop ends an answer being written, between its partial writes" {
     if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
     sys.ignoreSigpipe();
-    var workers = [_]Stats{.{}};
-    var pools: [120]control.Pool = undefined;
-    const reg = testLargeRegistry(&workers, &pools);
+    const reg = try testLargeRegistry();
+    defer std.testing.allocator.free(reg.workers);
     var stop = std.atomic.Value(bool).init(false);
     var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 10_000 };
     const body = try std.testing.allocator.alloc(u8, 256 * 1024);
@@ -1998,32 +1974,19 @@ test "source ports in use and their limit render for the listeners that have one
     try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_udp_source_ports") == null);
 }
 
-test "check slots render per listener and family, and only where a listener funds them" {
+test "the check slots render for the address families that are checked" {
     var workers = [_]Stats{.{}};
-    var slots: [2]control.Slot = @splat(.{});
-    var pools = [_]control.Pool{.{ .lid = 0, .listener = "udp/127.0.0.1:53", .family = .ipv4, .slots = &slots }};
-    pools[0].acquired.store(1, .monotonic);
-    pools[0].granted.store(5, .monotonic);
-    pools[0].returned.store(4, .monotonic);
-    pools[0].unavailable.store(@backingInt(upstream.Unissued.source_port), .monotonic);
-    pools[0].refused[@backingInt(upstream.Unissued.source_port) - 1].store(7, .monotonic);
+    var slots = control.Slots{ .{ .family = .ipv4, .wanted = true }, .{ .family = .ipv6 } };
+    slots[0].held.store(true, .monotonic);
+    slots[0].checks.store(7, .monotonic);
     var buf: [32 * 1024]u8 = undefined;
-    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .control = &pools };
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .slots = &slots };
     const out = render(&reg, &buf);
-    for ([_][]const u8{
-        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"requested\"} 2\n",
-        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"acquired\"} 1\n",
-        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"in_use\"} 0\n",
-        "zl4_control_unavailable{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",reason=\"source_port\"} 1\n",
-        "zl4_control_granted{listener=\"udp/127.0.0.1:53\",family=\"ipv4\"} 5\n",
-        "zl4_control_returned{listener=\"udp/127.0.0.1:53\",family=\"ipv4\"} 4\n",
-        "zl4_control_acquire_refused{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",reason=\"source_port\"} 7\n",
-    }) |want| std.testing.expect(std.mem.find(u8, out, want) != null) catch |e| {
-        std.debug.print("missing: {s}", .{want});
-        return e;
-    };
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_health_slot_held gauge\nzl4_health_slot_held{family=\"ipv4\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_health_slot_checks counter\nzl4_health_slot_checks{family=\"ipv4\"} 7\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "ipv6") == null);
     const none = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
-    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_control_") == null);
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_health_slot") == null);
 }
 
 test "health series fit their budget at the longest labels and 20-digit values, viewed or not" {

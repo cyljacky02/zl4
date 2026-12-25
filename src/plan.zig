@@ -12,13 +12,6 @@
 //! feature or any capacity is available. Startup acquires those afterwards
 //! and reports what it got (`kernel.check`, `claim.Claims.acquire`,
 //! `Workers.stage`, `Acquired`).
-//!
-//! Control minimum (#171). `health_min_checks N` funds a listener's health
-//! checks: the start acquires N check slots for each address family its checks
-//! use (`control.zig`), each a held socket with its own descriptor and TCP
-//! source port. The plan refuses one that funds nothing, and slots that with
-//! every unfunded checked listener's own exceed the checker's 256 checks in
-//! flight. Acquisition, not the plan, says what is held.
 
 const std = @import("std");
 const sys = @import("sys.zig");
@@ -27,8 +20,6 @@ const upstream = @import("upstream.zig");
 const metrics = @import("metrics.zig");
 const wrk = @import("worker.zig");
 const udp = @import("udp.zig");
-const health = @import("health.zig");
-const control = @import("control.zig");
 const stop_deadline = @import("stop_deadline.zig");
 const reuse = @import("reuse.zig");
 
@@ -91,12 +82,11 @@ pub const Plan = struct {
         return e;
     }
 
-    /// Logs what the listeners share, what one keeps for itself, and the
-    /// resources requested and estimated. The same lines for `-t` and a start.
+    /// Logs what the listeners share, and the resources requested and
+    /// estimated. The same lines for `-t` and a start.
     pub fn report(self: Plan) void {
         const cfg = self.cfg;
         sys.info("contention: every listener shares each worker's connection and session slots, relay buffers and submission queue, the process's descriptors and the network namespace's automatic source ports; the kernel's hash picks each flow's worker, so one worker can refuse a flow while another has room. Only max_source_ports keeps a flood of new clients at one UDP listener from leaving the others no source port", .{});
-        for (cfg.listeners) |*l| reportListener(l);
         sys.info("resources requested: max_conns={d} workers={d} buffers={d} buffer_size={d} sq_entries={d}; max_conns is a limit, not an entitlement", .{
             cfg.max_conns, cfg.workers, cfg.buffers, cfg.buffer_size, cfg.sq_entries,
         });
@@ -121,20 +111,6 @@ pub const Plan = struct {
         reuse.report(cfg);
     }
 
-    /// What a listener keeps for itself.
-    fn reportListener(l: *const config.Listener) void {
-        var lb: [64]u8 = undefined;
-        if (l.health.min_checks > 0) {
-            const fams = control.familiesOf(l);
-            sys.info("listen {s} {s} health_min_checks={d} for each address family its checks use ({s}{s}{s}), {d} check slots in all; funded only by what the start acquires: each slot is a socket held for the run, one descriptor and one TCP source port that only this listener's checks use; a funded check ends with a reset, so its port is never left in TIME_WAIT", .{
-                @tagName(l.proto),                               l.label(&lb),
-                l.health.min_checks,                             if (fams & 1 != 0) "ipv4" else "",
-                if (fams == 3) "," else "",                      if (fams & 2 != 0) "ipv6" else "",
-                @as(u64, l.health.min_checks) * @popCount(fams),
-            });
-        }
-    }
-
     /// Logs what the start acquired, with the bounds that follow from it.
     pub fn reportAcquired(self: Plan, a: Acquired) void {
         const b = a.bounds();
@@ -147,7 +123,7 @@ pub const Plan = struct {
         const ports = if (a.source_ports) |r| std.mem.print(&pb, "{d}-{d}", .{ r.lo, r.hi }) catch "?" else "unknown";
         const nports = if (a.source_ports) |r| std.mem.print(&nb, "{d}", .{r.count()}) catch "?" else "unknown";
         const basis = if (b.descriptors_free == null) "limit_only" else "snapshot";
-        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every listener, and the source ports with every socket in this network namespace: none is reserved but the control check slots held for the listeners with health_min_checks", .{
+        sys.info("resources acquired: workers={d}/{d} tcp_slots={d} udp_slots={d} buffers={d} nofile={d} descriptors_in_use={s} descriptors_free={s} tcp_relays_at_most={d} udp_sessions_at_most={d} source_ports={s} source_port_count={s} descriptor_ceiling={s} control_check_slots={d}; after the listeners and any stats endpoint are bound, before unfunded probes; the descriptors and source ports are shared by every listener, and the source ports with every socket in this network namespace: none is reserved but the check slot held for each address family with health checks", .{
             a.workers_running, self.cfg.workers,     a.tcp_slots,            a.udp_slots, a.buffers, a.nofile, in_use,
             free,              b.tcp_relays_at_most, b.udp_sessions_at_most, ports,       nports,    basis,    a.control_slots,
         });
@@ -268,7 +244,7 @@ pub const Acquired = struct {
     descriptors_in_use: ?u64,
     /// `net.ipv4.ip_local_port_range`; null when it cannot be read.
     source_ports: ?sys.PortRange,
-    /// Check slots held for health checks (#171): a descriptor and a TCP
+    /// Check slots that health checks hold (#171): a descriptor and a TCP
     /// source port each, in the snapshot above.
     control_slots: u64 = 0,
 
@@ -301,8 +277,7 @@ pub const Acquired = struct {
 /// per CPU) in place. Refuses, logging every reason, when two endpoints would
 /// claim the same traffic, when there are more workers than a run starts, when
 /// `reuseport_steer` cannot hold whatever the kernel says, when `stop_timeout`
-/// leaves the drain no room (`boundsHold`), when a listener asks for checks
-/// that cannot be funded (`checksFunded`), or when a `max_source_ports` leaves
+/// leaves the drain no room (`boundsHold`), or when a `max_source_ports` leaves
 /// it no port or is not a UDP listener's (`portLimitsHold`).
 pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     if (cfg.workers == 0) cfg.workers = host.cpus;
@@ -323,7 +298,6 @@ pub fn compile(cfg: *config.Config, host: Host) Error!Plan {
     }
     if (!steeringPossible(cfg, cfg.workers, host.cpus)) refused = true;
     if (!boundsHold(cfg)) refused = true;
-    if (!checksFunded(cfg)) refused = true;
     if (!portLimitsHold(cfg)) refused = true;
     if (refused) return error.PlanRefused;
     return .{ .cfg = cfg };
@@ -364,30 +338,6 @@ fn portLimitsHold(cfg: *const config.Config) bool {
             sys.err("{s}: max_source_ports 0 would refuse every flow, for each has a source port of its own. Give it at least 1, or remove it for no limit", .{who});
             ok = false;
         }
-    }
-    return ok;
-}
-
-/// The listeners' `health_min_checks` against their own checks and the
-/// checker; logs why not.
-fn checksFunded(cfg: *const config.Config) bool {
-    var ok = true;
-    var funded: u64 = 0;
-    var unfunded: u64 = 0;
-    for (cfg.listeners) |*l| {
-        const n = l.health.min_checks;
-        if (!l.health.enabled) {
-            if (n == 0) continue;
-            var lb: [128]u8 = undefined;
-            sys.err("{s}: health_min_checks {d} funds health checks, but the listener has none: add `health on`, or remove it", .{ (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb), n });
-            ok = false;
-        } else if (n == 0) {
-            unfunded += 1;
-        } else funded += @as(u64, n) * @popCount(control.familiesOf(l));
-    }
-    if (funded + unfunded > health.MAX_IN_FLIGHT) {
-        sys.err("the listeners fund {d} check slots in all (health_min_checks for each address family), and {d} unfunded checked listeners keep one check each: more than the {d} checks the health checker keeps in flight", .{ funded, unfunded, health.MAX_IN_FLIGHT });
-        ok = false;
     }
     return ok;
 }
@@ -791,75 +741,4 @@ test "one limit of source ports is shared by all workers, and a run without any 
     // Each on cache lines of its own.
     try testing.expect(@intFromPtr(&shared.port_limits[1].used) % std.atomic.cache_line == 0);
     try testing.expect(@sizeOf(reuse.PortLimit) % std.atomic.cache_line == 0);
-}
-
-// Control minimum (#171), through `config.parse`, `compile` and the
-// acquisition startup makes from the same plan.
-
-test "health_min_checks must fund checks the listener makes and the checker can keep in flight" {
-    for ([_][]const u8{
-        // the listener makes none
-        "listen udp :53 { health_min_checks 2 server 10.0.0.1:1 }",
-        // 2 families x 128 slots and one unfunded checked listener: 257 > 256
-        "listen udp :53 { health on health_min_checks 128 server 10.0.0.1:1 server [2001:db8::1]:1 }\nlisten tcp :80 { health on server 10.0.0.1:1 }",
-        // so do two listeners' together
-        "listen udp :53 { health on health_min_checks 128 server 10.0.0.1:1 }\nlisten tcp :80 { health on health_min_checks 129 server 10.0.0.1:1 }",
-        "listen udp :53 { health on health_min_checks 4294967295 server 10.0.0.1:1 server [2001:db8::1]:1 }",
-    }) |text| expectRefused(text) catch |e| {
-        std.debug.print("not refused:\n{s}\n", .{text});
-        return e;
-    };
-    // At the edge: 2 x 127 slots and two unfunded checked listeners are 256.
-    var edge = try compileText("listen udp :53 { health on health_min_checks 127 server 10.0.0.1:1 server [2001:db8::1]:1 }\nlisten tcp :80 { health on server 10.0.0.1:1 }\nlisten tcp :81 { health on server 10.0.0.1:1 }", four_cpus);
-    edge.deinit();
-}
-
-test "what a funded listener asks for is acquired as held sockets that nothing else can bind" {
-    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
-    var cfg = try compileText("listen udp 127.0.0.1:53 { health on health_min_checks 2 server 127.0.0.1:1 server 127.0.0.1:2 }\nlisten tcp 127.0.0.1:80 { health on server 127.0.0.1:3 }", four_cpus);
-    defer cfg.deinit();
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    var stop = std.atomic.Value(bool).init(false);
-    const run = try (Plan{ .cfg = &cfg }).share(arena.allocator(), &stop);
-    var held = try control.Control.init(arena.allocator(), &cfg, run.groups);
-    // Planned, not held: nothing is bound until the plan's ports are.
-    try testing.expectEqual(@as(u64, 0), held.held());
-    held.acquire();
-    // One pool, for the first listener's IPv4 checks; the other funds none.
-    try testing.expectEqual(@as(usize, 1), held.pools.len);
-    const pool = &held.pools[0];
-    try testing.expectEqualStrings("udp/127.0.0.1:53", pool.listener);
-    try testing.expectEqual(@as(u32, 2), pool.requested());
-    try testing.expectEqual(@as(u32, 2), pool.acquired.load(.monotonic));
-    try testing.expectEqual(upstream.Unissued.none, pool.unavailableReason());
-    try testing.expectEqual(@as(u64, 2), held.held());
-    // Each slot is a socket bound to a port of its own, and no other socket
-    // can bind that port, with SO_REUSEADDR or without.
-    try testing.expect(pool.slots[0].port != pool.slots[1].port);
-    for (pool.slots) |slot| {
-        try testing.expectEqual(slot.port, (try sys.localAddr(slot.fd)).port);
-        for ([_]i32{ 0, 1 }) |shared| {
-            const other = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-            defer sys.closeFd(other);
-            try sys.setOpt(other, sys.SOL_SOCKET, linux.SO.REUSEADDR, shared);
-            try testing.expectError(error.Sys, sys.bind(other, .{ .family = linux.AF.INET, .port = slot.port }));
-        }
-    }
-    // Granted and returned balance, and a returned slot keeps its port.
-    const k = pool.take().?;
-    const port = pool.slots[k].port;
-    try testing.expectEqual(@as(u32, 1), pool.in_use.load(.monotonic));
-    pool.give(k);
-    try testing.expectEqual(pool.granted.load(.monotonic), pool.returned.load(.monotonic));
-    try testing.expectEqual(port, (try sys.localAddr(pool.slots[k].fd)).port);
-    // Closing returns the ports to the namespace.
-    const ports = [2]u16{ pool.slots[0].port, pool.slots[1].port };
-    held.close();
-    try testing.expectEqual(@as(u32, 0), pool.acquired.load(.monotonic));
-    for (ports) |p| {
-        const again = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
-        defer sys.closeFd(again);
-        try sys.bind(again, .{ .family = linux.AF.INET, .port = p });
-    }
 }

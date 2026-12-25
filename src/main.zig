@@ -358,19 +358,15 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
 
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
-    // --- control capacity (#171) ---------------------------------------
-    // The check slots listeners asked for, planned here and acquired
-    // below, once the plan's own ports are bound.
-    var held_control = control.Control.init(gpa, cfg, shared.groups) catch |e| {
-        inherited.release();
-        return e;
-    };
-    defer held_control.close();
+    // The sockets that health checks hold in reserve (#171), acquired below,
+    // once the plan's own ports are bound.
+    var slots = control.wantedBy(cfg);
+    defer control.close(&slots);
     const registry = metrics.Registry{
         .workers = stats,
         .start_ms = sys.nowMs(),
         .groups = shared.groups,
-        .control = held_control.pools,
+        .slots = &slots,
         .port_limits = shared.port_limits,
         .worker_counts = &shared.worker_counts,
     };
@@ -389,7 +385,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // is bound before any check slot, with the plan's listeners, so a slot's
     // bind(0) cannot take it (#171).
     var aux = Auxiliaries{
-        .checker = .{ .shared = &shared, .control = &held_control },
+        .checker = .{ .shared = &shared, .slots = &slots },
         .stats = .{ .reg = &registry, .addr = cfg.stats orelse .{}, .stop = &g_stop },
         .stop = &g_stop,
     };
@@ -408,8 +404,8 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // Held from here to the stop: no worker serves yet, so Data has not
     // taken what is free. What cannot be held now is said, and the checker
     // asks for it again.
-    held_control.acquire();
-    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, held_control.held()));
+    control.acquire(&slots);
+    run_plan.reportAcquired(acquired(owned_workers.acquired(), nofile, control.count(&slots)));
     // Each worker took its own reference to every borrowed socket while it
     // was prepared, before staging; a staged worker holds that reference
     // until it is activated or abandoned. The run's own descriptors would otherwise keep a
