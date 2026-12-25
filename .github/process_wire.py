@@ -238,7 +238,7 @@ ISOLATION_FAULTS = dict(
     both_mixed='alter misdeliver twice forget half_rate', stuck_tcp='cut_stuck', burst='kernel_buffer roomy_control uncounted')
 PORT_LIMIT_FAULTS = dict(
     flood_2w='one_more no_flood stranger swallow late alter uncounted linger killed no_route', flood_unlimited='wide_range',
-    cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young', refused_config='valid')
+    cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young fewer', refused_config='valid')
 ADAPTER_PATCH = 'test/wire/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.

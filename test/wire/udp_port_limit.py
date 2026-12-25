@@ -95,6 +95,7 @@ FAULTS = {
     'leak': ('refused_connect', 'nothing_held_after_the_refusals the_limit_is_let_in_after_them'),
     'other_reason': ('refused_connect', 'refused_for_their_own_reasons'),
     'none_too_young': ('earlier_run', 'too_young_ports_count refused_while_they_rest'),
+    'fewer': ('earlier_run', 'too_young_ports_count the_limit_is_let_in_once_they_have_rested'),
     'valid': ('refused_config', 'exit_2 says_why nothing_bound'),
 }
 now = time.monotonic
@@ -566,7 +567,7 @@ def earlier_run(b, row, check, pre, fault):
     if fault == 'none_too_young':
         time.sleep(3)
     began = now()
-    b.zl4(limit)
+    b.zl4(limit - (fault == 'fewer'))
     b.start('watcher', watcher, b.lab.fds['H'])
     b.ask('watcher', None)
     row['at_first'] = let_in(b, 3 * limit)

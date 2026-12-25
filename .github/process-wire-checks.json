@@ -513,7 +513,7 @@
   ],
   "negative_udp_port_limit": [
    {
-    "cases": "one_more no_flood stranger swallow late alter uncounted linger killed no_route wide_range one_less rested leak other_reason none_too_young valid",
+    "cases": "one_more no_flood stranger swallow late alter uncounted linger killed no_route wide_range one_less rested leak other_reason none_too_young fewer valid",
     "checks": [
      "its_checks_red_and_no_others",
      "one_row",
