@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""#188 Process / Wire. Run via udp_accounting.sh ZL4 OUT.jsonl CASE."""
+"""#188 Process / Wire. Run via udp_accounting.sh ZL4 OUT.jsonl CASE [FAULT].
+
+`delayed` reads the account while 16 replies are between their receive and
+their completion. No send waits for room (the owner's decision of 2026-12-25),
+so nothing on the wire keeps them there: the worker is held at its system calls
+(worker_trace.py), first with the 16 sends queued, then with them delivered and
+their completions unread. FAULT `released` lets it go before the first reading,
+and the case must fail.
+"""
 import ctypes
 import errno
 import hashlib
@@ -17,8 +25,11 @@ import sys
 import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import worker_trace  # noqa: E402  delayed: the held worker
 
-BIN, CASE = sys.argv[1:]
+
+BIN, CASE, FAULT = (sys.argv[1:] + [''])[:3]
 VIP = ('127.0.0.1', 63000)
 STATS = ('127.0.0.1', 63001)
 SERVER = ('127.0.0.1', 63002)
@@ -87,7 +98,7 @@ def check(m, direction, received, queued, completed, failures=None, **rejected):
         expect(m, key('rejected', direction, reason), rejected.get(reason, 0))
     require(received == queued + sum(rejected.values()), 'unbalanced intake')
     failures = failures or {}
-    for reason in ('message_size', 'local_resource', 'interrupted', 'socket', 'short'):
+    for reason in ('message_size', 'send_buffer_full', 'local_resource', 'interrupted', 'socket', 'short'):
         expect(m, key('failed', direction, reason), failures.get(reason, 0))
     expect(m, key('cancelled', direction), 0)
     require(queued == completed + sum(failures.values()), 'unbalanced terminal outcomes')
@@ -236,35 +247,46 @@ def verify_local_connect(m):
     check(m, 'down', 0, 0, 0)
 
 
+def between(m):
+    """All 16 taken in and none settled: each holds its buffer."""
+    expect(m, 'udp_packets_down', 16)
+    for name, n in (('received', 16), ('pending', 16), ('local_completed', 0), ('deferred', 0)):
+        expect(m, key(name, 'down'), n)
+    expect(m, 'bufs_held', 16)
+
+
 def delayed(client, server):
     client.sendto(b'open', VIP)
     peer = receive(server, b'open')
-    for i in range(16):
-        server.sendto(bytes([i]) * 1200, peer)
-    # Two reads before significant credit returns. Refuse a run where the
-    # intended pressure didn't happen, even if the final totals are right.
-    # All sixteen are taken in at once, but not at this instant.
-    end = time.monotonic() + .3
-    while True:
-        time.sleep(.03)
-        if scrape()['udp_packets_down'] == 16 or time.monotonic() > end:
-            break
-    ROW['during'] = [scrape(), scrape()]
-    for sample in ROW['during']:
-        require(sample['bufs_held'] >= 8, 'delayed completion precondition')
-        expect(sample, 'udp_packets_down', 16)
-    remaining = set(range(16))
-    while remaining:
-        data, addr = client.recvfrom(65536)
-        require(addr == VIP and len(data) == 1200 and data == data[:1] * len(data), 'wrong reply or source')
-        remaining.remove(data[0])
-        ROW['receipts'].append([time.monotonic_ns(), addr, len(data), data[0]])
+    (tid,) = worker_trace.worker_tids(ROW['pid'], 1)
+    tracer = worker_trace.WorkerTracer(tid).attach()
+    try:
+        # Whatever the request still owed is settled before the 16 are sent.
+        tracer.hold('entry')
+        require(scrape()[key('local_completed', 'up')] == 1, 'the request has settled')
+        for i in range(16):
+            server.sendto(bytes([i]) * 1200, peer)
+        tracer.hold('exit')    # the kernel has put them into 16 buffers
+        if FAULT == 'released':
+            tracer.release()
+            time.sleep(.1)
+        else:
+            tracer.hold('entry')   # and zl4 has queued their sends
+        ROW['during'] = [scrape()]
+        between(ROW['during'][0])
+        require(not select.select([client], [], [], 0)[0], 'delayed completion precondition')
+        tracer.hold('exit')    # the kernel has sent them, which zl4 has not read
+        remaining = set(range(16))
+        while remaining:
+            data, addr = client.recvfrom(65536)
+            require(addr == VIP and len(data) == 1200 and data == data[:1] * len(data), 'wrong reply or source')
+            remaining.remove(data[0])
+            ROW['receipts'].append([time.monotonic_ns(), addr, len(data), data[0]])
+        ROW['during'].append(scrape())
+        between(ROW['during'][1])
+    finally:
+        tracer.detach()
     quiet(client, server)
-    for sample in ROW['during']:
-        pending = sample[key('pending', 'down')]
-        require(pending >= 8, 'missing pending sends')
-        expect(sample, key('local_completed', 'down'), 16 - pending)
-        expect(sample, key('deferred', 'down'), 0)
 
 
 def verify_delayed(m):
@@ -323,7 +345,6 @@ drain_timeout 2s
 listen udp {endpoint(VIP)} {{
  idle_timeout 0
  rcvbuf {4096 if CASE in ('kernel', 'unknown') else 0}
- sndbuf {1 if CASE == 'delayed' else 0}
  server {endpoint(SERVER)}
 }}
 '''
