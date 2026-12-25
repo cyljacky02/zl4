@@ -1,5 +1,7 @@
 # #184 matched-cost contract v3: prober timing repair (lab only)
 
+*(2026-12-25: the paths under `docs/research/data/` and the drivers in `test/wire/` that this contract names are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 New immutable version, committed **before any counted row**. It supersedes
 the [v2 contract](2026-12-21-issue184-matched-cost-contract-v2.md) (`bcc0495`)
 only in the protected prober's send timing. Everything in the

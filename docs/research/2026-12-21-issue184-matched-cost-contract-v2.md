@@ -1,5 +1,7 @@
 # #184 matched-cost contract v2: observer repair (lab only)
 
+*(2026-12-25: the paths under `docs/research/data/` and the drivers in `test/wire/` that this contract names are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 New immutable version of the frozen
 [ab9672d contract](2026-12-21-issue184-matched-cost-contract.md), committed
 **before any v2 candidate row**. Authority: the 2026-12-21 standing decision

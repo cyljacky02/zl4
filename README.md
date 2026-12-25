@@ -341,8 +341,9 @@ of that comparison `D` delivered more useful bytes, 8% more in total, and `Dd`
 more useful datagrams, 11% more, with a third fewer late ones (1,206 against
 1,888). Both kept every quiet message inside 50 ms, and neither won outright.
 Take `Dd` where small datagrams matter more than volume. (Record:
-`docs/research/data/2026-12-21-issue184-matched-cost-v3/README.md`; one arm64
-guest, a 1 Mbit/s shaped path.)
+`2026-12-21-issue184-matched-cost-v3` in the
+[evidence archive](docs/research/2026-12-25-issue167-evidence-archive.md); one
+arm64 guest, a 1 Mbit/s shaped path.)
 
 The bound this profile is held to is that of the
 [acceptance contract](docs/research/2026-12-22-issue185-contract.md). While

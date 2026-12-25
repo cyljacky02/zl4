@@ -1,5 +1,7 @@
 # #185 contract: quiet services beside sustained overload
 
+*(2026-12-25: the drivers in `test/wire/` that this contract names are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 Committed before any counted row. It fixes what zl4 promises for the opt-in
 profile of the README ("Isolating a quiet service from a busy one"), how that
 is measured, and what makes a row invalid. The numbers are the closing

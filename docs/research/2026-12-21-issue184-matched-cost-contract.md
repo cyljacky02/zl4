@@ -1,5 +1,7 @@
 # #184 follow-up contract: matched-cost retention comparison (lab only)
 
+*(2026-12-25: the record of this contract and the drivers and patches it names in `test/wire/` are no longer in the tree. The [evidence archive](2026-12-25-issue167-evidence-archive.md) says in which commit they are. The text below is unchanged.)*
+
 Committed **before any candidate measurement** of this comparison. Authorized
 by the 2026-12-21 standing decision (one new predeclared local comparison:
 direct retention, socket tuning and bounded detachment, plus a separate
