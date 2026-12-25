@@ -49,17 +49,24 @@ loop: a message's time counts from when it was due, not from when it was sent.
 
 | Workload | What | Cells |
 | --- | --- | --- |
-| W1 | one service, a staircase of rates: datagrams of 64 and 1,400 B, TCP exchanges of 64 B, 64 KiB up, 64 KiB down, new connections | 24 |
-| W2 | a quiet TCP and a quiet UDP service, 500 messages/s each, alone (`base`) and beside: one UDP listener at 250,000/s (`o1`), two at 150,000/s (`o2`), 40,000 new connections/s (`oc`), slow TCP readers (`st`), slow UDP clients on a busy listener (`sx`), and `o2`, `st` and `sx` at once (`all`) | 28 |
-| W3 | the quiet services through 3 s of light load, 4 s of overload and 8 s after it, UDP or new connections | 8 |
+| W1 | one service, a staircase of rates: datagrams of 64 and 1,400 B, TCP exchanges of 64 B, 64 KiB up, 64 KiB down, new connections | 36 |
+| W2 | a quiet TCP and a quiet UDP service, 500 messages/s each, alone (`base`) and beside: one UDP listener at 250,000/s (`o1`), two at 150,000/s (`o2`), 40,000 new connections/s (`oc`), slow TCP readers (`st`), slow UDP clients on a busy listener (`sx`), and `o2`, `st` and `sx` at once (`all`) | 35 |
+| W3 | the quiet services through 3 s of light load, 4 s of overload and 8 s after it, UDP or new connections | 10 |
 
 The slow UDP clients are 256, asking for 8,000 replies/s of 1,400 B. The number
 comes from when a zl4 reply waited for room, at most 64 of them per client: it
 took that many clients to fill its 8,192 relay buffers.
 
-60 cells of the plan, five valid repetitions of each. `plan.json` is the plan
-the driver reads. One service cannot be split between two processes, so W1 has
-no `zl4-2p`.
+81 cells of the plan, five valid repetitions of each. `plan.json` is the plan
+the driver reads.
+
+| Contender | What |
+| --- | --- |
+| `zl4`, `zl4-aa` | the candidate with its defaults, twice: what a difference of nothing looks like |
+| `zl4-main` | `dba2290b`, where this work started. A UDP send waits for room there |
+| `zl4-cell` | `f2a351e7`, the cell version, every busy UDP listener in one enforced cell, as it was judged |
+| `nginx` | tuned, below |
+| `direct` | W1 only: no proxy. What the load side can do |
 
 ### NGINX, tuned
 
@@ -81,12 +88,13 @@ connections/s the quiet services got 264 and 271 of 1,500 messages on time,
 against all of them with it off, while memory reached 670 MiB. This comparison
 is about the quiet services. `nginx-alt` in `run.py smoke` is the other setting.
 
-Socket buffers are the kernel's defaults for every contender.
+Socket buffers are each contender's own defaults: the kernel's, but for the
+candidate's UDP sockets, which ask for 512 KiB to send from (`sndbuf`).
+`../udp/burst.py` compares equal buffers.
 
 Every zl4 process has a `udp_reuse_dir` of its own, empty at the start of each
-cell. `zl4-2p` needs that: with the default directory for both, the second
-process finds the first one's record in use and opens no UDP flow for
-`udp_reuse_after`.
+cell: another run's record would hold back the ports it used. `zl4-main` has no
+such record.
 
 ### One account for all
 
@@ -134,8 +142,7 @@ messages offered, and every figure that the contract asks for.
 | Replacement of the binary | the successor starts after the exit | overlapping |
 | Health checks | active | passive only, in this build |
 
-None of these is measured or scored. `zl4-2p` has no common policy, stop,
-limit or metrics; what it costs an operator is not measured either.
+None of these is measured or scored.
 
 ### Limits
 

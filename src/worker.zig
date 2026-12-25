@@ -21,10 +21,8 @@ const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const port_search = @import("port_search.zig");
 const reuse = @import("reuse.zig");
-const recovery = @import("recovery.zig");
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
-const budget = @import("budget.zig");
 pub const evidence_capacity = @import("build_options").evidence_events;
 pub const evidence_enabled = evidence_capacity != 0;
 
@@ -162,17 +160,14 @@ pub const Shared = struct {
     /// Per listener, for the whole run: whether it is borrowed. Empty when
     /// none is.
     borrowed: []const bool = &.{},
-    /// The enforced cells' budgets and each worker's ledger (#182);
-    /// inactive when no cell is enforced.
-    budgets: budget.Budgets = .{},
     /// When a UDP source port may carry another flow (reuse.zig).
     ports: reuse.Rule = .{},
+    /// Each listener's `max_source_ports`, for all workers together; empty
+    /// when none has one.
+    port_limits: []reuse.PortLimit = &.{},
     /// The ports the kernel may choose for a UDP flow, read at the start:
     /// where a worker may guess one (`port_search.Neighbour`).
     automatic_ports: sys.AutomaticPorts = .{},
-    /// Every worker's Recovery reservations for the cells that fund them
-    /// (#173); empty when none does.
-    recovery: recovery.Pools = .{},
     /// Started and serving workers, for the metrics (#167 G3, #178).
     worker_counts: metrics.WorkerCounts = .{},
 };
@@ -363,8 +358,6 @@ pub const Worker = struct {
     ports: reuse.Ports = .{},
     /// The same for TCP connects, whose search the ring makes.
     connect_searches: port_search.Connects = .{},
-    /// What this worker holds for UDP binding replacements (recovery.zig).
-    recovery: recovery.State = .{},
     sample_listener: usize = 0,
     sample_session: u32 = 0,
     draining: bool = false,
@@ -438,7 +431,7 @@ pub const Worker = struct {
                 .defer_accept = lc.defer_accept,
                 .fastopen = lc.fastopen,
                 .rcvbuf = lc.rcvbuf,
-                .sndbuf = lc.sndbuf,
+                .sndbuf = lc.sendBuffer(),
                 .transparent = lc.transparent,
                 .notsent_lowat = lc.notsent_lowat,
             });
@@ -526,10 +519,8 @@ pub const Worker = struct {
         if (self.has_udp) {
             try self.sessions.init(per_worker);
             self.stats.udp_sessions_allocatable.set(per_worker);
-            try self.ports.init(&self.shared.ports);
+            try self.ports.init(&self.shared.ports, self.shared.port_limits);
             try self.sess_wheel.init(1024, cfg.tick_ms, sys.nowMs());
-            // Planned; main acquires them before activation.
-            self.recovery.pools = self.shared.recovery.ofWorker(self.id);
             const nbuckets = std.math.ceilPowerOfTwo(u32, per_worker * 2) catch 4096;
             // A power of two of u32s ends on the alignment `ReplyMsg` needs.
             const bucket_bytes = std.mem.alignForward(usize, @as(usize, nbuckets) * @sizeOf(u32), @alignOf(udp.ReplyMsg));
@@ -703,6 +694,14 @@ pub const Worker = struct {
     /// for final completions and fails instead (#189, #155).
     pub const retire_grace_ms: u64 = 2_000;
 
+    /// Idle sessions one lap looks at (`expire`). Each it ends cancels a
+    /// receive, whose completion is task work, and one enter that asks for
+    /// no more runs about 20 of those on recent kernels (6.18): what arrives
+    /// meanwhile queues behind the rest. 64 a lap kept a flow waiting as long
+    /// as all at once, a p99 of 10 ms beside 15,000 new flows a second; 16 a
+    /// lap, 0.4 ms (6.12: 3.4 ms either way, 11 ms all at once).
+    pub const sessions_per_lap: u32 = 16;
+
     /// How long a judgement may wait for a lap that brings nothing (`judge`).
     /// A drain's may come behind another: together at most a fifth of the room
     /// `stop_timeout` has past `drain_timeout` (`plan.stop_room_ms`).
@@ -755,8 +754,6 @@ pub const Worker = struct {
     /// task (ADR-0003, Issue 118). Closing the ring then releases whatever
     /// else the worker registered on it, NAPI included.
     pub fn deinit(self: *Worker) void {
-        // The drain returned these already, unless the worker never served.
-        recovery.close(self);
         // Drain has closed these already, unless `init` failed.
         for (self.listeners) |*l| {
             if (l.fd >= 0) sys.closeFd(l.fd);
@@ -773,6 +770,7 @@ pub const Worker = struct {
         self.conns.deinit();
         self.sessions.deinit();
         self.ports.deinit();
+        self.stats.udp_ports_resting.set(0);
         self.sends.deinit();
         self.conn_wheel.deinit();
         self.sess_wheel.deinit();
@@ -795,17 +793,10 @@ pub const Worker = struct {
     /// worker is the sole issuer; until the next dispatch or reservation,
     /// nothing can consume this room. A synchronous transaction can then
     /// use the normal submission owners, within its checked entry budget.
-    /// Leaves the entries Recovery's reservations keep (recovery.zig), which
-    /// makes a difference only while the ring does not drain.
     pub fn ensureSqRoom(self: *Worker, n: u32) bool {
-        return self.ensureSqRoomKeeping(n, self.recovery.sq_keep);
-    }
-
-    /// `ensureSqRoom`, leaving `keep` entries free beyond the `n` asked for.
-    pub fn ensureSqRoomKeeping(self: *Worker, n: u32, keep: u32) bool {
         const entries: u32 = @intCast(self.ring.sq.sqes.len);
         var attempts: u8 = 0;
-        while (entries - self.ring.sq_ready() < n + keep) : (attempts += 1) {
+        while (entries - self.ring.sq_ready() < n) : (attempts += 1) {
             if (attempts < 64) {
                 if (self.ring.submit()) |_| continue else |_| {}
             }
@@ -1231,13 +1222,6 @@ pub const Worker = struct {
         }
     }
 
-    /// Would a new receive pass buffer admission immediately, without
-    /// parking? A prospective replacement can ask before committing (#172).
-    /// This reserves nothing; SQ room and relay eligibility are separate.
-    pub fn canArmNewReceive(self: *const Worker) bool {
-        return self.parked.canAdmitNew(self.br.available());
-    }
-
     /// Whether the receive `node` names is to be submitted now. One due while
     /// userspace holds every buffer would fail ENOBUFS at once, because
     /// io_uring picks the buffer before it looks for data: it parks instead,
@@ -1311,9 +1295,8 @@ pub const Worker = struct {
             self.completeLap(&cqes, entered);
             self.stats.bufs_held.add(@as(i64, self.br.held) - self.stats.bufs_held.get());
             self.stats.conns_live.add(@as(i64, self.conns.live) - self.stats.conns_live.get());
-            // A completion queue that overflows is stashed by the kernel
-            // rather than dropped (IORING_FEAT_NODROP), but it costs an extra
-            // copy and signals the ring is undersized for the load.
+            // Completions lost, not kept aside: with IORING_FEAT_NODROP the
+            // kernel counts one here only when it had no memory to keep it.
             const ovf: i64 = @intCast(@atomicLoad(u32, self.ring.cq.overflow, .monotonic));
             self.stats.cq_overflow.add(ovf - self.stats.cq_overflow.get());
 
@@ -1514,21 +1497,29 @@ pub const Worker = struct {
             }
         } else if (came != 0 and self.now < self.judge_by) return;
         self.judge_by = 0;
-        self.expire();
+        if (self.expire()) {
+            // More is due: the next lap goes on, behind what has come, and
+            // does not sleep first. It is judged as of the same time.
+            self.judge_by = self.now;
+            return;
+        }
         if (self.draining and self.judged_at >= self.drain_deadline) self.forceClose();
     }
 
     /// For tests that turn no laps: `judge`, with nothing left to come.
     pub fn judgeNow(self: *Worker) void {
         self.judge(0);
-        if (self.judge_by != 0) self.judge(0);
+        while (self.judge_by != 0) self.judge(0);
     }
 
-    /// Look at what the wheels hold for the ticks up to `judged_at`.
-    fn expire(self: *Worker) void {
+    /// Look at what the wheels hold for the ticks up to `judged_at`, but at no
+    /// more than `sessions_per_lap` sessions, so that a flood of short flows
+    /// that end together does not make every other flow of the worker wait.
+    /// Whether more is due.
+    fn expire(self: *Worker) bool {
         self.noteUntaken();
         if (self.has_tcp) {
-            var idx = self.conn_wheel.advance(self.conns.items, self.judged_at);
+            var idx = self.conn_wheel.advance(self.conns.items, self.judged_at, NIL);
             while (idx != NIL) {
                 const next = self.conns.at(idx).wheel_next;
                 tcp.onTimeout(self, idx);
@@ -1536,13 +1527,15 @@ pub const Worker = struct {
             }
         }
         if (self.has_udp) {
-            var idx = self.sess_wheel.advance(self.sessions.items, self.judged_at);
+            var idx = self.sess_wheel.advance(self.sessions.items, self.judged_at, sessions_per_lap);
             while (idx != NIL) {
                 const next = self.sessions.at(idx).wheel_next;
                 udp.onTimeout(self, idx);
                 idx = next;
             }
+            return self.sess_wheel.due(self.judged_at);
         }
+        return false;
     }
 
     /// Batch intake shared by the ring loop and deterministic fixtures. Every
@@ -1721,7 +1714,6 @@ pub const Worker = struct {
         if (self.has_udp) {
             udp.sampleTick(self);
             udp.freePorts(self, udp.PORTS_PER_TICK);
-            recovery.retry(self);
         }
         // A listener whose accept ran out of descriptors is armed again here.
         // So is one the ring refused, though the end of the lap would do it
@@ -1791,9 +1783,6 @@ pub const Worker = struct {
         if (self.draining) return;
         self.draining = true;
         self.drain_deadline = self.now + self.shared.cfg.drain_timeout_ms;
-        // First: no submission names what they hold, and their slots are no
-        // sessions, neither to the line below nor to the drain (#173).
-        recovery.close(self);
         sys.receipt("worker {d}: draining {d} connections, closing {d} udp sessions", .{
             self.id, self.conns.live, self.sessions.live,
         });
@@ -3218,8 +3207,6 @@ const Fixture = struct {
     shared: Shared,
     lc: config.Listener,
     servers: [2]config.Server,
-    /// The listener's cell, when a test gives it one (`Options.cell`).
-    cells: [1]config.Cell = undefined,
     listeners: [1]Listener,
     buckets: [4]u32 = @splat(NIL),
     w: Worker,
@@ -3232,9 +3219,7 @@ const Fixture = struct {
         backends: u16 = 1,
         sq_entries: u16 = 16,
         sessions: u32 = 2,
-        /// A cell for the listener, compiled by the plan with it (#182).
-        cell: ?config.Cell = null,
-        listener_max_buffers: ?u32 = null,
+        max_source_ports: ?u32 = null,
     };
 
     fn init(fx: *Fixture, opts: Options) !void {
@@ -3248,7 +3233,7 @@ const Fixture = struct {
             .cfg = .{ .arena = std.heap.ArenaAllocator.init(std.heap.page_allocator), .tick_ms = 10, .workers = 1 },
             .stats = undefined,
             .shared = undefined,
-            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin },
+            .lc = .{ .proto = opts.proto, .idle_timeout_ms = 0, .balance = .round_robin, .max_source_ports = opts.max_source_ports },
             .servers = .{ .{ .addr = backends[0], .gid = 0 }, .{ .addr = backends[1], .gid = 1 } },
             .listeners = undefined,
             .w = undefined,
@@ -3257,12 +3242,6 @@ const Fixture = struct {
         fx.lc.servers = fx.servers[0..opts.backends];
         fx.cfg.listeners = (&fx.lc)[0..1];
         fx.cfg.servers = fx.servers[0..opts.backends];
-        if (opts.cell) |c| {
-            fx.cells = .{c};
-            fx.cfg.cells = &fx.cells;
-            fx.lc.cell = c.name;
-            fx.lc.max_buffers = opts.listener_max_buffers;
-        }
         const run_plan = try @import("plan.zig").compile(&fx.cfg, .{ .cpus = 1 });
         fx.shared = try run_plan.share(fx.cfg.arena.allocator(), &fx.stop);
         fx.stats = &fx.shared.stats[0];
@@ -3666,13 +3645,6 @@ fn sessionWaitsForEverySubmission(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
-test "an enforced cell sheds whole what its budgets would exceed and releases each send once, retiring included" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 2, .max_pending = 3, .max_flows = 1 },
-    }, budgetedSession);
-}
-
 /// Every send queued for session 0 towards its client, oldest first.
 fn queuedReplies(w: *Worker, out: *[8]UD) []UD {
     var n: usize = 0;
@@ -3686,105 +3658,11 @@ fn queuedReplies(w: *Worker, out: *[8]UD) []UD {
     return out[0..n];
 }
 
-fn budgetedSession(fx: *Fixture) !void {
-    const w = &fx.w;
-    const b = &w.shared.budgets;
-    try std.testing.expect(b.active);
-    const led = &b.ledgers[0];
-    const cell = &led.cells[0];
-    const down = fx.stats.udp(.down);
-    const budget_shed = @backingInt(metrics.UdpRejection.budget);
-
-    // The first datagram opens a binding, which holds the cell's one flow
-    // credit, and its send holds a buffer and an operation.
-    const client = try sys.Addr.parse("127.0.0.1:4000");
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
-    const s = w.sessions.at(0);
-    const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
-    const send = UD{ .op = .udp_send_up, .idx = 0, .gen = s.gen, .aux = 0 };
-    try std.testing.expect(queuedFor(w, send) != null);
-    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), cell.held.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.pending.get());
-    try std.testing.expectEqual(@as(u64, 4), cell.pendingBytes());
-    s.asked = true; // an earlier request of the flow has been sent
-
-    // A reply takes the second buffer; a third would exceed max_buffers 2,
-    // so it is shed whole: nothing queued, its buffer straight back.
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
-    const tail = w.ring.sq.sqe_tail;
-    w.dispatch(posted(recv, 1200, F_MORE | F_BUFFER | (2 << shift)));
-    try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
-    try std.testing.expectEqual(@as(u64, 1), down.rejected.counts[budget_shed].get());
-    try std.testing.expectEqual(@as(u64, 1), led.shedCount(0, .{ .scope = .cell, .kind = .buffers }));
-    try std.testing.expectEqual(@as(u32, 2), w.br.held);
-    try std.testing.expectEqual(@as(u32, 2), cell.held.get());
-
-    // An empty reply holds no buffer but is an operation: the third fits
-    // max_pending 3, a fourth does not.
-    w.dispatch(posted(recv, 0, 0));
-    try std.testing.expectEqual(@as(u32, 3), cell.pending.get());
-    try std.testing.expectEqual(@as(u32, 2), cell.held.get());
-    w.dispatch(posted(recv, 0, 0));
-    try std.testing.expectEqual(@as(u64, 2), down.rejected.counts[budget_shed].get());
-    try std.testing.expectEqual(@as(u64, 1), led.shedCount(0, .{ .scope = .cell, .kind = .pending }));
-    try std.testing.expectEqual(@as(u32, 3), cell.pending.getPeak());
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
-
-    // The parent is full as well as the flow pool. The send is shed
-    // before claiming any flow credit: no second rejection for cell_flows.
-    const other = try sys.Addr.parse("127.0.0.1:4001");
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 3, other, "x")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_flows_refused.get(.cell_flows));
-    try std.testing.expectEqual(@as(u64, 0), b.flows[0].refused.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
-    try std.testing.expectEqual(@as(u32, 2), w.br.held);
-
-    // Retire the binding with every send still out: its buffers, operations
-    // and flow credit stay charged, each released by its own completion.
-    var replies_buf: [8]UD = undefined;
-    const replies = queuedReplies(w, &replies_buf);
-    try std.testing.expectEqual(@as(usize, 2), replies.len);
-    udp.closeSession(w, 0);
-    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 3), cell.pending.get());
-    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 0, .gen = s.gen }, negErrno(.AGAIN), 0));
-    w.dispatch(posted(send, 4, 0));
-    try std.testing.expectEqual(@as(u32, 2), cell.pending.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.held.get());
-    w.dispatch(posted(replies[0], 4, 0));
-    w.dispatch(posted(replies[1], 0, 0));
-    try std.testing.expectEqual(@as(u32, 0), cell.pending.get());
-    try std.testing.expectEqual(@as(u32, 0), cell.held.get());
-    try std.testing.expectEqual(@as(u64, 0), cell.pendingBytes());
-    // Send capacity is now available, but retirement still owns the
-    // flow credit. The same client is refused exactly once at that limit.
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 4, other, "x")), F_MORE | F_BUFFER | (4 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.cell_flows));
-    try std.testing.expectEqual(@as(u64, 1), b.flows[0].refused.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(udp.State.free, s.state);
-    try std.testing.expectEqual(@as(u32, 0), b.flows[0].live.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 64), w.br.available());
-    // The listener's own levels came back as its cell's did.
-    try std.testing.expectEqual(@as(u32, 0), led.listeners[0].pending.get());
-    try std.testing.expectEqual(@as(u32, 0), led.listeners[0].held.get());
-
-    // The credit is back: the refused client is admitted now.
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 5, other, "x")), F_MORE | F_BUFFER | (5 << shift)));
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
-    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-}
-
-// #185. A datagram zl4 sheds for a budget of its own is one its peer sent:
-// a flow that only loses datagrams to the cell's overload is not silent, and
-// ending it as idle would hand its next datagram to a new flow.
-test "a UDP flow whose datagrams are shed for its cell's budget does not idle out" {
-    try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, shedIsNotIdle);
+// #185. A datagram zl4 sheds is one its peer sent: a flow that only loses
+// datagrams here is not silent, and ending it as idle would hand its next
+// datagram to a new flow.
+test "a UDP flow whose datagrams are shed does not idle out" {
+    try Fixture.inChild(.{ .proto = .udp }, shedIsNotIdle);
 }
 
 fn shedIsNotIdle(fx: *Fixture) !void {
@@ -3797,19 +3675,20 @@ fn shedIsNotIdle(fx: *Fixture) !void {
     s.asked = true; // the request has been sent; its completion is still out
     const recv = UD{ .op = .udp_recv_up, .idx = 0, .gen = s.gen };
 
-    // The request holds the cell's one buffer: a reply, then another request,
-    // are shed, each 80 ms after the last thing heard.
+    // A reply longer than its buffer, then a request the send buffer has no
+    // room for, are shed, each 80 ms after the last thing heard.
     w.now += 80;
-    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    w.dispatch(posted(recv, @intCast(w.br.bsize + 1), F_MORE | F_BUFFER | (1 << shift)));
     w.now += 80;
     fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 2, client, "more")), F_MORE | F_BUFFER | (2 << shift)));
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.AGAIN), 0));
     w.now += 80;
     fx.laterTick();
     try std.testing.expectEqual(udp.State.open, s.state);
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.oversized));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).failed.get(.send_buffer_full));
 
     // Silent since: it ends on time.
     w.now += 80;
@@ -3824,7 +3703,7 @@ const LastSeen = enum { shed_reply, shed_request, late_send };
 
 test "the port of a flow that idles out rests from its last datagram, one shed or sent late included" {
     inline for (comptime std.enums.values(LastSeen)) |last| {
-        try Fixture.inChild(.{ .proto = .udp, .cell = .{ .name = "bulk", .guarantee = .enforced, .overload = .shed, .max_buffers = 1 } }, struct {
+        try Fixture.inChild(.{ .proto = .udp }, struct {
             fn scenario(fx: *Fixture) !void {
                 try restsFromLastSeen(fx, last);
             }
@@ -3837,7 +3716,7 @@ fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
     const shift = linux.IORING_CQE_BUFFER_SHIFT;
     fx.lc.idle_timeout_ms = 100;
     fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     w.dispatch(posted(look, negErrno(.AGAIN), 0));
     var seen = w.now;
@@ -3847,15 +3726,16 @@ fn restsFromLastSeen(fx: *Fixture, last: LastSeen) !void {
             w.now += 80;
             w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
             w.now += 80;
-            w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (2 << shift)));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.budget));
+            w.dispatch(posted(recv, @intCast(w.br.bsize + 1), F_MORE | F_BUFFER | (2 << shift)));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.oversized));
             seen = w.now;
         },
         .shed_request => {
             w.now += 80;
             const client = try sys.Addr.parse("127.0.0.1:4000");
             w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 1, client, "more")), F_MORE | F_BUFFER | (1 << shift)));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.budget));
+            w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.AGAIN), 0));
+            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).failed.get(.send_buffer_full));
             w.dispatch(posted(request, 4, 0));
             seen = w.now;
         },
@@ -4052,7 +3932,7 @@ fn youngNeighbourIsNotGuessed(fx: *Fixture) !void {
     for ([_]u16{ g.at + 1, g.at + 4 }) |p| table.ports[0][p].store(in_use, .monotonic);
     // One more port may rest, and then no flow gets one.
     fx.shared.ports = .{ .after_ms = 60_000, .limit = 1, .table = table };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     g.found(0, g.at);
     try g.kernels();
     try std.testing.expectEqual(@as(u32, 0), w.ports.count());
@@ -4178,7 +4058,7 @@ test "a flow ended by a look that failed rests its port from its request, howeve
 fn failedLookRestsPort(fx: *Fixture) !void {
     const w = &fx.w;
     fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
     w.dispatch(posted(look, negErrno(.NOMEM), 0));
@@ -4213,111 +4093,44 @@ fn udpUnsentFirstRequest(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
 }
 
-// #187. A replaced binding retires until its last completion, charged to
-// its flow and cell all the while. A move that would retire one more than
-// the flow's declared limit waits, however few bindings are open, and goes
-// once that last completion has freed the old generation's slot.
-test "a move waits while its flow's replaced generation still retires, and goes once its last completion frees it" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .backends = 2,
-        .sessions = 4,
-        .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_flows = 8, .flow_max_retiring = 1 },
-    }, retiringGenerationWaits);
+// #187. An ended flow retires until its last completion and keeps its slot all
+// the while. Its client's next datagram opens another flow meanwhile.
+test "an ended flow keeps its slot until its last completion, and its client's next one takes another" {
+    try Fixture.inChild(.{ .proto = .udp, .sessions = 4, .sq_entries = 32 }, endedFlowRetires);
 }
 
-fn retiringGenerationWaits(fx: *Fixture) !void {
+fn endedFlowRetires(fx: *Fixture) !void {
     const w = &fx.w;
-    const b = &w.shared.budgets;
-    const led = &b.ledgers[0];
-    const cell = &led.cells[0];
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const listen = UD{ .op = .udp_recv_listen };
-
-    // A flow opens on the first backend, and its backend's reply is queued
-    // towards the client: the generation owes a send.
-    const client = try sys.Addr.parse("127.0.0.1:4000");
-    w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
-    const s0 = w.sessions.at(0);
-    try std.testing.expectEqual(@as(u16, 0), s0.backend);
-    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 0, .gen = s0.gen }, negErrno(.AGAIN), 0));
-    s0.asked = true; // an earlier request of the flow has been sent
-    const recv0 = UD{ .op = .udp_recv_up, .idx = 0, .gen = s0.gen };
-    const send0 = UD{ .op = .udp_send_up, .idx = 0, .gen = s0.gen, .aux = 0 };
-    w.dispatch(posted(recv0, 4, F_MORE | F_BUFFER | (1 << shift)));
+    const st = fx.stats;
+    // Its backend's reply is queued towards the client when the flow ends.
+    const recv, const look, const send = try opensFlow(w, 4000, 0);
+    const s = w.sessions.at(0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    s.asked = true; // an earlier request of the flow has been sent
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
     var replies_buf: [8]UD = undefined;
     const replies = queuedReplies(w, &replies_buf);
     try std.testing.expectEqual(@as(usize, 1), replies.len);
-    const reply0 = replies[0];
-    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
-    try std.testing.expectEqual(@as(u32, 0), cell.retiring.get());
-    try std.testing.expectEqual(@as(i64, 3), fx.stats.udp_sessions_allocatable.get());
+    udp.closeSession(w, 0);
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(@as(i64, 0), st.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_retiring.get());
 
-    // The first move commits; generation 0 retires with its sends out, and
-    // keeps its slot, flow credit and charges.
-    const s1i = try udp.replaceSession(w, 0, 0);
-    const s1 = w.sessions.at(s1i);
-    try std.testing.expectEqual(@as(u16, 1), s1.backend);
-    try std.testing.expectEqual(udp.State.closing, s0.state);
-    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.retiring.get());
-    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_active.get());
-    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
-    try std.testing.expectEqual(@as(i64, 2), fx.stats.udp_sessions_allocatable.get());
-    try std.testing.expectEqual(@as(u32, 2), b.flows[0].live.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), led.flowRetiring(s1i));
+    const next, _, _ = try opensFlow(w, 4000, 2);
+    try std.testing.expect(next.idx != 0);
+    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_active.get());
+    try std.testing.expectEqual(@as(i64, 2), st.udp_sessions_allocatable.get());
 
-    // The second move waits for it: nothing is taken or queued, the flow
-    // keeps the binding it has.
-    const tail = w.ring.sq.sqe_tail;
-    try std.testing.expectError(error.Deferred, udp.replaceSession(w, s1i, 0));
-    try std.testing.expectEqual(tail, w.ring.sq.sqe_tail);
-    try std.testing.expectEqual(udp.State.open, s1.state);
-    try std.testing.expectEqual(@as(u32, 2), w.sessions.live);
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_moves_refused.get(.retiring));
-    try std.testing.expectEqual(@as(u64, 1), led.movesDeferred(0, .flow));
-    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_flows_refused.get(.sessions));
-
-    // An unrelated flow opens and ends, its last completion frees its slot:
-    // the active count falls and a slot is free. The flow still waits.
-    const other = try sys.Addr.parse("127.0.0.1:4001");
-    w.dispatch(posted(listen, @intCast(datagram(w, 2, other, "x")), F_MORE | F_BUFFER | (2 << shift)));
-    const s2 = w.sessions.at(2);
-    try std.testing.expectEqual(udp.State.open, s2.state);
-    try std.testing.expectEqual(@as(u32, 2), cell.active.get());
-    udp.closeSession(w, 2);
-    w.dispatch(posted(.{ .op = .udp_before_ask, .idx = 2, .gen = s2.gen }, negErrno(.AGAIN), 0));
-    w.dispatch(posted(.{ .op = .udp_send_up, .idx = 2, .gen = s2.gen, .aux = 2 }, 1, 0));
-    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 2, .gen = s2.gen }, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(udp.State.free, s2.state);
-    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
-    try std.testing.expectEqual(@as(i64, 2), fx.stats.udp_sessions_allocatable.get());
-    try std.testing.expectError(error.Deferred, udp.replaceSession(w, s1i, 0));
-    try std.testing.expectEqual(@as(u64, 2), led.movesDeferred(0, .flow));
-
-    // Generation 0's completions: only the last one ends its retirement and
-    // returns what it was charged.
-    w.dispatch(posted(send0, 4, 0));
-    w.dispatch(posted(reply0, 4, 0));
-    try std.testing.expectEqual(@as(u32, 1), cell.retiring.get());
-    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
-    try std.testing.expectEqual(@as(u32, 2), b.flows[0].live.load(.monotonic));
-    w.dispatch(posted(recv0, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(udp.State.free, s0.state);
-    try std.testing.expectEqual(@as(u32, 0), cell.retiring.get());
-    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_retiring.get());
-    try std.testing.expectEqual(@as(i64, 3), fx.stats.udp_sessions_allocatable.get());
-    try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 0), led.flowRetiring(s1i));
-
-    // Now the same flow moves.
-    const s3i = try udp.replaceSession(w, s1i, 0);
-    try std.testing.expectEqual(@as(u16, 0), w.sessions.at(s3i).backend);
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_moved.get());
-    try std.testing.expectEqual(@as(u64, 4), fx.stats.udp_moves_attempted.get());
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_deferred.get());
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_moves_refused.get(.retiring));
+    // Only the last completion ends the retirement and frees the slot.
+    w.dispatch(posted(send, 4, 0));
+    w.dispatch(posted(replies[0], 4, 0));
+    try std.testing.expectEqual(udp.State.closing, s.state);
+    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_retiring.get());
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(udp.State.free, s.state);
+    try std.testing.expectEqual(@as(i64, 0), st.udp_sessions_retiring.get());
+    try std.testing.expectEqual(@as(i64, 3), st.udp_sessions_allocatable.get());
+    try std.testing.expectEqual(@as(i64, 1), st.udp_sessions_active.get());
 }
 
 // #187. A port's rest counts from the last datagram on it, by this clock. A
@@ -4344,35 +4157,24 @@ fn laterBatchIsLater(fx: *Fixture) !void {
     }
 }
 
-// #187. The end of a binding is not the end of its source port: the slot and
-// the flow credit go back at the last completion, the port only once it has
-// been silent for the reuse distance. Meanwhile it is no session, is charged
-// to its cell, and is refused as what it is, never as a backend's failure.
-test "an ended flow's port rests after its slot is free, and new flows wait for it at the cell's limit of ports" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 1 },
-    }, portRestsAfterItsFlow);
+// #187. The end of a binding is not the end of its source port: the slot goes
+// back at the last completion, the port only once it has been silent for the
+// reuse distance. Meanwhile it is no session, and a flow it leaves without a
+// port is refused as what it is, never as a backend's failure.
+test "an ended flow's port rests after its slot is free, and new flows wait for it where no more may rest" {
+    try Fixture.inChild(.{ .proto = .udp, .sq_entries = 32 }, portRestsAfterItsFlow);
 }
 
 fn portRestsAfterItsFlow(fx: *Fixture) !void {
     const w = &fx.w;
-    const cell = &w.shared.budgets.ledgers[0].cells[0];
-    fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
+    fx.shared.ports = .{ .after_ms = 60_000, .limit = 1 };
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
     const opened = &fx.stats.udp_sessions_opened;
     const refused = &fx.stats.udp_flows_refused;
 
     const recv, const look, const request = try opensFlow(w, 4000, 0);
     w.dispatch(posted(look, negErrno(.AGAIN), 0));
     w.dispatch(posted(request, 4, 0));
-    // The cell may have one port, and its open flow has it.
-    const listen = UD{ .op = .udp_recv_listen };
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const client = try sys.Addr.parse("127.0.0.1:4001");
-    w.dispatch(posted(listen, @intCast(datagram(w, 4, client, "ping")), F_MORE | F_BUFFER | (4 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
     const port = (try sys.localAddr(w.sessions.at(0).fd_up)).port;
     udp.closeSession(w, 0);
     try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
@@ -4380,13 +4182,15 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
     try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_retiring.get());
     try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.ports.get());
     const other = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
     try std.testing.expectError(error.Sys, sys.bind(other, .{ .family = sys.Addr.AF_INET, .port = port }));
 
-    // It rests, and is still the cell's one: the next flow is refused, once.
+    // It rests, and is the one that may: the next flow is refused, once.
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const client = try sys.Addr.parse("127.0.0.1:4001");
     w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "ping")), F_MORE | F_BUFFER | (1 << shift)));
-    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 1), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 1), opened.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_source_unavailable.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.connect_failed.get());
@@ -4398,13 +4202,92 @@ fn portRestsAfterItsFlow(fx: *Fixture) !void {
     w.dispatch(posted(listen, @intCast(datagram(w, 2, client, "ping")), F_MORE | F_BUFFER | (2 << shift)));
     try std.testing.expectEqual(@as(u64, 2), opened.get());
     try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_ports_resting.get());
-    try std.testing.expectEqual(@as(u32, 0), cell.ports.get());
 
     // A run that may not open flows yet refuses under the same reason.
     fx.shared.ports.opens_at_ms = w.now + 1;
     w.dispatch(posted(listen, @intCast(datagram(w, 3, try sys.Addr.parse("127.0.0.1:4002"), "ping")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 3), refused.get(.reuse_distance));
+    try std.testing.expectEqual(@as(u64, 2), refused.get(.reuse_distance));
     try std.testing.expectEqual(@as(u64, 2), opened.get());
+}
+
+// #167. `max_source_ports` is the listener's total: a port counts while its flow
+// is open, retires or has ended and rests, on whichever worker it is. At the
+// limit a new flow is refused for that, once, and nothing is asked of the kernel.
+test "at its limit of source ports a listener refuses new flows and serves the ones it has, until a port is free" {
+    try Fixture.inChild(.{ .proto = .udp, .sq_entries = 64, .sessions = 4, .max_source_ports = 2 }, limitOfSourcePorts);
+}
+
+fn limitOfSourcePorts(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.shared.ports = .{ .after_ms = 60_000 };
+    try w.ports.init(&fx.shared.ports, fx.shared.port_limits);
+    const used = &fx.shared.port_limits[0].used;
+    const refused = &fx.stats.udp_flows_refused;
+    const listen = UD{ .op = .udp_recv_listen };
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    try std.testing.expectEqual(@as(u32, 1), used.load(.monotonic));
+    // The other port is another worker's.
+    var other = reuse.Ports{};
+    try other.init(&fx.shared.ports, fx.shared.port_limits);
+    try std.testing.expect(other.claim(0));
+    const theirs = try sys.makeDatagramUpstream(sys.Addr.AF_INET, .{});
+    try sys.connectDatagram(theirs, fx.servers[0].addr);
+
+    const Refused = struct {
+        fn once(worker: *Worker, bid: u16, n: u64) !void {
+            const st = worker.stats;
+            const sqes = st.sqes.get();
+            const dropped = st.udp_dropped.get();
+            const live = worker.sessions.live;
+            const held = worker.br.held;
+            // A socket, even one closed again, would show as a search.
+            worker.port_searches[0] = .{ .short_until = std.math.maxInt(u64) };
+            const newcomer = try sys.Addr.parse("127.0.0.1:4009");
+            worker.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(worker, bid, newcomer, "ping")), F_MORE | F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT)));
+            try std.testing.expectEqual(@as(u64, 0), worker.port_searches[0].ask_at);
+            worker.port_searches[0] = .{};
+            try std.testing.expectEqual(n, st.udp_flows_refused.get(.source_port_limit));
+            try std.testing.expectEqual(n, st.udp(.up).rejected.get(.admission));
+            try std.testing.expectEqual(dropped + 1, st.udp_dropped.get());
+            try std.testing.expectEqual(sqes, st.sqes.get());
+            try std.testing.expectEqual(live, worker.sessions.live);
+            try std.testing.expectEqual(held, worker.br.held);
+            try std.testing.expectEqual(@as(u32, 2), worker.shared.port_limits[0].used.load(.monotonic));
+        }
+    };
+    try Refused.once(w, 1, 1);
+    // The flow that is there is served.
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    w.dispatch(posted(listen, @intCast(datagram(w, 2, try sys.Addr.parse("127.0.0.1:4000"), "more")), F_MORE | F_BUFFER | (2 << shift)));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_packets_up.get());
+    const more = UD.unpack(queued(w, 0).user_data);
+    try std.testing.expectEqual(Op.udp_send_up, more.op);
+
+    // Retiring, then resting: the port is the listener's all the while.
+    udp.closeSession(w, 0);
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_sessions_retiring.get());
+    try Refused.once(w, 3, 2);
+    w.dispatch(posted(more, 4, 0));
+    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp_ports_resting.get());
+    try Refused.once(w, 4, 3);
+    // The other worker's rests as well, and is freed there: room for one.
+    const now = w.now;
+    try std.testing.expect(other.keep(theirs, 0, now, now));
+    try Refused.once(w, 5, 4);
+    try std.testing.expectEqual(@as(u16, 0), other.turn(now + 60_100).freed);
+    w.dispatch(posted(listen, @intCast(datagram(w, 6, try sys.Addr.parse("127.0.0.1:4009"), "ping")), F_MORE | F_BUFFER | (6 << shift)));
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
+    // This worker's own, once rested, is freed by the flow that needs it.
+    w.now += 60_100;
+    _ = try opensFlow(w, 4010, 7);
+    try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_sessions_opened.get());
+    try std.testing.expectEqual(@as(u32, 2), used.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), refused.get(.reuse_distance));
 }
 
 test "UDP cancellation settles only its target and does not consume another pending send" {
@@ -4501,6 +4384,114 @@ fn sendFindsNoRoom(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
     try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
+}
+
+// A client's datagram that is too long is dropped whole, and it is a sign of
+// life like any other: the flow it belongs to does not idle out, and a client
+// that has none is not given one.
+test "a request too long for its buffer keeps its flow from idling out, and opens none" {
+    try Fixture.inChild(.{ .proto = .udp }, oversizedIsNotIdle);
+}
+
+fn oversizedIsNotIdle(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    _ = recv;
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    const tooLong = struct {
+        fn send(x: *Worker, port: u16, bid: u16) !void {
+            var client = try sys.Addr.parse("127.0.0.1:1");
+            client.port = port;
+            const n = datagram(x, bid, client, "long");
+            const hdr: *linux.io_uring_recvmsg_out = @ptrCast(@alignCast(x.br.data(bid).ptr));
+            hdr.flags = linux.MSG.TRUNC;
+            x.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER | (@as(u32, bid) << shift)));
+        }
+    }.send;
+    w.now += 80;
+    try tooLong(w, 4000, 1);
+    try tooLong(w, 4001, 2);
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp(.up).rejected.get(.oversized));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    w.now += 80;
+    fx.laterTick();
+    try std.testing.expectEqual(udp.State.open, w.sessions.at(0).state);
+    w.now += 80;
+    fx.laterTick();
+    try std.testing.expectEqual(udp.State.closing, w.sessions.at(0).state);
+}
+
+// A burst of one flow's replies that arrives in one lap is queued whole. Up to
+// here 64 were, and the rest dropped, from when a send could wait.
+test "a lap queues every reply of one flow's burst" {
+    try Fixture.inChild(.{ .proto = .udp }, burstOfOneFlow);
+}
+
+fn burstOfOneFlow(fx: *Fixture) !void {
+    const w = &fx.w;
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const recv, const look, const request = try opensFlow(w, 4000, 0);
+    w.dispatch(posted(look, negErrno(.AGAIN), 0));
+    w.dispatch(posted(request, 4, 0));
+    const down = fx.stats.udp(.down);
+    w.sessions.at(0).inflight = 64;
+    w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
+    try std.testing.expectEqual(@as(i64, 1), down.pending.get());
+    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
+    w.dispatch(posted(UD.unpack(queued(w, 0).user_data), 4, 0));
+    w.sessions.at(0).inflight = 0;
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+}
+
+// Ending an idle flow is several system calls. A flood of short flows had one
+// lap end thousands while every other flow of the worker waited.
+test "a lap ends a bounded number of idle flows, and the laps after it end the rest without sleeping" {
+    try Fixture.inChild(.{ .proto = .udp }, expiryIsSpread);
+}
+
+fn expiryIsSpread(fx: *Fixture) !void {
+    const w = &fx.w;
+    fx.lc.idle_timeout_ms = 100;
+    // Slots alone: a flow that is closing is not looked at again.
+    const flows = Worker.sessions_per_lap + 3;
+    w.sessions.deinit();
+    try w.sessions.init(flows);
+    var ends: u32 = 0;
+    for (0..flows) |_| {
+        const si = w.sessions.alloc().?;
+        const s = w.sessions.at(si);
+        const gen = s.gen;
+        // Not open, so that the look itself is what is counted: `onTimeout`
+        // leaves it out of the wheel.
+        s.* = .{ .gen = gen, .state = .closing, .refs = 1 };
+        w.sess_wheel.push(w.sessions.items, si, 100);
+    }
+    const inWheel = struct {
+        fn count(x: *Worker) u32 {
+            var n: u32 = 0;
+            for (x.sessions.items) |*s| n += @intFromBool(s.wheel_slot != NIL);
+            return n;
+        }
+    }.count;
+    w.now += 200;
+    w.expiry_due = true;
+    w.judge(0); // due: what has come goes first
+    w.judge(0);
+    ends = flows - inWheel(w);
+    try std.testing.expectEqual(Worker.sessions_per_lap, ends);
+    try std.testing.expect(w.judge_by != 0); // so the next lap does not sleep
+    w.judge(5); // busy or not, the next lap goes on
+    try std.testing.expectEqual(@as(u32, 0), inWheel(w));
+    try std.testing.expectEqual(@as(u64, 0), w.judge_by);
+    for (0..flows) |i| {
+        w.sessions.at(@intCast(i)).state = .free;
+        w.sessions.at(@intCast(i)).refs = 0;
+        w.sessions.free(@intCast(i));
+    }
 }
 
 test "UDP cancellation of a named reply releases the session only at the target completion" {
@@ -4937,60 +4928,6 @@ fn refusedConnectKeepsChoice(fx: *Fixture) !void {
 // #171 with #183. One lap asks again for every connect a refusal held back.
 // Where the backend's source ports ran out meanwhile, each would cost the
 // kernel a search for a port there is none of, inside one enter.
-// #187 meets #173. A reservation's port is one of the ports its cell may have,
-// from the start, held or not: new flows leave it, so that the move it funds
-// finds room under the limit, and the cell never has more than the limit.
-test "a funded cell's flows leave its reservations their share of the cell's source ports" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .backends = 2,
-        .sessions = 4,
-        .sq_entries = 32,
-        .cell = .{ .name = "svc", .guarantee = .enforced, .max_source_ports = 2 },
-    }, flowsLeaveReservedPorts);
-}
-
-fn flowsLeaveReservedPorts(fx: *Fixture) !void {
-    const w = &fx.w;
-    const cell = &w.shared.budgets.ledgers[0].cells[0];
-    fx.shared.ports = .{ .after_ms = 60_000 };
-    try w.ports.init(&fx.shared.ports);
-    fx.cells[0].protect.recovery = true;
-    fx.cells[0].min_moves = 1;
-    fx.shared.recovery = try recovery.plan(fx.cfg.arena.allocator(), &fx.cfg);
-    w.recovery.pools = fx.shared.recovery.ofWorker(0);
-    recovery.acquire(w);
-    const p = &w.recovery.pools[0];
-    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
-
-    // Two ports: one flow's, and the reservation's.
-    const recv, const look, const request = try opensFlow(w, 4000, 0);
-    const listen = UD{ .op = .udp_recv_listen };
-    const shift = linux.IORING_CQE_BUFFER_SHIFT;
-    const other = try sys.Addr.parse("127.0.0.1:4001");
-    w.dispatch(posted(listen, @intCast(datagram(w, 1, other, "ping")), F_MORE | F_BUFFER | (1 << shift)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_flows_refused.get(.reuse_distance));
-
-    _ = try udp.replaceSession(w, @intCast(recv.idx), 0);
-    try std.testing.expectEqual(@as(u64, 1), p.granted.load(.monotonic));
-    // The old binding retires and its port rests: both are the cell's still,
-    // and neither a flow nor another move gets one.
-    w.dispatch(posted(look, negErrno(.AGAIN), 0));
-    w.dispatch(posted(request, 4, 0));
-    w.dispatch(posted(recv, negErrno(.CANCELED), 0));
-    try std.testing.expectEqual(@as(u32, 1), cell.active.get());
-    try std.testing.expectEqual(@as(u32, 1), cell.ports.get());
-    w.dispatch(posted(listen, @intCast(datagram(w, 2, other, "ping")), F_MORE | F_BUFFER | (2 << shift)));
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_flows_refused.get(.reuse_distance));
-
-    // Rested, the port is the reservation's again before a flow can ask.
-    w.now += 60_100;
-    w.dispatch(posted(listen, @intCast(datagram(w, 3, other, "ping")), F_MORE | F_BUFFER | (3 << shift)));
-    try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_flows_refused.get(.reuse_distance));
-    try std.testing.expectEqual(@as(u32, 1), p.held.load(.monotonic));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get() - fx.stats.udp_sessions_moved.get());
-}
-
 test "connects the ring refused share one question to a backend whose source ports ran out meanwhile" {
     try Fixture.inChild(.{ .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedConnectsShareTheRest);
 }
@@ -5134,68 +5071,6 @@ fn refusedClosesKeepConnection(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 1), w.conns.live);
 }
 
-test "a move cannot reset an unsettled send's byte credit and cancellation releases only the old charge" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .backends = 2,
-        .cell = .{ .name = "small", .guarantee = .enforced, .overload = .shed, .max_flows = 2, .flow_max_bytes = 7 },
-    }, struct {
-        fn scenario(fx: *Fixture) !void {
-            const w = &fx.w;
-            const b = &w.shared.budgets;
-            const client = try sys.Addr.parse("127.0.0.1:4000");
-            const listen = UD{ .op = .udp_recv_listen };
-            const shift = linux.IORING_CQE_BUFFER_SHIFT;
-            w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "old!")), F_MORE | F_BUFFER));
-            const old = UD.unpack(queued(w, 0).user_data);
-            try std.testing.expectEqual(Op.udp_send_up, old.op);
-            try std.testing.expectError(error.Budget, udp.replaceSession(w, old.idx, 4));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_moves_refused.get(.budget));
-            try std.testing.expectEqual(@as(u32, 1), b.flows[0].live.load(.monotonic));
-            const next = try udp.replaceSession(w, old.idx, 3);
-            w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "new")), F_MORE | F_BUFFER | (1 << shift)));
-            const send = UD.unpack(queued(w, 0).user_data);
-            try std.testing.expectEqual(Op.udp_send_up, send.op);
-            try std.testing.expectEqual(next, send.idx);
-            w.dispatch(posted(listen, @intCast(datagram(w, 2, client, "x")), F_MORE | F_BUFFER | (2 << shift)));
-            try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_packets_up.get());
-            try std.testing.expectEqual(@as(u64, 7), b.ledgers[0].cells[0].pendingBytes());
-            w.dispatch(posted(old, negErrno(.CANCELED), 0));
-            try std.testing.expectEqual(@as(u64, 3), b.ledgers[0].cells[0].pendingBytes());
-            w.dispatch(posted(listen, @intCast(datagram(w, 3, client, "fits")), F_MORE | F_BUFFER | (3 << shift)));
-            try std.testing.expectEqual(@as(u64, 3), fx.stats.udp_packets_up.get());
-            try std.testing.expectEqual(@as(u64, 7), b.ledgers[0].cells[0].pendingBytes());
-        }
-    }.scenario);
-}
-
-test "a first send refused by the ring in a budgeted cell owns no flow, buffer, byte or operation" {
-    try Fixture.inChild(.{
-        .proto = .udp,
-        .ring_flags = linux.IORING_SETUP_R_DISABLED,
-        .cell = .{ .name = "small", .guarantee = .enforced, .overload = .shed, .max_flows = 1, .flow_max_bytes = 4 },
-    }, struct {
-        fn scenario(fx: *Fixture) !void {
-            const w = &fx.w;
-            const b = &w.shared.budgets;
-            const client = try sys.Addr.parse("127.0.0.1:4000");
-            fx.ringRefuses();
-            const listen = UD{ .op = .udp_recv_listen };
-            w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.submission));
-            try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_sessions_opened.get());
-            try std.testing.expectEqual(@as(u32, 0), b.flows[0].live.load(.monotonic));
-            try std.testing.expectEqual(@as(u32, 0), b.ledgers[0].cells[0].pending.get());
-            try std.testing.expectEqual(@as(u64, 0), b.ledgers[0].cells[0].pendingBytes());
-            try std.testing.expectEqual(@as(u32, 0), w.br.held);
-            try fx.ringAccepts();
-            w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "next")), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
-            try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_packets_up.get());
-            try std.testing.expectEqual(@as(u64, 4), b.ledgers[0].cells[0].pendingBytes());
-        }
-    }.scenario);
-}
-
 test "a session's return receive the ring refuses is armed on the next lap" {
     try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedReturnReceiveRetries);
 }
@@ -5203,17 +5078,14 @@ test "a session's return receive the ring refuses is armed on the next lap" {
 fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     const w = &fx.w;
 
-    // The first datagram opens a session on a ring that refuses: its return
-    // receive waits for the next lap, and the datagram is shed.
-    fx.ringRefuses();
-    const client = sys.Addr.parse("127.0.0.1:4000") catch unreachable;
-    const n = datagram(w, 0, client, "ping");
+    // An empty reply ends the receive of an open flow, on a ring that refuses.
+    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
-    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
     const s = w.sessions.at(0);
+    s.asked = true;
+    fx.ringRefuses();
+    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }, 0, 0));
     try std.testing.expect(!s.arm.inFlight());
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
-    try std.testing.expectEqual(@as(u32, 64), w.br.available());
 
     try fx.ringAccepts();
     w.finishLap();
@@ -5221,26 +5093,35 @@ fn refusedReturnReceiveRetries(fx: *Fixture) !void {
     try std.testing.expect(queuedFor(w, .{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }) != null);
 }
 
-// #171 with #183. The flow is open and its receive armed a lap later, but no
-// request of it has been sent: what waited on its socket is no reply.
-test "a datagram that waited on a flow's socket while the ring refused its first request is early" {
-    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusedFirstRequestStaysUnasked);
+// #167. A flow opens only with room for its receive, its look and its request.
+// Opened without, it would hold a source port of its listener's though its
+// client's datagram never left, for good if nothing ends idle flows.
+test "a ring that refuses opens no flow and claims no source port, and the client's next datagram opens one" {
+    try Fixture.inChild(.{ .proto = .udp, .ring_flags = linux.IORING_SETUP_R_DISABLED }, refusingRingOpensNoFlow);
 }
 
-fn refusedFirstRequestStaysUnasked(fx: *Fixture) !void {
+fn refusingRingOpensNoFlow(fx: *Fixture) !void {
     const w = &fx.w;
+    var limits = [_]reuse.PortLimit{.{ .max = 1 }};
+    w.ports.limits = &limits;
+    defer w.ports.limits = &.{};
+    const shift = linux.IORING_CQE_BUFFER_SHIFT;
+    const client = try sys.Addr.parse("127.0.0.1:4000");
+    const listen = UD{ .op = .udp_recv_listen };
     fx.ringRefuses();
-    const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
-    w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
-    const s = w.sessions.at(0);
-    try std.testing.expect(s.refused and !s.asked);
+    w.dispatch(posted(listen, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
+    try std.testing.expectEqual(@as(u32, 0), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 0), limits[0].used.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.up).rejected.get(.submission));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+
     try fx.ringAccepts();
     w.finishLap();
-    try std.testing.expect(s.arm.inFlight());
-    w.dispatch(posted(.{ .op = .udp_recv_up, .idx = 0, .gen = s.gen }, 5, F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp(.down).rejected.get(.early));
-    try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_packets_down.get());
-    try std.testing.expectEqual(@as(i64, 0), fx.stats.udp_sessions_active.get());
+    w.dispatch(posted(listen, @intCast(datagram(w, 1, client, "ping")), F_MORE | F_BUFFER | (1 << shift)));
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u32, 1), limits[0].used.load(.monotonic));
+    try std.testing.expectEqual(@as(i64, 1), fx.stats.udp(.up).pending.get());
 }
 
 test "a session teardown the ring refuses keeps its socket until its receive has ended" {
@@ -5327,7 +5208,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         w.sessions.at(si).* = .{ .gen = 17, .lid = 0, .state = .open, .fd_up = fx.pair[0] };
         recv.* = .{ .op = .udp_recv_up, .idx = @intCast(si), .gen = 17 };
     }
-    try std.testing.expect(!w.canArmNewReceive());
     for (expected[0..40]) |recv| udp.armUpstreamRecv(w, recv.idx);
     var it = queuedEntries(w);
     w.publishBuffers();
@@ -5341,7 +5221,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
     }
     const next = it.next() orelse return error.MissingContinuation;
     try std.testing.expectEqual(linux.IORING_OP.NOP, next.opcode);
-    try std.testing.expect(!w.canArmNewReceive());
     udp.armUpstreamRecv(w, expected[40].idx);
     try std.testing.expect(it.next() == null);
 
@@ -5352,7 +5231,6 @@ fn boundedBulkTurns(fx: *Fixture) !void {
         try std.testing.expectEqual(recv.pack(), sqe.user_data);
     }
     try std.testing.expect(it.next() == null);
-    try std.testing.expect(w.canArmNewReceive());
 }
 
 /// `n` open sessions whose return receives parked, in order, with every

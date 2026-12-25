@@ -99,6 +99,8 @@ pub fn Wheel(comptime T: type) type {
         cur: u32 = 0,
         tick_ms: u32 = 250,
         next_tick_at: u64 = 0,
+        /// Ticks the hand is short of the time the last `advance` was for.
+        behind: u32 = 0,
 
         pub fn init(self: *Self, slot_count: u32, tick_ms: u32, now: u64) !void {
             const n = std.math.ceilPowerOfTwo(u32, @max(slot_count, 64)) catch 1024;
@@ -122,6 +124,7 @@ pub fn Wheel(comptime T: type) type {
             if (items[idx].wheel_slot != NIL) self.remove(items, idx);
             var ticks = delay_ms / self.tick_ms;
             if (ticks == 0) ticks = 1;
+            ticks += self.behind;
             if (ticks > self.mask) ticks = self.mask; // clamp: re-armed on expiry
             const slot = (self.cur +% @as(u32, @intCast(ticks))) & self.mask;
             const head = self.slots[slot];
@@ -146,6 +149,7 @@ pub fn Wheel(comptime T: type) type {
 
         /// Whether `advance` to `now` would return any.
         pub fn due(self: *const Self, now: u64) bool {
+            if (self.slots[self.cur] != NIL) return true;
             var at = self.next_tick_at;
             var n: u32 = 1;
             while (now >= at and n <= self.mask + 1) : (n += 1) {
@@ -155,26 +159,31 @@ pub fn Wheel(comptime T: type) type {
             return false;
         }
 
-        /// Advance the hand to `now`, returning a chain of indices to examine.
-        /// Walk it with `items[i].wheel_next`, capturing the next link before
-        /// touching an entry, since the callback may re-push or free it.
-        pub fn advance(self: *Self, items: []T, now: u64) u32 {
+        /// Advance the hand to `now`, returning a chain of indices to examine,
+        /// `most` at the most: the rest stay in the hand's slot, where an entry
+        /// can still leave and nothing new is put, for the next call (`due`).
+        /// Walk the chain with `items[i].wheel_next`, capturing the next link
+        /// before touching an entry, since the callback may re-push or free it.
+        pub fn advance(self: *Self, items: []T, now: u64, most: u32) u32 {
             var head: u32 = NIL;
-            while (now >= self.next_tick_at) {
-                self.next_tick_at += self.tick_ms;
-                self.cur = (self.cur +% 1) & self.mask;
-                var idx = self.slots[self.cur];
-                self.slots[self.cur] = NIL;
-                while (idx != NIL) {
-                    const next = items[idx].wheel_next;
-                    items[idx].wheel_slot = NIL;
-                    items[idx].wheel_prev = NIL;
+            var n: u32 = 0;
+            self.behind = 0;
+            while (true) {
+                while (self.slots[self.cur] != NIL) : (n += 1) {
+                    if (n == most) {
+                        if (now >= self.next_tick_at)
+                            self.behind = @intCast(@min((now - self.next_tick_at) / self.tick_ms + 1, self.mask));
+                        return head;
+                    }
+                    const idx = self.slots[self.cur];
+                    self.remove(items, idx);
                     items[idx].wheel_next = head;
                     head = idx;
-                    idx = next;
                 }
+                if (now < self.next_tick_at) return head;
+                self.next_tick_at += self.tick_ms;
+                self.cur = (self.cur +% 1) & self.mask;
             }
-            return head;
         }
     };
 }
@@ -229,9 +238,9 @@ test "wheel: due says what advance would return, and moves nothing" {
     w.push(&items, 0, 30);
     for ([_]struct { u64, bool }{ .{ 1000, false }, .{ 1029, false }, .{ 1030, true }, .{ 100_000, true } }) |c|
         try std.testing.expectEqual(c[1], w.due(c[0]));
-    try std.testing.expectEqual(NIL, w.advance(&items, 1029));
+    try std.testing.expectEqual(NIL, w.advance(&items, 1029, NIL));
     try std.testing.expect(!w.due(1029) and w.due(1030));
-    try std.testing.expectEqual(@as(u32, 0), w.advance(&items, 1030));
+    try std.testing.expectEqual(@as(u32, 0), w.advance(&items, 1030, NIL));
     try std.testing.expect(!w.due(1030));
 }
 
@@ -274,25 +283,94 @@ test "wheel fires entries once" {
 
     w.push(&items, 3, 250);
     w.push(&items, 4, 250);
-    try std.testing.expectEqual(NIL, w.advance(&items, 1100));
+    try std.testing.expectEqual(NIL, w.advance(&items, 1100, NIL));
 
     // an entry that dies early must be able to leave the wheel
     w.remove(&items, 4);
     try std.testing.expectEqual(NIL, items[4].wheel_slot);
 
-    const head = w.advance(&items, 1400);
+    const head = w.advance(&items, 1400, NIL);
     try std.testing.expectEqual(@as(u32, 3), head);
     try std.testing.expectEqual(NIL, items[3].wheel_next);
     try std.testing.expectEqual(NIL, items[3].wheel_slot);
-    try std.testing.expectEqual(NIL, w.advance(&items, 5000));
+    try std.testing.expectEqual(NIL, w.advance(&items, 5000, NIL));
 
     // re-pushing an already-queued entry relocates rather than duplicates it
     w.push(&items, 5, 250);
     w.push(&items, 5, 1000);
     var count: u32 = 0;
-    var h = w.advance(&items, 20000);
+    var h = w.advance(&items, 20000, NIL);
     while (h != NIL) : (count += 1) h = items[h].wheel_next;
     try std.testing.expectEqual(@as(u32, 1), count);
+}
+
+test "wheel: a bounded advance hands out every due entry once, whatever leaves or comes meanwhile" {
+    var items: [6]TestObj = @splat(.{});
+    var w: Wheel(TestObj) = .{};
+    try w.init(64, 100, 1000);
+    defer w.deinit();
+    for (0..5) |i| w.push(&items, @intCast(i), 100);
+    w.push(&items, 5, 200);
+
+    var seen: [6]u32 = @splat(0);
+    var h = w.advance(&items, 1100, 2);
+    var n: u32 = 0;
+    while (h != NIL) : (n += 1) {
+        const next = items[h].wheel_next;
+        seen[h] += 1;
+        // Looked at and still wanted: the shortest delay is a later slot, not
+        // this one, or a lap after the other would look at it again.
+        w.push(&items, h, 1);
+        h = next;
+    }
+    try std.testing.expectEqual(@as(u32, 2), n);
+    try std.testing.expect(w.due(1100));
+    // One of the three left dies before its turn.
+    const gone: u32 = for (seen[0..5], 0..) |c, i| {
+        if (c == 0) break @intCast(i);
+    } else unreachable;
+    w.remove(&items, gone);
+    h = w.advance(&items, 1100, 2);
+    while (h != NIL) : (n += 1) {
+        seen[h] += 1;
+        h = items[h].wheel_next;
+    }
+    try std.testing.expectEqual(@as(u32, 4), n);
+    for (seen[0..5], 0..) |c, i| try std.testing.expectEqual(@as(u32, @intFromBool(i != gone)), c);
+    try std.testing.expect(!w.due(1100));
+    try std.testing.expectEqual(NIL, w.advance(&items, 1199, 2));
+    // The next tick has the two pushed again and the one that was due then.
+    h = w.advance(&items, 1200, NIL);
+    n = 0;
+    while (h != NIL) : (n += 1) h = items[h].wheel_next;
+    try std.testing.expectEqual(@as(u32, 3), n);
+}
+
+// A worker held up for many ticks catches up a part at a time. What is looked at
+// and still wanted is put where the time asked for says, not where the hand,
+// still behind, would have it: looked at once, not once for each tick missed.
+test "wheel: an entry pushed again while the hand catches up is not examined for the ticks it missed" {
+    var items: [32]TestObj = @splat(.{});
+    var w: Wheel(TestObj) = .{};
+    try w.init(64, 100, 1000);
+    defer w.deinit();
+    for (0..32) |i| w.push(&items, @intCast(i), 100);
+    const now = 1000 + 100 * 10;
+    var looks: u32 = 0;
+    while (w.due(now)) {
+        var h = w.advance(&items, now, 4);
+        while (h != NIL) : (looks += 1) {
+            const next = items[h].wheel_next;
+            w.push(&items, h, 100);
+            h = next;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 32), looks);
+    try std.testing.expectEqual(NIL, w.advance(&items, now + 99, NIL));
+    var n: u32 = 0;
+    var h = w.advance(&items, now + 100, NIL);
+    while (h != NIL) : (n += 1) h = items[h].wheel_next;
+    try std.testing.expectEqual(@as(u32, 32), n);
 }
 
 test "rng stays in range" {

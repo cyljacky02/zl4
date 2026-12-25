@@ -32,7 +32,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["smoke", "controls", "counted", "list"])
     ap.add_argument("--only", default="W1,W2,W3")
-    ap.add_argument("--contenders", default="zl4,zl4-2p,nginx")
+    ap.add_argument("--contenders", default="zl4,zl4-main,zl4-cell,nginx")
     ap.add_argument("--cells", default="")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--full", action="store_true", help="smoke: the plan's own grid and lengths")
@@ -58,7 +58,7 @@ def main():
                     p = PLAN[w]
                     for g in (p["grid"] if w == "W1" else p["conditions"]) if w in a.only.split(",") else ():
                         for c in a.contenders.split(",") if not pick or g in pick else ():
-                            if w == "W1" and c == "zl4-2p" or w != "W1" and c == "direct":
+                            if w != "W1" and c == "direct":
                                 continue
                             short = {} if a.full else dict(grid=p["grid"][g][:2], step=1.0) if w == "W1" else dict(secs=2.0) if w == "W2" else {}
                             brief(f(session, c, g, **short))

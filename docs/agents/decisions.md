@@ -3,6 +3,32 @@
 Decisions the owner has made, newest first. Check here before asking again.
 Each entry gives the date, the decision, its scope, and what would reopen it.
 
+## 2026-12-25: bursts, unused movement code, check slots, repetitions (#167)
+
+- **UDP bursts are a performance requirement.** An ordinary short burst is
+  taken up by reasonable kernel buffering as far as possible; lasting overload
+  is dropped fast and does not hold shared resources. NGINX losing more does
+  not make a loss acceptable. Looked at first: `sndbuf`, socket memory, the
+  queueing discipline and what a send really does, the listener's reply socket
+  and the flows' upstream sockets apart, by goodput, loss, latency, jitter,
+  CPU and memory. No retry queue, queue for each client or scheduler in
+  userspace. A few exploratory runs choose the configuration before a formal
+  comparison; no large cross product of settings.
+- **#172's unused movement of UDP flows is removed** from the product once no
+  other lifecycle or socket-replacement path needs it. Its research and
+  decisions stay on record. #162 stays undecided.
+- **#171's protection of health checks stays**, but is to need as little as it
+  can: an internal reservation is preferred to a public listener directive,
+  and the cells' complexity is not to be spread over listeners.
+- **Repetitions fit the test.** Races, timing and shutdown are repeated many
+  times, deterministic cases need not be. A frozen condition is not lowered
+  after a failure. Tests of changed behaviour show that they tell the old from
+  the new; plain invariants need not fail on an old version.
+- **Before a new contract is frozen** the work above and the comparison of
+  performance are done. The change is counted by production source, tests,
+  scripts and documentation, and what has no use left is removed. No GO is
+  announced early.
+
 ## 2026-12-25: what #167 is now: no cells, a listener's own port limit, UDP that never waits
 
 The owner's answers to the five questions of 2026-12-25. They confirm the

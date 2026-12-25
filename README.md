@@ -118,262 +118,70 @@ The portable evidence roots (recorder, request evidence, payload, manifest, anal
 are not in that step. `zig build test-evidence` builds and runs them on any host, and
 adding `--watch` repeats that on each save.
 
-### Cells and resource receipts
+### What listeners share
 
-A **cell** groups listeners the operator allows to interfere with each other,
-and says what they ask for. A listener joins one with a `cell <name>`
-directive:
+Every worker serves every listener. The listeners therefore share each worker's
+connection and session slots, relay buffers and submission queue, the process's
+descriptors and the network namespace's automatic source ports. But for the
+socket that health checks hold, zl4 reserves none of it for anyone; `-t` and a
+start say so on a `contention:` line. A new flow that finds no slot, descriptor or source port is
+refused and counted, and established flows carry on.
 
-```
-cell dns {
-    protect    data           # data | control | recovery; repeat for more
-    max_flows  4096           # a cap the cell asks for
-    min_flows  256            # room the cell asks to keep
-    guarantee  best_effort    # or `enforced`: see "Enforced cells" below
-    overload   refuse_new     # default; send limits require explicit `shed`
-    recovery   pinned         # the only recovery policy this build has
-    deadline   500ms          # objective: `burst` bytes within `deadline`
-    burst      64k
-    link_rate  unknown        # bits/s as you declare it; zl4 never measures it
-}
-listen udp 192.0.2.10:53 { cell dns  server 10.0.0.9:53 }
-```
+What keeps one service from stopping another:
 
-**A configuration without `cell` keeps its meaning.** Every listener that
-names no cell is in the implicit cell `default`: best effort,
-`overload refuse_new`, `recovery pinned`, protecting nothing. That is what
-zl4 did before cells existed. A new flow that finds no slot, descriptor or
-source port is refused and counted, and established flows carry on. Health
-checks choose only new assignments: an established TCP relay or UDP binding
-keeps its backend. No overload or migration policy is selected for you.
+- **UDP never waits for room.** A datagram that does not fit the send buffer of
+  the socket it leaves on is dropped whole, in either direction, and counted in
+  `zl4_udp_failed{direction,reason="send_buffer_full"}`. So a slow or congested
+  path does not collect relay buffers that the other listeners need.
+- **`max_source_ports N`** on a `listen udp` block keeps a flood of new clients
+  at that service from taking every source port. There is no limit unless you
+  set one (see [UDP](#udp)).
+- **`recv_high`** bounds what each direction of a TCP relay holds (see
+  [Flow control](#flow-control)).
+- **Health checks hold a socket in reserve**, so that they go on when descriptors
+  or source ports have run out (see
+  [When descriptors or source ports run out](#when-descriptors-or-source-ports-run-out-171)).
 
-**Declared is not enforced** in a `best_effort` cell, the default. It
-reserves nothing. Every cell shares each worker's connection and session
-slots, relay buffers and submission queue. They also share the process's
-descriptors and the network namespace's automatic source ports. `-t` and a
-start say so on a `contention:` line. The plan refuses what it cannot keep,
-or what contradicts itself, with exit status 2 before any bind. It refuses:
+What is not isolated:
 
-- a listener naming two cells or an undeclared one, a cell declared twice,
-  a cell with no listener, and a cell named `default`
-- `min_flows` above the cell's own `max_flows`
-- minima that add up to more than `max_conns`
-- `overload queue`, `overload shed` without a send limit or shared reserve,
-  `recovery move`, and `min_moves` (this build moves no flow; below)
-- budgets outside the enforced envelope (below)
-- a `burst` without a `deadline`
-- a `burst` that the declared `link_rate` cannot carry within the deadline.
-  At 1024k bit/s, 500 ms carries 65,536 bytes.
+- **A worker's connection and session slots.** Clients of one listener can fill
+  a worker's table for all of them. Each UDP session has a source port, so
+  `max_source_ports` below a worker's slots (`max_conns` over the workers, at
+  least 16) also leaves the other UDP listeners some; nothing does that for TCP.
+- **Relay buffers in general.** Stalled TCP relays hold up to `recv_high` in
+  each direction, and a burst can take what is left until the next turns of the
+  loop. Size `buffers` for the relays you expect to stall.
+- **Clients of one UDP listener.** They share its socket, and with it one send
+  buffer: replies to one client behind a slow path can cost the others theirs.
+  Give clients that must not affect each other listeners of their own.
+- **CPU time.** Listeners of one worker share its thread.
 
-The plan accepts the rest as requests, and labels each objective by what
-backs it. `status=unverified` means the link rate is unknown.
-`status=declared` means the operator stated the rate and zl4 did not measure
-it. Neither is a bound zl4 verified. Only the `enforced by zl4` line lists
-verified bounds, such as slots per worker and whole datagrams.
+Where that is not enough, run separate processes.
 
-#### Enforced cells (#182)
+The UDP send buffer is what absorbs a burst; what a burst brings beyond the
+free room is dropped. `sndbuf` sets it for a listener's own sockets and its
+flows' upstream sockets. A UDP listener that does not set it asks for 512 KiB,
+which the kernel doubles: room for about 455 datagrams of 1,200 bytes, where
+the kernel's own default has room for 92. `sndbuf 0` leaves that default.
 
-`guarantee enforced` enables UDP binding admission. With `max_flows` alone,
-`overload refuse_new` remains the default: only new bindings are refused at
-that cap. Send or retained-buffer limits need **`overload shed`** in the
-cell. This explicitly permits dropping whole datagrams **on established as
-well as new flows, in either direction**, before queueing. A reserve can
-force a sibling to shed: every cell sharing that arena must explicitly
-consent, including a named `best_effort` sibling with no cap of its own.
-An implicit cell cannot consent. The plan rejects conflicting requests;
-it does not silently change a policy.
+- **Raise `net.core.wmem_max` to 524288 or more.** It limits what a process may
+  ask, by default to 212,992 bytes: room for 184 such datagrams. The start says
+  so when it cuts the request short. zl4 changes no host setting.
+- **A buffer is time at the link's rate.** It takes up a burst, and under
+  lasting overload it is delay and nothing else: the same bytes arrive. At
+  100 Mbit/s 512 KiB is 45 ms, at 1 Gbit/s 5 ms. For a slow or shaped egress
+  set less, for bursts of more than about 500 datagrams more. A very small
+  `sndbuf` drops nearly every burst.
+- Its memory is used only while datagrams wait in the device's queue, whose own
+  limit bounds what all sockets together can have there.
 
-```
-cell bulk {
-    guarantee         enforced
-    overload          shed
-    max_bytes         24k    # pending payload bytes per worker, both directions
-    flow_max_bytes    8k     # pending payload bytes per flow
-    max_buffers       40     # relay buffers its flows hold at once, per worker
-    max_pending       20     # UDP sends in flight, per worker; empty ones count
-    flow_max_pending  8      # UDP sends in flight per flow (1-64)
-    max_flows         4096   # bindings at once, process-wide
-}
-cell quiet {
-    guarantee         enforced
-    overload          shed
-    min_buffers       16     # per worker: every other UDP holder leaves these
-}
-listen udp 0.0.0.0:5301 { cell bulk max_buffers 32 max_pending 16 max_bytes 16k server 10.0.0.9:53 }
-listen udp 0.0.0.0:5302 { cell quiet server 10.0.0.8:53 }
-```
+### Resource receipts
 
-- A UDP send is admitted only if its flow, its listener, its cell and the
-  worker's reserve all have room. Two listeners that each fit their own
-  `max_buffers` are still bounded by their cell's, and no number of
-  compliant cells takes a buffer another cell's `min_buffers` is owed.
-- `max_bytes` counts actual UDP payload, not allocated buffer size, headers
-  or wire overhead. A listener and its cell each count sends in both
-  directions on that worker. `flow_max_bytes` and `flow_max_pending` follow
-  a flow through replacement while old sends settle. Empty datagrams use
-  one operation and zero bytes. Empty requests still retain a receive buffer;
-  empty replies do not.
-- What binds is shed whole before it is queued: counted once in
-  `zl4_udp_rejected{direction,reason="budget"}` and once in
-  `zl4_cell_shed{cell,scope="flow|listener|cell|reserve",kind="pending|buffers|bytes"}`.
-  The first datagram is checked before a binding is acquired. A denied
-  replacement trigger keeps the original binding and counts a deferred
-  move (`zl4_udp_moves_refused{reason="budget"}`); the product remains pinned.
-  Nothing is truncated and nothing waits. Only queued sends incur charges.
-  Each send is released once, by its
-  own completion, whether its binding is open or retiring.
-- `max_flows` counts a binding from before its socket exists until its slot
-  is free, after its last completion, so retiring bindings and a
-  replacement being made both count. A new flow above it is refused under
-  `zl4_udp_flows_refused{reason="cell_flows"}`; a move is deferred.
-- Retiring bindings (#187). A binding replaced by a move, or closed with
-  operations still in flight, retires: it has left lookup but keeps its
-  slot, flow credit and sends until its last completion. A cell
-  may bound that overlap: `flow_max_retiring N` (a flow's replaced
-  generations still retiring) and `max_retiring N` (the cell's retiring
-  bindings, per worker), each at least 1, enforced cells only, no
-  `overload shed` needed. A move that would retire one more than either
-  waits: deferred under `zl4_udp_moves_refused{reason="retiring"}` and
-  `zl4_cell_moves_deferred{cell,scope="flow|cell"}`; the flow keeps its
-  binding and the datagram that asked is dropped. New flows are never
-  refused for it, and the limits count retiring bindings, never open ones.
-  The product has no movement policy (#162 is held), so this matters only
-  where a move is made.
-- Source ports (#187). An ended binding's source port is still its cell's
-  until it has rested (see [UDP](#udp)): `zl4_cell_ports_resting`, on top of
-  `max_flows`, which no longer counts it. `max_source_ports N`, per worker,
-  bounds the ports the cell has in all: those of its open flows, of its
-  retiring bindings, and at rest. At the limit its new flows are refused and
-  its moves deferred, under `reuse_distance`. Without it a cell whose flows
-  end quickly, say because its backend is gone, can come to have every port
-  there is. Cells that each declare theirs cannot take one another's, where
-  the limits times the workers add up to no more than the automatic ports.
-- Buffer and send budgets are per worker; the kernel's hash still picks each
-  flow's worker. They count buffers zl4 retains: the kernel picks a buffer
-  for an arriving datagram before zl4 sees it, so one that is then shed
-  holds it until the next flush. Kernel socket and qdisc queues are not
-  charged.
-
-The envelope. Refused with exit status 2 before any bind: a TCP listener in
-an enforced cell (a TCP relay is bounded only by `recv_high` per direction;
-zl4 does not defer a TCP receive at a cell budget); `min_flows` in an
-enforced cell (a flow reserve would need a free slot on the worker the hash
-picks); `min_buffers` in a run with any TCP listener (a TCP receive could
-take reserved buffers); an enforced cell with nothing to enforce; budgets in
-a `best_effort` cell (except consent to a sibling's reserve) or on a
-listener outside an enforced one; a zero send or buffer cap, a
-buffer cap above the arena (`buffers`), `min_buffers` above `max_buffers`,
-`flow_max_pending` above 64, and reserves summing to more than the arena;
-`max_retiring`, `flow_max_retiring` or `max_source_ports` of 0 or in a
-`best_effort` cell.
-Refused too: send or buffer limits that would leave a cell beside them no
-relay buffer (#185). That is limits whose sum over the other enforced cells
-reaches the arena, and limits that bound no number of buffers at all, such as
-`max_bytes` alone, since an empty request holds a buffer too. `max_buffers`
-or `max_pending` below the arena bounds them, and so does `max_flows` times
-`flow_max_pending`. A cell with `min_buffers` has its own reserve and needs
-none of this from its neighbours.
-
-The stats endpoint adds, only when some cell is enforced:
-`zl4_cell_buffers_held`, `zl4_cell_buffers_peak` (the most any one worker
-held), `zl4_cell_pending`, `zl4_cell_pending_peak`, `zl4_cell_pending_bytes`,
-`zl4_cell_pending_bytes_peak`, `zl4_cell_flows`, `zl4_cell_flows_peak` and `zl4_cell_flows_refused` per
-enforced cell, with `zl4_cell_flows_active`, `zl4_cell_flows_retiring`,
-`zl4_cell_flows_retiring_peak` (the most on any one worker),
-`zl4_cell_flows_allocatable` (credits left under `max_flows`, absent without
-one), `zl4_cell_ports_resting`, `zl4_cell_ports_resting_peak` (the most on any
-one worker) and `zl4_cell_moves_deferred{cell,scope}` (#187); `zl4_cell_shed` per cell; and `zl4_listener_buffers_held`,
-`zl4_listener_buffers_peak`, `zl4_listener_pending`,
-`zl4_listener_pending_peak`, `zl4_listener_pending_bytes` and
-`zl4_listener_pending_bytes_peak` per listener in an enforced cell. Current
-levels sum workers; send and buffer peaks are per-worker maxima. Labels are
-configuration names and fixed enumerations, never a client.
-
-#### Isolating a quiet service from a busy one (#185)
-
-zl4 isolates **listeners in different cells**, when the busy one is a UDP
-listener in an enforced cell whose budgets leave the others their buffers.
-Nothing does this by default.
-
-**Out of date since 2026-12-25:** a UDP reply no longer waits for room, so
-replies do not hold relay buffers behind a slow path, with or without a cell.
-Do not use the `sndbuf 1` below: what does not fit the send buffer is now
-dropped at once (`zl4_udp_failed{direction="down",reason="send_buffer_full"}`),
-and a buffer that small drops nearly every burst.
-
-The profile, opt-in:
-
-```
-buffers     128
-buffer_size 4k
-cell bulk {
-    guarantee    enforced
-    overload     shed
-    max_buffers  112        # 16 of the 128 stay for everybody else
-}
-listen udp 0.0.0.0:5301 { cell bulk sndbuf 1 server 10.0.0.9:5301 }
-listen udp 0.0.0.0:5302 { cell bulk sndbuf 1 server 10.0.0.9:5302 }
-listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
-listen tcp 0.0.0.0:443  { server 10.0.0.8:443 }
-```
-
-- **The cap does the isolating.** Replies to slow clients hold relay buffers
-  until the kernel takes them. At 112 the cell sheds, and the quiet listeners
-  still have 16. Leave more where they receive larger bursts.
-- **`sndbuf 1` keeps the queue where zl4 counts it.** The kernel raises the
-  request to its floor, 4,608 bytes per listening socket (`tb` in
-  `ss -uamn`), instead of the default 212,992 of `net.core.wmem_default`. What
-  waits beyond it waits in relay buffers, under the cap. The kernel's queue
-  is not charged to any budget: count it with the arena.
-  With so small a queue the kernel refuses a reply now and then, one or two in
-  ten thousand under overload: lost whole, and counted in
-  `zl4_udp_failed{direction="down",reason="local_resource"}`.
-- **Every reply that waits also costs a kernel thread** on a listener bound to
-  `0.0.0.0` or `[::]` (see "UDP"). An empty reply waits without a buffer:
-  where servers send them, add `max_pending`.
-- **Size the cap by time, not by memory.** 112 datagrams of 1,200 bytes are
-  about a second of a 1 Mbit/s path. A larger cap delivers more datagrams
-  late, not more in time.
-
-`max_bytes 96000` in the cell beside `max_buffers 112` is the variant called
-`Dd` in #184's comparison, where the profile above is `D`. In all four blocks
-of that comparison `D` delivered more useful bytes, 8% more in total, and `Dd`
-more useful datagrams, 11% more, with a third fewer late ones (1,206 against
-1,888). Both kept every quiet message inside 50 ms, and neither won outright.
-Take `Dd` where small datagrams matter more than volume. (Record:
-`2026-12-21-issue184-matched-cost-v3` in the
-[evidence archive](docs/research/2026-12-25-issue167-evidence-archive.md); one
-arm64 guest, a 1 Mbit/s shaped path.)
-
-The bound this profile is held to is that of the
-[acceptance contract](docs/research/2026-12-22-issue185-contract.md). While
-the busy listeners are offered more than their path carries, every message of
-the quiet UDP and TCP listeners is answered whole, 99.9% of them within 50 ms,
-and none is shed. Within 1 s of the overload's end all are on time again, and
-within 10 s nothing is held, pending or parked. It is measured on arm64
-laboratory guests. It is not a deadline on your hardware.
-
-**Not provided**, and no setting asks for it:
-
-- **Isolation between clients of one UDP listener.** They share its socket,
-  and with it one kernel send queue: a client behind a slow path delays the
-  replies to every other client of that listener, and can cost them some.
-  `flow_max_pending` and `flow_max_bytes` limit what one flow holds, not that.
-  Give clients that need isolation a listener of their own, in another cell.
-- **Isolation from a busy TCP listener.** It cannot be in an enforced cell.
-  Each direction of a relay is bounded by `recv_high`, and by four times the
-  buffers that many bytes fill, but a turn of the ring can bring it 32
-  buffers and it takes two to stop it. Size the arena for 64 more for each
-  direction of the relays you expect to stall.
-- **Isolation of CPU time.** Listeners of one worker share its thread. Offers
-  that saturate a worker slow every listener on it.
-
-Each listener's line names its effective cell (`cell=dns`). The stats
-endpoint exposes the same mapping as `zl4_listener_cell{proto,listener,cell} 1`.
-The listener label retains the numeric `%scope` where Linux binds an IPv6
+A listener is named in the log and in the metrics as it is bound. The label
+retains the numeric `%scope` where Linux binds an IPv6
 address to an interface. Port zero asks for a fresh port per bind; `:0#2`
 identifies the second `listen` directive, not a port assigned by the kernel.
-The health series use the same listener identity prefixed with `tcp/` or `udp/`.
+In the metrics it is prefixed with `tcp/` or `udp/`.
 
 The resources are reported on three lines, kept separate:
 
@@ -389,7 +197,7 @@ The resources are reported on three lines, kept separate:
   the staged workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
   the descriptors open and free, and the namespace's automatic port range.
   The snapshot follows listener setup, the configured stats bind attempt
-  and acquisition of funded check slots. It precedes ordinary probes and
+  and acquisition of the check slots. It precedes ordinary probes and
   worker activation. It is not a readiness signal.
   If `/proc/self/fd` cannot be read, both counts are `unknown` and
   `descriptor_ceiling=limit_only`: only `RLIMIT_NOFILE` constrains the
@@ -397,8 +205,8 @@ The resources are reported on three lines, kept separate:
   (two descriptors each) and `udp_sessions_at_most` (one descriptor and one
   source port each) are separate ceilings, not simultaneously available
   capacity. A warning follows when one is below the number of slots.
-  Only acquired Control check slots hold ports for funded checks. Other
-  programs can still take unclaimed source ports.
+  Only the check slots hold ports in advance. Other programs can take every
+  other source port.
 
 ---
 
@@ -424,8 +232,7 @@ only after a drained event-loop return, an `init` failure, or an abandoned
 stage. A worker whose `init` fails closes its listening sockets before it
 reports the failure, so a partial start serves from staged workers only.
 A plan that relies on fixed capacity needs every configured worker: an
-evidence build, `reuseport_steer cpu`, or any `guarantee enforced` cell
-(its budgets bind on each worker) refuses a partial start with status 1,
+evidence build or `reuseport_steer cpu` refuses a partial start with status 1,
 naming the reason (#178). Any other plan serves with fewer workers than
 configured, as long as one serves, and `activate` warns `partial start`
 with both counts. On error, `stage` abandons and joins
@@ -637,7 +444,7 @@ order, and a ring that takes nothing ends the worker, so this keeps no relay
 for ever. No deadline passes meanwhile, so nothing is counted. For UDP a
 listener's receive left behind counts like one that waits for a buffer.
 
-A UDP datagram that zl4 sheds, for a cell's budget or a backlog, starts the
+A UDP datagram that zl4 sheds, for want of room say, starts the
 clock again like one it relays: its peer was not silent.
 
 The deadline is judged after everything that had arrived by then, however long
@@ -786,9 +593,10 @@ reaches its receive or it idles out.
 Replies leave on the listening socket, from the listener's port. A bound
 listener keeps send-with-address (`SEND`), with no `msghdr` round trip.
 A wildcard listener names the eligible unicast source with `SENDMSG`. The
-worker uses ring I/O only. For wildcard UDP only, the file is blocking so a
-kernel worker can wait for send space: nonblocking `SENDMSG` lost replies
-under pressure on Linux 6.12.115. There is no kernel-version switch, retry
+worker uses ring I/O only. The kernel tries each datagram once, in both
+directions (`MSG_DONTWAIT`): one that finds the send buffer full is dropped
+whole and counted (see [What listeners share](#what-listeners-share)). There is
+no kernel-version switch, retry
 queue or ordering guarantee. A successful local send is not proof of receipt;
 stopping the proxy can still cut off pending replies.
 
@@ -845,13 +653,14 @@ ended because it was idle that long gives its port back at once.
   still taken, so up to 61 kB more. A worker opens no flow while its resting
   ports have its even share of half the descriptor limit; flows already open
   can take them above that when they end.
-* When no port is left that has rested, a new flow is refused and a move
-  deferred, counted under `reuse_distance` and blamed on no backend. No port
+* When no port is left that has rested, a new flow is refused, counted under
+  `reuse_distance` and blamed on no backend. No port
   is given out early. A flow turns down at most sixteen ports that an earlier
   run used too recently, and is then refused although another may have rested;
   those sixteen are not offered again, so the next flows get further.
 * A resting port is no session: it is not in `zl4_udp_sessions_*`, holds no
-  slot and no flow credit, and neither a drain nor a stop waits for it.
+  slot, and neither a drain nor a stop waits for it. It does count against its
+  listener's `max_source_ports` (below).
 * The next run keeps the rule. The last use of each port is kept in shared
   memory, a file of 1 MB named after the user and the network namespace in
   `udp_reuse_dir` (`/dev/shm`; any directory on tmpfs), which survives the
@@ -909,6 +718,35 @@ What this does not cover:
 * **Address translation behind zl4.** A NAT between zl4 and the backend has
   ports of its own and reuses them by its own rule (RFC 6888 asks 120 s of a
   carrier's).
+
+**A listener's own limit: `max_source_ports N`.** Because a port rests long
+after its flow, a flood of new clients at one service, or a backend that is gone
+and ends its flows quickly, can come to have every port there is, and then no
+other UDP service gets a new flow. The directive keeps a listener to N ports:
+
+```
+listen udp 0.0.0.0:5301 { max_source_ports 8000  server 10.0.0.9:5301 }
+listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
+```
+
+* N is the listener's total over all workers, and is never exceeded. Everything
+  that uses or keeps a port counts: a flow being opened, from before its socket
+  exists; an open one; one that has ended with operations still out; and a port that rests. So does the port of an earlier run that a new flow
+  drew and turned down as too young.
+* At the limit a new flow is refused, under `source_port_limit`, before the kernel is asked for anything. The flows that
+  are open are served as before.
+* N ports carry at most N / the longer of `udp_reuse_after` and the listener's
+  `idle_timeout` new flows a second for good; the start prints the figure. Leave
+  room for the clients the service has at once plus the ports that rest.
+* No limit is the default. 0 and a limit on a TCP listener are refused. The
+  limits of several listeners may add up to more than there are ports; then they
+  no longer keep a port for each.
+* A port that has rested is free once its own worker has seen that: at once if a
+  new flow comes to that worker, else at its next tick (`tick`, 250 ms; at most
+  512 ports a tick). Until then another worker can refuse a flow for which there
+  is room.
+* It is one counter for all workers, written when a port is taken and when it is
+  given back, never for a datagram of an open flow.
 
 **New flows wait for ports; established ones do not wait for new flows.** The
 kernel picks a new upstream socket's port by searching its table of bound
@@ -1011,8 +849,9 @@ would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
 backend is penalised. A connect the ring has not taken has not asked, so it
 keeps its turn. A backend with ports left is never held for another's.
 
-UDP has no flow control, so the only honest response to a backlog is to drop:
-sessions shed datagrams beyond 64 in flight, and the drops are counted.
+UDP has no flow control, so the only honest response to a backlog is to drop: a
+datagram the socket's send buffer has no room for is dropped whole and counted,
+in either direction. The buffer absorbs bursts (see `sndbuf`).
 
 A datagram is relayed whole or not at all, in both directions, and an empty
 datagram is relayed as an empty datagram. UDP keeps message boundaries, so the
@@ -1110,7 +949,7 @@ What may change live, the supported subset, is a server's `weight` and
 flows and its health checks go on). Everything else is the serving group's
 shape and is rejected, naming the first difference: listeners and their
 addresses, the server list (addresses, `check=` addresses, count and
-order), `balance`, workers, cells, timers, health settings, socket options,
+order), `balance`, workers, timers, health settings, `max_source_ports`, socket options,
 `stats`, `log` and `policy_socket` itself. Those need a restart, and a
 restart is not hitless: established TCP connections end and UDP clients get
 new upstream sockets. Comments and blank lines are not differences.
@@ -1194,8 +1033,7 @@ What an update does and does not do:
   timeout, to end it. Once it has ended, the client's next datagram is a
   new flow: a new assignment by the current policy, opened as any new flow is. Its
   upstream socket is new; its source port is whatever the kernel assigns
-  and may or may not differ. The lost datagram is not replayed, and
-  nothing is counted as moved (`zl4_udp_sessions_moved`).
+  and may or may not differ. The lost datagram is not replayed.
 * At most two generations exist: the active one and the one it replaced,
   retained only while a borrower is still counted in it: a worker copying
   its weights, or a `/metrics` scrape or fail-open look copying one
@@ -1261,17 +1099,15 @@ Every checked backend has its own turn, due `health_interval` after its
 previous one began. Due backends go oldest first, by when a check last left
 this host for them, so neither their position in the configuration nor a
 slow listener decides who is checked. At most 256 checks are in flight across
-all listeners. Each funded pool below takes its requested slots out of that
-cap; unfunded listeners share the remainder. With N checked backends on H
-listeners sharing C fully acquired slots (C = 256 if none are funded), each
-listener keeps one for itself, and a due check starts within
-ceil(N / (C - H + 1)) x the longest `health_timeout`, plus the checker's
+all listeners, and each listener keeps one of them for itself. With N checked
+backends on H listeners a due check starts within
+ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
 50 ms tick. That bound is conditional, not a guarantee: it holds while this
 host can issue checks, the checker thread runs, and issuing and settling
 checks take next to no time. One pass of the checker starts checks for at
 most one tick and then looks at those in flight, so slow `socket` or
 `connect` calls, or a paused or starved checker, stretch it by that time.
-`zl4_health_turn_wait_max_ms` reports what was actually waited. An unfunded check that
+`zl4_health_turn_wait_max_ms` reports what was actually waited. A check that
 settles closes its socket at once; one that is not answered in time is
 closed at its deadline, so a late answer cannot count for it or for the next
 check. A stop interrupts the sweep within a tick: no check starts after
@@ -1322,10 +1158,9 @@ unreachable, timed out, reset, host or network down) is `local_other`. A
 connect that completes with EACCES stays a fail: that is also how an
 ICMPv6 "administratively prohibited" from any router on the way arrives,
 and the checker cannot tell the two apart.
-An unfunded check refused a descriptor or socket memory waits if another
-unfunded check is in flight; otherwise its turn is an unknown. A funded
-check returns its socket to its own pool, not to this queue. An unfunded
-waiter cannot delay checks that already hold their descriptors.
+A check that finds no descriptor, source port or socket memory runs on the socket
+held for that (below), so such an unknown comes only while that one cannot be
+held either.
 
 A backend's last real result is **stale** once it is older than
 `2 x health_interval + health_timeout`, one missed round. Staleness is
@@ -1362,67 +1197,59 @@ progress) for `zl4_backend_up`, `zl4_backend_eligible` and
 looks, health is rendered live and the other two are left out with a
 comment saying so.
 
-#### Control capacity for checks (#171)
+#### When descriptors or source ports run out (#171)
 
 Checks share the process's descriptors and the network namespace's automatic
 source ports with everything else. When UDP flows hold every descriptor zl4
-may open, or another program holds every free port, a check cannot be issued
-and its backend's evidence goes stale (above). A cell can fund its checks
-instead:
+may open, or another program holds every free port, a check could not be issued,
+and an outage would go unseen for as long as that lasts. So zl4 holds one
+**check slot** for each address family it checks, for the whole process and
+without a setting: a TCP socket bound by number to a free automatic source port,
+from the start to the stop. Data that later fills the descriptor table cannot
+take its descriptor, and neither another program's `connect` nor its `bind` (with
+or without `SO_REUSEADDR`) can take its port.
+
+A check uses a socket of its own as long as there is one to be had, and the slot
+only when there is none. It returns the slot with `connect(AF_UNSPEC)`: the
+connection ends with a reset, which leaves no `TIME_WAIT` on the held port, and
+the socket, descriptor and port stay held for the next check. A late answer
+meets a socket that no longer expects it and is reset by the kernel. If the slot
+is busy, a check waits for it and keeps its place. Checks of the other address
+family do not wait with it.
+
+So however long the shortage lasts, every backend is still checked, one at a
+time for each address family in the worst case. Due checks go oldest first, so
+while one waits every other goes at most once, and a backend's turns are at most
 
 ```
-cell dns {
-  protect control
-  min_checks 2      # checks in flight at once, per address family
-}
-listen udp 0.0.0.0:53 { cell dns  health on  server 10.0.0.1:53  server 10.0.0.2:53 }
+round = the longer of its health_interval and health_timeout
+        + the health_timeout of every other checked backend of the family
 ```
 
-`min_checks N` is the cell's Control minimum. Once every listener and the
-stats endpoint are bound, and before any worker serves, zl4 acquires N
-**check slots** per address family the cell's checks use. The plan's own
-ports go first: the kernel hands a slot only a port no socket holds, so a
-slot never takes a port a listener or the stats endpoint binds, even when
-that port lies in the automatic range. A slot
-is one TCP socket held for the whole run and bound by number to a free
-automatic source port: one descriptor and one port that only this cell's
-checks use. Data that later fills the descriptor table cannot take the
-descriptor, and neither another program's `connect` nor its `bind` (with
-or without `SO_REUSEADDR`) can take the port. A funded check connects from a
-free slot and, when it settles, returns it with `connect(AF_UNSPEC)`: the
-connection ends with a reset, which leaves no `TIME_WAIT` on the held port,
-and the socket, descriptor and port stay held for the next check. A late
-answer meets a socket that no longer expects it and is reset by the kernel.
+apart, plus the checker's 50 ms tick for each. An outage is DOWN within
+`health_fall` x round + one `health_timeout`, a recovery UP within `health_rise`
+x round + one `health_timeout`. Only backends that do not answer use up their
+`health_timeout`; the others take a round trip. At the defaults (3 s, 1 s) up to
+three silent backends delay nothing. What is not checked in time is reported
+stale, never guessed: no check passes or fails without an answer or a deadline
+of its own.
 
-The plan refuses `min_checks` without `protect control`, in a cell with no
-`health on` listener, smaller than the cell's checked listeners (each keeps
-one of its slots, as each listener keeps one check above), or larger, with
-every unfunded checked listener's own check, than the 256 checks in flight.
-`protect control` alone funds nothing. There is no default and no spare:
-a cell without `min_checks` checks exactly as before.
-
-What is held is what was acquired, not what was asked for. At the start, and
-whenever it changes, the log says how many of the requested slots the cell
-holds, on which ports, and why the rest are not held (`no descriptor`, `no
-source port`, ...). zl4 asks again every 50 ms. While a funded cell holds
-no slot its checks are not issued: each turn is an unknown with that reason,
-and its backends go stale, never pass or fail. With fewer slots than
-requested, or more due backends than slots, a due check waits for a free
-slot, oldest first. At stop every slot is returned and closed, and the log
-gives the cell's `granted` and `returned` checks, which must be equal.
+The slot is acquired once every listener and the stats endpoint are bound, and
+before any worker serves: the kernel hands it only a port no socket holds, so it
+never takes a port of theirs. If it cannot be had, the log says why (`no
+descriptor`, `no source port`, ...), and zl4 asks again every 50 ms. Until then a
+check that finds no socket spends its turn as an unknown with that reason. The
+log says which port it holds, and at the stop how many checks ran on it.
 
 | Series | Meaning |
 |---|---|
-| `zl4_control_slots` | per cell and `family`: `state` `requested`, `acquired`, `in_use` |
-| `zl4_control_unavailable` | `reason` the slots not held are not (`none` when all are) |
-| `zl4_control_granted` | checks started on a held slot |
-| `zl4_control_returned` | slots given back; `granted - returned` is `in_use` |
-| `zl4_control_acquire_refused` | attempts to hold a slot refused, by `reason` |
+| `zl4_health_slot_held{family}` | 1 while the slot is held. At 0, a shortage of descriptors or source ports leaves checks unissued |
+| `zl4_health_slot_checks{family}` | checks that ran on it because no other socket was to be had. Rising, the process is short of descriptors or source ports |
 
 A slot does not cover the network's own capacity, kernel memory for the
 connection (`ENOBUFS` still makes a check unknown), or a lost reset, which
 can cost the next check on that tuple a SYN retransmission. The `/metrics`
-endpoint is not funded: while data holds every descriptor it cannot accept a
+endpoint has nothing in reserve: while data holds every descriptor it cannot accept a
 scrape. The scrape waits in the endpoint's listen queue; the endpoint asks
 again after pauses of 10 ms doubling to 500 ms rather than spinning, logs
 once that accepts are refused and once when they work again, and answers a
@@ -1441,65 +1268,6 @@ soon the thread is scheduled or the process exits. A
 client's silence or departure is not logged; a scrape zl4 itself fails to
 answer (a failed poll, read or write) is logged as an error once, and again
 when a scrape is answered.
-
-#### Recovery capacity for replacements (#173)
-
-**This build refuses `min_moves`.** It moves no flow: `recovery pinned` is the
-only recovery policy, so capacity held for moves would cost what it holds and
-serve nothing. A configuration that names it is refused with exit status 2,
-like `recovery move`. What follows is in the source for the build that has
-something to move flows; it is judged on #172's labelled movement test
-adapter, which is no product.
-
-Moving a UDP flow to another backend takes a replacement binding (#172): a
-session slot on the flow's worker, a descriptor, an automatic source port,
-submission room and, in an enforced cell, a flow credit. New flows, checks in
-flight and other programs take the same things: with one free port, a UDP
-check in flight is enough to refuse the replacement. A cell funds its
-replacements with `protect recovery` and `min_moves N`. Then, after the
-listeners, the stats endpoint and any Control slots are held and before any
-worker serves, zl4 acquires N **reservations** on each worker. A reservation
-is a session slot off that worker's free list, a UDP socket bound to its own
-automatic source port for each address family of the cell's servers, four
-submission entries that ordinary work leaves free and, in an enforced cell,
-one of its `max_flows` credits.
-
-A replacement in the cell connects a reservation's socket to the new backend
-and commits into its slot. It never takes what new flows use: with no whole
-reservation on its worker it is deferred
-(`zl4_udp_moves_refused{reason="recovery"}`) and the flow keeps its binding.
-A reservation stays outstanding until the old binding has retired (its last
-completion), which gives its slot and credit back, and that binding's source
-port has rested (`udp_reuse_after`). Only then is a new socket bound: taken
-earlier, each move would cost the others one more port. So `min_moves` is the
-number of moves a worker can make in that time. A replacement on a reservation
-is not held back while other ports rest: neither the worker's share of resting
-ports nor the cell's `max_source_ports` refuses it. The cell's limit counts the
-reservations' ports from the start instead, held yet or not, and its new flows
-leave them. A held socket drops every datagram that
-reaches it until a replacement is committed on it, and one whose replacement
-was refused after touching it is closed and never used again. How
-reservations meet the port-search rest, datagrams before the first request,
-refused submissions and a stop is written at the top of `src/recovery.zig`.
-
-What is held is what was acquired. The log says at the start, and whenever it
-changes, how many reservations each worker holds and why the rest are not
-whole; zl4 asks again on the worker's tick, at most every 50 ms. The series
-exist only where a cell funds replacements:
-
-| Series | Meaning |
-|---|---|
-| `zl4_recovery_reservations` | per cell, over the workers: `state` `requested`, `held` (whole and free), `outstanding` |
-| `zl4_recovery_unavailable` | `reason` a reservation is not whole (`none` when all are) |
-| `zl4_recovery_granted` | replacements committed on a reservation |
-| `zl4_recovery_returned` | reservations given back when the retired binding was freed; `granted - returned` is `outstanding` |
-| `zl4_recovery_acquire_refused` | attempts to acquire a part refused, by `reason` |
-
-A reservation does not cover relay buffers for the return receive (a
-replacement is still deferred `buffers` while every buffer is held; an
-enforced cell's `min_buffers` reserves those), the backend's answer, kernel
-socket memory, or a submission queue the kernel will not drain beyond the
-kept entries.
 
 ### Timers
 
@@ -2238,15 +2006,15 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. The other peer is reset too (see "How a relay ends"). Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
-| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). A move refused for the same reason (`zl4_udp_moves_refused{reason="source"}`) counts here too and keeps its binding. Sustained growth means widen the range or move other port users off it (#168, #172). |
-| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`, which counts refused moves too), `connect` (the backend's: also in `zl4_connect_failed`), `cell_flows` (the flow's enforced cell already holds its `max_flows` bindings, retiring ones included; #182) and `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, the flow's cell has as many ports as it may, or the run waits after its start because it does not know what an earlier one used; not in `zl4_udp_source_unavailable`; #187). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `cell_flows` and `reuse_distance` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
-| `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot, its flow credit and its send charges until its last one; and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
+| `zl4_udp_source_unavailable` | New UDP flows refused because this host had no local source port (the automatic range, `net.ipv4.ip_local_port_range`, is full, counting every other program's sockets) or source address for their upstream socket. Each one's datagram is also in `zl4_udp_dropped`; no session opens and the backend is not blamed, and the flow's next datagram tries again. Some are refused without asking the kernel: its search for a port takes milliseconds of the worker's time when there is none, so after one that took long the worker asks no more for eight times as long as it took, at most 64 ms (see "UDP"). Sustained growth means widen the range or move other port users off it (#168). |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (also in `zl4_udp_source_unavailable`), `connect` (the backend's: also in `zl4_connect_failed`), `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, or the run waits after its start because it does not know what an earlier one used; not in `zl4_udp_source_unavailable`; #187) and `source_port_limit` (the listener has as many source ports as its `max_source_ports` allows; #167). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `reuse_distance` and `source_port_limit` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot until its last one; and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
 | `zl4_udp_ports_resting` | Source ports of ended UDP flows that no flow may have yet (`udp_reuse_after`, see "UDP"), each with its socket and descriptor. Added to `zl4_udp_sessions_active` and `_retiring` it is what zl4 holds of the automatic range (#187). |
+| `zl4_udp_source_ports{listener}` / `zl4_udp_source_ports_max{listener}` | Only for a listener with `max_source_ports`: the source ports it has now over all workers, for flows being opened, open or retiring and at rest, and its limit (see "UDP"). At the limit its new flows are refused as `zl4_udp_flows_refused{reason="source_port_limit"}` (#167). |
 | `zl4_udp_ports_rested_again` | Times a resting port turned out to have received a datagram and started its rest again: a backend answers later than its flows live, or keeps sending to one that is over. Each is a datagram that without the rest could have reached another client (#187). |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
-| `zl4_udp_moves_attempted` / `zl4_udp_sessions_moved` / `zl4_udp_moves_deferred` / `zl4_udp_moves_failed` | Moves of an open UDP flow to a new binding that a movement policy asked for, and how each ended: committed, deferred for a local shortage (session slot, descriptor, source port, buffer for the return receive, submission room) or a drain, or failed because no backend that is up could be had. `attempted` is the sum of the other three. A move commits only once its replacement is had whole; a deferred or failed one leaves the flow on the binding it had and drops the datagram that asked, counted in `zl4_udp_dropped` and in `zl4_udp_rejected{direction="up",reason="move"}` (#172). `zl4_udp_moves_refused{reason}` gives each refused move once by bounded reason: the new-flow reasons of `zl4_udp_flows_refused`, which a move's refusal never enters, plus `buffers` (every buffer held, so the new return receive would park), `submission` (no ring room for the replacement's receive, the old binding's cancel, and the datagram's send), `budget` (the triggering datagram would exceed an enforced cell's send budget; that datagram is counted in `zl4_udp_rejected{direction="up",reason="budget"}`, not under `move`; #182), `retiring` (an enforced cell's `flow_max_retiring` or `max_retiring` is reached; #187) and `recovery` (the flow's cell funds its replacements and this worker held no whole reservation; #173). Only `no_backend` and `connect` are failures. A move refused for `sessions`, `source` or `connect` also counts in `zl4_conns_rejected`, `zl4_udp_source_unavailable` or `zl4_connect_failed`, as a new flow's refusal does. This build has no movement policy, so all of these stay zero (#162 is held). |
-| `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
+| `zl4_cq_overflow` | Completions the kernel **lost**: the queue was full and it had no memory to keep them aside, which it does otherwise without a count. Should always be zero. What a lost one belonged to (a buffer, a descriptor, a listener's receive) is not given back: restart, and raise `sq_entries`. |
 | `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused work is asked for again within milliseconds, until the ring takes it, and stalls for as long as the ring refuses; each such retry that is refused counts here too. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
@@ -2277,12 +2045,10 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 
 * `received` counts datagrams taken off a socket, even empty and oversized
   ones. `rejected{direction,reason}` partitions pre-queue losses into
-  `oversized`, `malformed`, `admission`, `backlog`, `closing`, `submission`,
-  `move`, `budget`, `early` (`down` only: on the flow's upstream socket before
-  its first request was sent). `flows_refused` breaks down `admission`, `moves_refused`
-  breaks down `move` (#172; with its own `budget` reason for a move's
-  trigger, whose datagram is in `budget`, not `move`), and `zl4_cell_shed`
-  breaks down `budget` by cell, scope and kind (#182). `deferred` is a gauge of datagrams
+  `oversized`, `malformed`, `admission`, `closing`, `submission`,
+  `early` (`down` only: on the flow's upstream socket before
+  its first request was sent). `flows_refused` breaks down `admission`.
+  `deferred` is a gauge of datagrams
   retained before queueing, currently zero: a refused send is shed, never
   retried. A parked receive hasn't taken another datagram yet.
 * `packets_up` and `packets_down` keep their original **queue-time** meaning,
@@ -2327,13 +2093,13 @@ packets_up (or packets_down) = local_completed + failed + cancelled + change in 
 | `src/tcp.zig` | TCP relay state machine |
 | `src/send_pipeline.zig` | A relay direction's send side: backlog, zero-copy slots, releases |
 | `src/udp.zig` | UDP session relay and flow table |
-| `src/recovery.zig` | What a cell holds for binding replacements, from the start to the stop |
 | `src/port_search.zig` | How often a worker asks the kernel for a source port once ports are short |
-| `src/reuse.zig` | When a UDP source port may carry another flow: resting ports, and their last use for the next run |
+| `src/reuse.zig` | When a UDP source port may carry another flow: resting ports, their last use for the next run, and a listener's limit of ports |
 | `src/bufring.zig` | Relay arena and provided-buffer ring |
 | `src/pool.zig` | Slab pool, timing wheel, PRNG |
 | `src/upstream.zig` | Backend state and load balancing |
 | `src/health.zig` | Active probing |
+| `src/control.zig` | The sockets that health checks hold in reserve |
 | `src/proxyproto.zig` | PROXY protocol v1/v2 |
 | `src/config.zig` | Configuration model and parser |
 | `src/metrics.zig` | Counters and stats endpoint |
