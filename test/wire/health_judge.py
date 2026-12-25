@@ -20,6 +20,7 @@ REASONS = ('descriptor', 'source_port', 'send_resource', 'local_other', 'denied'
 OUTCOMES = ('pass', 'fail', 'unknown')
 PER_LISTENER = ('zl4_listener_fail_open', 'zl4_health_in_flight', 'zl4_health_waiting',
                 'zl4_health_oldest_wait_ms', 'zl4_health_turn_wait_max_ms')
+PER_FAMILY = ('zl4_health_slot_held', 'zl4_health_slot_checks')
 
 SO_MEMINFO, MEMINFO_VARS, MEMINFO_DROPS = 55, 9, 8
 
@@ -42,12 +43,13 @@ def is_health_series(name, labels):
     return name.startswith(('zl4_health_', 'zl4_backend_', 'zl4_listener_fail_open')) or 'server' in labels
 
 
-def series_problems(series, listeners):
+def series_problems(series, listeners, families=('ipv4',)):
     """The health series of one document are exactly the documented set for
     the configured servers: none missing, none beyond it, whatever outcomes
     the checks have had. `series`: (name, labels, value) of a document that
     repeats none. `listeners`: [(listener label, [(addr, target), ...])] of
-    every listener with checks. The two state labels (`result`, `reason` of
+    every listener with checks, `families` the address families they check
+    (one check slot each, #171). The two state labels (`result`, `reason` of
     zl4_health_unavailable) each take one value of a fixed list."""
     out = []
     got = {(n, frozenset(lab.items())) for n, lab, _ in series if is_health_series(n, lab)}
@@ -84,6 +86,9 @@ def series_problems(series, listeners):
                 add('zl4_health_unissued', **one, reason=r)
         for name in PER_LISTENER:
             add(name, listener=lst)
+    for family in families:
+        for name in PER_FAMILY:
+            add(name, family=family)
 
     def show(items):
         return sorted(n + str(dict(sorted(lab))) for n, lab in items)[:6]
@@ -243,7 +248,7 @@ SERVERS = [('127.0.0.1:10', '127.0.0.1:10'), ('127.0.0.1:11', '127.0.0.1:11')]
 
 
 def _document(results=('pass', 'fail'), reasons=('none', 'source_port')):
-    out = [(n, dict(listener=LST), 0) for n in PER_LISTENER]
+    out = [(n, dict(listener=LST), 0) for n in PER_LISTENER] + [(n, dict(family='ipv4'), 1) for n in PER_FAMILY]
     for i, (addr, target) in enumerate(SERVERS):
         one = dict(listener=LST, server=str(i))
         out += [('zl4_backend_up', dict(one, addr=addr), 1), ('zl4_backend_eligible', dict(one, addr=addr), 1),
@@ -277,6 +282,8 @@ def selftest():
             ('both results at once', good + [('zl4_health_last_result', dict(one, transport='tcp', target=SERVERS[0][1], result='fail'), 1)]),
             ('a new health series', good + [('zl4_health_last_errno', dict(one), 1)]),
             ('another listener', good + [('zl4_listener_fail_open', dict(listener='udp/127.0.0.1:2'), 0)]),
+            ('a slot of a family that is not checked', good + [('zl4_health_slot_held', dict(family='ipv6'), 1)]),
+            ('no slot series', [s for s in good if s[0] != 'zl4_health_slot_checks']),
             ('one series missing', [s for s in good if s[0] != 'zl4_health_late_turns']),
             ('one server missing', [s for s in good if s[1].get('server') != '1']),
             ('the wrong target', [(n, dict(lab, target='127.0.0.1:99') if 'target' in lab else lab, v) for n, lab, v in good]),

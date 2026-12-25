@@ -16,9 +16,12 @@ Scenarios:
                against the backend's own receipts.
   descriptors  the process runs out of descriptors (a real RLIMIT_NOFILE);
                the checker cannot open a socket.
+               In these two zl4 has no check slot (no_check_slot.py): on the
+               slot it would issue the checks all the same, which is
+               control_capacity.py's subject.
   sendres      connect() returns ENOBUFS (send resources), injected at the
                syscall boundary by a seccomp user-notification supervisor
-               (the one emulated shortage here; the others are real).
+               (emulated; the shortages of ports and descriptors are real).
   denied       connect() returns EPERM, then EACCES, as a local policy
                (seccomp, an LSM, a netfilter OUTPUT rule, a `prohibit`
                route) answers it, injected the same way: unknown, reason
@@ -55,6 +58,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import health_judge as hj  # noqa: E402  the rules, shown to fail offline
+import no_check_slot  # noqa: E402
 import wire_verdict as wv  # noqa: E402  strict /metrics
 
 if os.getuid() == 0 or socket.if_nameindex() != [(1, 'lo')] or \
@@ -487,8 +491,9 @@ class Injector:
 
 # --- scenarios --------------------------------------------------------------
 
-def settle():
-    """B silent and DOWN, A and C answered at least twice."""
+def settle(slot=1):
+    """B silent and DOWN, A and C answered at least twice; and whether there is
+    a check slot."""
     wait(lambda: '1/1 workers running' in log(), 5, 'workers running')
     wait(lambda: lines(rf'backend {addr("B")} is DOWN'), 5, 'B DOWN')
     wait(lambda: len(peers['A'].probes) >= 2, 5, 'A probed')
@@ -502,6 +507,8 @@ def settle():
               e.get('result') == res and e.get('transport') == 'tcp' and e.get('target') == addr(k)
               and e.get('stale') == 0 and e.get('unavailable') == 'none'
               and 0 <= e.get('age_ms', -1) <= INTERVAL + TIMEOUT + 150, e)
+    held = [v for n, _, v in m if n == 'zl4_health_slot_held']
+    check('precondition: ' + ('the check slot is held' if slot else 'there is no check slot'), held == [slot], held)
     series_check('before the outcomes change', m)
     return m
 
@@ -561,7 +568,7 @@ def tuples_to(dst, skip=()):
 
 def scenario_evidence():
     A, B, C = peers['A'], peers['B'], peers['C']
-    settle()
+    settle(slot=0)
     # --- no probe can reach C (responding) or B (silent, DOWN) from here ---
     sample = Sampler()
     held, missing = hold_all_ports('BC', sample)
@@ -735,7 +742,7 @@ def scenario_evidence():
 def scenario_descriptors(proc):
     global udp_echo
     A = peers['A']
-    settle()
+    settle(slot=0)
     limit = int(re.search(r'Max open files\s+(\d+)', Path(f'/proc/{proc.pid}/limits').read_text()).group(1))
     nfd = lambda: len(os.listdir(f'/proc/{proc.pid}/fd'))
     clients = []
@@ -898,6 +905,9 @@ def main():
     if SCENARIO in ('sendres', 'denied'):
         inj = Injector()
         preexec = inj.preexec
+    else:
+        none, limits = no_check_slot.NoCheckSlot(), preexec
+        preexec = lambda: (limits and limits(), none.preexec())
     exit_code, err = None, None
     with tempfile.TemporaryDirectory(dir=os.environ.get('RUN_DIR')) as td:
         cfg, log_path = Path(td) / 'cfg', Path(td) / 'log'
@@ -905,8 +915,7 @@ def main():
         with log_path.open('w') as out:
             p = sp.Popen([EXE, '-c', cfg], stdout=out, stderr=out, preexec_fn=preexec)
         try:
-            if inj:
-                inj.start()
+            (inj or none).start()
             if SCENARIO == 'evidence':
                 scenario_evidence()
             elif SCENARIO == 'descriptors':
@@ -927,6 +936,8 @@ def main():
                 p.wait()
             if inj:
                 inj.stop = True
+            else:
+                none.stop()
             text = log()
     if os.environ.get('RUN_DIR'):
         Path(os.environ['RUN_DIR'], f'{SCENARIO}-{sys.argv[3] if len(sys.argv) > 3 else ORDER}.zl4.log').write_text(text)
