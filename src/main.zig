@@ -374,9 +374,9 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
     // --- workers ------------------------------------------------------------
     summarise(run_plan);
     // --- control capacity (#171) ---------------------------------------
-    // The check slots funded cells declared, planned here and acquired
+    // The check slots listeners asked for, planned here and acquired
     // below, once the plan's own ports are bound.
-    var held_control = control.Control.init(gpa, cfg) catch |e| {
+    var held_control = control.Control.init(gpa, cfg, shared.groups) catch |e| {
         inherited.release();
         return e;
     };

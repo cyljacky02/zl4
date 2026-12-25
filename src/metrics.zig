@@ -529,7 +529,7 @@ pub const Registry = struct {
     cells: []const ListenerCell = &.{},
     /// One per listener; health series are rendered for those with checks.
     groups: []const upstream.Group = &.{},
-    /// The funded cells' check slots (#171), one pool per cell and family.
+    /// The funded check slots (#171), one pool per listener and family.
     control: []const control.Pool = &.{},
     /// The enforced cells' budgets and ledgers (#182), and each cell's name
     /// in plan order; the budget series are absent unless `active`.
@@ -566,7 +566,7 @@ pub const ListenerCell = struct {
 const HEALTH_BYTES_PER_SERVER = 2048;
 /// Five per-listener series of at most ~140 bytes each.
 const HEALTH_BYTES_PER_LISTENER = 1024;
-/// Eleven series of at most ~150 bytes each (a 64-byte cell name).
+/// Eleven series of at most ~150 bytes each (a 62-byte listener label).
 const CONTROL_BYTES_PER_POOL = 2048;
 /// The routing policy's nine series and three TYPE lines (#180), fixed.
 const POLICY_BYTES = 1024;
@@ -1055,8 +1055,8 @@ fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
     return out.buffer.n;
 }
 
-/// What each funded cell's check slots are doing (#171), per cell and
-/// address family, absent when no cell funds its checks:
+/// What each funded listener's check slots are doing (#171), per listener and
+/// address family, absent when none funds its checks:
 ///
 ///   zl4_control_slots           state="requested|acquired|in_use"
 ///   zl4_control_unavailable     reason="none" when every requested slot is
@@ -1072,26 +1072,26 @@ fn renderControl(reg: *const Registry, buf: []u8) ?usize {
     if (!out.line("# TYPE zl4_control_slots gauge", .{})) return null;
     for (reg.control) |*p| {
         const fam = @tagName(p.family);
-        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"requested\"}} {d}", .{ p.cell_name, fam, p.requested() })) return null;
-        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"acquired\"}} {d}", .{ p.cell_name, fam, p.acquired.load(.monotonic) })) return null;
-        if (!out.line("zl4_control_slots{{cell=\"{s}\",family=\"{s}\",state=\"in_use\"}} {d}", .{ p.cell_name, fam, p.in_use.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"requested\"}} {d}", .{ p.listener, fam, p.requested() })) return null;
+        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"acquired\"}} {d}", .{ p.listener, fam, p.acquired.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_slots{{listener=\"{s}\",family=\"{s}\",state=\"in_use\"}} {d}", .{ p.listener, fam, p.in_use.load(.monotonic) })) return null;
     }
     if (!out.line("# TYPE zl4_control_unavailable gauge", .{})) return null;
     for (reg.control) |*p| {
-        if (!out.line("zl4_control_unavailable{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} 1", .{ p.cell_name, @tagName(p.family), @tagName(p.unavailableReason()) })) return null;
+        if (!out.line("zl4_control_unavailable{{listener=\"{s}\",family=\"{s}\",reason=\"{s}\"}} 1", .{ p.listener, @tagName(p.family), @tagName(p.unavailableReason()) })) return null;
     }
     if (!out.line("# TYPE zl4_control_granted counter", .{})) return null;
     for (reg.control) |*p| {
-        if (!out.line("zl4_control_granted{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.granted.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_granted{{listener=\"{s}\",family=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), p.granted.load(.monotonic) })) return null;
     }
     if (!out.line("# TYPE zl4_control_returned counter", .{})) return null;
     for (reg.control) |*p| {
-        if (!out.line("zl4_control_returned{{cell=\"{s}\",family=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), p.returned.load(.monotonic) })) return null;
+        if (!out.line("zl4_control_returned{{listener=\"{s}\",family=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), p.returned.load(.monotonic) })) return null;
     }
     if (!out.line("# TYPE zl4_control_acquire_refused counter", .{})) return null;
     for (reg.control) |*p| {
         for (upstream.Unissued.reasons, 0..) |r, k| {
-            if (!out.line("zl4_control_acquire_refused{{cell=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.cell_name, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
+            if (!out.line("zl4_control_acquire_refused{{listener=\"{s}\",family=\"{s}\",reason=\"{s}\"}} {d}", .{ p.listener, @tagName(p.family), @tagName(r), p.refused[k].load(.monotonic) })) return null;
         }
     }
     return out.buffer.n;
@@ -2239,6 +2239,34 @@ test "budget series name cells, listeners and fixed enumerations only, and only 
         if (std.mem.startsWith(u8, line, "zl4_cell_shed{")) shed_lines += 1;
     }
     try std.testing.expectEqual(@as(usize, 2 * budget.shed_kinds), shed_lines);
+}
+
+test "check slots render per listener and family, and only where a listener funds them" {
+    var workers = [_]Stats{.{}};
+    var slots: [2]control.Slot = @splat(.{});
+    var pools = [_]control.Pool{.{ .lid = 0, .listener = "udp/127.0.0.1:53", .family = .ipv4, .slots = &slots }};
+    pools[0].acquired.store(1, .monotonic);
+    pools[0].granted.store(5, .monotonic);
+    pools[0].returned.store(4, .monotonic);
+    pools[0].unavailable.store(@backingInt(upstream.Unissued.source_port), .monotonic);
+    pools[0].refused[@backingInt(upstream.Unissued.source_port) - 1].store(7, .monotonic);
+    var buf: [32 * 1024]u8 = undefined;
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .control = &pools };
+    const out = render(&reg, &buf);
+    for ([_][]const u8{
+        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"requested\"} 2\n",
+        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"acquired\"} 1\n",
+        "zl4_control_slots{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",state=\"in_use\"} 0\n",
+        "zl4_control_unavailable{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",reason=\"source_port\"} 1\n",
+        "zl4_control_granted{listener=\"udp/127.0.0.1:53\",family=\"ipv4\"} 5\n",
+        "zl4_control_returned{listener=\"udp/127.0.0.1:53\",family=\"ipv4\"} 4\n",
+        "zl4_control_acquire_refused{listener=\"udp/127.0.0.1:53\",family=\"ipv4\",reason=\"source_port\"} 7\n",
+    }) |want| std.testing.expect(std.mem.find(u8, out, want) != null) catch |e| {
+        std.debug.print("missing: {s}", .{want});
+        return e;
+    };
+    const none = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_control_") == null);
 }
 
 test "health series fit their budget at the longest labels and 20-digit values, viewed or not" {

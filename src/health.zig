@@ -52,14 +52,13 @@
 //! fail by the deadline it missed. An unreadable SO_ERROR is an unknown,
 //! never a pass. See `answer` for the kernel assumptions.
 //!
-//! Funded checks (#171). A listener whose cell declares `min_checks` checks
-//! only through the slots `control.zig` holds for that cell: a socket each,
+//! Funded checks (#171). A listener with `health_min_checks` checks only
+//! through the slots `control.zig` holds for that listener: a socket each,
 //! with its own descriptor and TCP source port, taken before the workers
 //! run. A funded check needs no new descriptor or port, so Data that fills
 //! the process's table or another program that takes the namespace's ports
-//! cannot starve it. Each checked listener of the cell keeps one of the
-//! cell's free slots for itself, as above; due targets still go oldest
-//! first. A due funded target with no free slot waits for one; with no slot
+//! cannot starve it, nor can another listener's checks. Due targets still go
+//! oldest first. A due funded target with no free slot waits for one; with no slot
 //! acquired at all its turn is an unknown, with the reason the slots could
 //! not be acquired. A settled funded check returns its slot with a reset
 //! (`connect(AF_UNSPEC)`), not a close. All requested slots count against
@@ -100,7 +99,7 @@ pub const Outcome = union(enum) {
 
 pub const Checker = struct {
     shared: *wrk.Shared,
-    /// The cells' held check slots (#171); empty when no cell funds checks.
+    /// The listeners' held check slots (#171); empty when none funds checks.
     control: *control.Control,
     /// What `prepare` allocated: one entry per checked backend.
     targets: []Target = &.{},
@@ -275,7 +274,7 @@ const Sweep = struct {
     /// Unfunded listeners with checks; each keeps one slot.
     checked_groups: usize = 0,
     /// Unfunded checks in flight, and how many of the 256 they may use: the
-    /// rest are the funded cells' held slots.
+    /// rest are the funded listeners' held slots.
     unfunded_n: usize = 0,
     unfunded_cap: usize = MAX_IN_FLIGHT,
     /// Only unfunded starts wait on another probe's transient descriptor.
@@ -289,10 +288,9 @@ const Sweep = struct {
         for (self.control.pools) |*p| self.unfunded_cap -= p.requested();
         for (self.shared.cfg.listeners, 0..) |*l, gi| {
             if (!l.health.enabled) continue;
-            const funded = self.shared.cfg.cells.len > l.cell_index and self.shared.cfg.cells[l.cell_index].min_checks > 0;
-            if (!funded) self.checked_groups += 1;
+            if (l.health.min_checks == 0) self.checked_groups += 1;
             for (l.servers, 0..) |srv, si| {
-                const pool = if (funded) self.control.poolOf(l.cell_index, control.Family.of(srv.check_addr)) else null;
+                const pool = self.control.poolOf(@intCast(gi), control.Family.of(srv.check_addr));
                 self.targets[k] = .{ .group = @intCast(gi), .server = @intCast(si), .due_ms = self.since, .pool = pool };
                 k += 1;
             }
@@ -368,7 +366,7 @@ const Sweep = struct {
                 return;
             }
             if (self.targets[i].pool) |pi| {
-                if (!self.canStartFunded(pi, self.targets[i].group)) continue;
+                if (!self.canStartFunded(pi)) continue;
                 self.startFunded(i, pi);
                 continue;
             }
@@ -396,24 +394,14 @@ const Sweep = struct {
         return self.shared_used < self.unfunded_cap - self.checked_groups;
     }
 
-    /// The same rule within a funded cell's held slots: a listener with
-    /// nothing in flight may take any free slot; beyond that it leaves one
-    /// for each other listener of the pool with nothing in flight. With no
-    /// slot acquired the turn goes ahead, to be spent as an unknown.
-    fn canStartFunded(self: *const Sweep, pi: u16, gi: u16) bool {
+    /// A funded listener's checks take its own held slots and nothing else.
+    /// With no slot acquired the turn goes ahead, to be spent as an unknown.
+    fn canStartFunded(self: *const Sweep, pi: u16) bool {
         const p = &self.control.pools[pi];
-        if (p.acquired.load(.monotonic) == 0) return true;
-        const free = p.free();
-        if (free == 0) return false;
-        if (self.per_group[gi] == 0) return true;
-        var idle: u32 = 0;
-        for (p.groups) |g| {
-            if (g != gi and self.per_group[g] == 0) idle += 1;
-        }
-        return free > idle;
+        return p.acquired.load(.monotonic) == 0 or p.free() > 0;
     }
 
-    /// A funded target's turn, on one of its cell's held slots. It never
+    /// A funded target's turn, on one of its listener's held slots. It never
     /// waits on the checker's own probes: its slot is its descriptor and
     /// port.
     fn startFunded(self: *Sweep, i: u32, pi: u16) void {
@@ -600,7 +588,7 @@ const Sweep = struct {
         t.in_flight = false;
         self.per_group[t.group] -= 1;
         if (self.probes[k].held) |h| {
-            // A funded check's socket is its cell's: reset, kept, returned.
+            // A funded check's socket is its listener's: reset, kept, returned.
             self.control.pools[h.pool].give(h.slot);
         } else {
             sys.closeFd(self.fds[k].fd);
@@ -923,6 +911,42 @@ fn waitFor(fd: sys.fd_t, events: i16, ms: i32) bool {
 
 fn testProbe(issued_ms: u64, deadline_ms: u64) Probe {
     return .{ .target = 0, .issued_ms = issued_ms, .deadline_ms = deadline_ms };
+}
+
+// #171. One listener's checks cannot take what another's hold, nor can the
+// unfunded ones: each funded target runs on its own listener's slots alone.
+test "a listener's funded checks use its own slots, one another's never, and leave the rest of the 256 to the unfunded" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var cfg = try config.parse(std.testing.allocator,
+        \\listen udp 127.0.0.1:53 { health on health_min_checks 1 server 127.0.0.1:1 server 127.0.0.1:2 }
+        \\listen tcp 127.0.0.1:80 { health on health_min_checks 2 server 127.0.0.1:3 server [::1]:3 }
+        \\listen tcp 127.0.0.1:81 { health on server 127.0.0.1:4 }
+    );
+    defer cfg.deinit();
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var stop = std.atomic.Value(bool).init(false);
+    const run_plan = try @import("plan.zig").compile(&cfg, .{ .cpus = 1 });
+    var shared = try run_plan.share(arena.allocator(), &stop);
+    var held = try control.Control.init(arena.allocator(), &cfg, shared.groups);
+    held.acquire();
+    defer held.close();
+    var targets: [5]Target = undefined;
+    var order: [5]u32 = undefined;
+    const sweep = try arena.allocator().create(Sweep);
+    sweep.* = .{ .shared = &shared, .control = &held, .targets = &targets, .order = &order, .since = 0 };
+    sweep.init();
+    // One pool for each listener and family: 1, 2 and 2 slots.
+    for (targets, [_]?u16{ 0, 0, 1, 2, null }) |t, pool| try std.testing.expectEqual(pool, t.pool);
+    try std.testing.expectEqual(@as(usize, MAX_IN_FLIGHT - 5), sweep.unfunded_cap);
+    try std.testing.expectEqual(@as(usize, 1), sweep.checked_groups);
+    // The first listener's one slot is taken: its other target waits, and
+    // nobody else does.
+    const k = held.pools[0].take().?;
+    try std.testing.expect(!sweep.canStartFunded(0) and sweep.canStartFunded(1) and sweep.canStart(2));
+    try std.testing.expectEqual(@as(?u32, null), held.pools[0].take());
+    held.pools[0].give(k);
+    try std.testing.expect(sweep.canStartFunded(0));
 }
 
 test "a probe whose socket error cannot be read is unknown, never a pass" {

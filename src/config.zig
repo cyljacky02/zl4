@@ -44,6 +44,11 @@ pub const Health = struct {
     timeout_ms: u32 = 1000,
     rise: u8 = 2,
     fall: u8 = 3,
+    /// `health_min_checks` (#171): checks the listener keeps funded at once,
+    /// for each address family its checks use. Each is a socket held from the
+    /// start, a descriptor and a TCP source port that only this listener's
+    /// checks use (control.zig). 0 funds nothing: checks take what is free.
+    min_checks: u32 = 0,
 };
 
 /// What a cell promises when its declared limits bind. `best_effort` (the
@@ -67,7 +72,6 @@ pub const Recovery = enum { pinned, move };
 /// The work a cell declares it protects.
 pub const Protect = struct {
     data: bool = false,
-    control: bool = false,
     recovery: bool = false,
 };
 
@@ -88,12 +92,6 @@ pub const Cell = struct {
     max_flows: ?u32 = null,
     /// Flows the cell asks to keep room for.
     min_flows: u32 = 0,
-    /// The cell's Control minimum (#171): health checks it keeps funded at
-    /// once, per address family its checks use. Each is a socket held from
-    /// the start, a descriptor and a TCP source port that only this cell's
-    /// checks use. 0 funds nothing: checks then take what is free, as
-    /// before. Needs `protect control`.
-    min_checks: u32 = 0,
     /// `guarantee enforced` only (#182). Relay buffers the cell's flows may
     /// hold at once on each worker; null when uncapped.
     max_buffers: ?u32 = null,
@@ -627,11 +625,9 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
         if (std.mem.eql(u8, tok, "}")) return;
         const val = lx.next() orelse return error.BadSyntax;
         if (std.mem.eql(u8, tok, "protect")) {
-            // Repeated, one class each: `protect data` then `protect control`.
+            // Repeated, one class each: `protect data` then `protect recovery`.
             if (std.mem.eql(u8, val, "data")) {
                 c.protect.data = true;
-            } else if (std.mem.eql(u8, val, "control")) {
-                c.protect.control = true;
             } else if (std.mem.eql(u8, val, "recovery")) {
                 c.protect.recovery = true;
             } else return error.BadValue;
@@ -645,8 +641,6 @@ fn parseCellBlock(lx: *Lexer, c: *Cell) ParseError!void {
             c.max_flows = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_flows")) {
             c.min_flows = try parseU32(val);
-        } else if (std.mem.eql(u8, tok, "min_checks")) {
-            c.min_checks = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_buffers")) {
             c.max_buffers = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "min_buffers")) {
@@ -797,6 +791,8 @@ fn parseListenerBlock(
             l.health.rise = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "health_fall")) {
             l.health.fall = try parseSmall(u8, val);
+        } else if (std.mem.eql(u8, tok, "health_min_checks")) {
+            l.health.min_checks = try parseU32(val);
         } else {
             sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -890,6 +886,16 @@ test "parse a full config" {
     try std.testing.expectEqual(Proto.udp, cfg.listeners[1].proto);
     try std.testing.expectEqual(@as(u32, 30_000), cfg.listeners[1].idle_timeout_ms);
     try std.testing.expectEqual(@as(usize, 3), cfg.servers.len);
+}
+
+test "health_min_checks belongs to its listener, and turns no check on" {
+    var cfg = try parse(std.testing.allocator, "listen udp :53 { health on health_min_checks 2 server 10.0.0.1:1 }\nlisten tcp :80 { health_min_checks 3 server 10.0.0.1:1 }\nlisten tcp :81 { health on server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    for (cfg.listeners, [_]u32{ 2, 3, 0 }, [_]bool{ true, false, true }) |l, n, on| {
+        try std.testing.expectEqual(n, l.health.min_checks);
+        try std.testing.expectEqual(on, l.health.enabled);
+    }
+    try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { health_min_checks 4294967296 server 10.0.0.1:1 }"));
 }
 
 test "scalar parsers" {
@@ -1044,7 +1050,7 @@ test "a cell block parses each request, and a listener keeps a second cell for t
     const c = cfg.cells[0];
     try std.testing.expectEqualStrings("dns-a", c.name);
     try std.testing.expectEqual(@as(u32, 1), c.line);
-    try std.testing.expect(c.protect.data and c.protect.recovery and !c.protect.control);
+    try std.testing.expect(c.protect.data and c.protect.recovery);
     try std.testing.expectEqual(@as(?u32, 1024), c.max_flows);
     try std.testing.expectEqual(@as(u32, 16), c.min_flows);
     try std.testing.expectEqual(@as(?u32, 500), c.deadline_ms);

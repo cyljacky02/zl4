@@ -1,8 +1,7 @@
-//! control.zig — Control capacity a cell's checks hold for themselves (#171).
+//! control.zig — Control capacity a listener's checks hold for themselves (#171).
 //!
-//! A cell that declares `protect control` and `min_checks N` asks for N
-//! health checks at once, per address family its checks use, whatever
-//! ordinary Data is doing. A count cannot promise that: descriptors are
+//! A listener with `health_min_checks N` asks for N health checks at once,
+//! for each address family its checks use, whatever ordinary Data is doing. A count cannot promise that: descriptors are
 //! shared by every thread of the process, automatic source ports by every
 //! socket in the network namespace, and a check needs one of each. So the
 //! start *acquires* them, once the plan's own listeners and stats endpoint
@@ -35,7 +34,7 @@
 //! What a slot does not cover: the network's own capacity, kernel memory for
 //! the connection (ENOBUFS still makes a check unknown), and a reset lost on
 //! the way, which can cost the next check on that tuple a SYN retransmission.
-//! Checks beyond the funded slots of a cell wait for one; nothing else in the
+//! Checks beyond a listener's funded slots wait for one; nothing else in the
 //! process is reserved.
 
 const std = @import("std");
@@ -77,16 +76,15 @@ pub const Slot = struct {
     busy: bool = false,
 };
 
-/// One cell's slots for one family. Slots are written by the thread that
+/// One listener's slots for one family. Slots are written by the thread that
 /// owns the pool (main before the checker starts, then the checker); the
 /// counters are read by the stats thread.
 pub const Pool = struct {
-    cell: u16,
-    cell_name: []const u8,
+    lid: u16,
+    /// `Group.label` of the listener.
+    listener: []const u8,
     family: Family,
     slots: []Slot,
-    /// Listeners of the cell with checks of this family.
-    groups: []const u16,
     acquired: std.atomic.Value(u32) = .init(0),
     in_use: std.atomic.Value(u32) = .init(0),
     granted: std.atomic.Value(u64) = .init(0),
@@ -149,12 +147,12 @@ pub const Pool = struct {
             n += w.len;
         }
         if (why == .none) {
-            sys.info("control: cell {s} {s} holds {d} of {d} check slots (TCP source ports {s}): its checks use these descriptors and ports alone, and nothing else in this process or namespace can take them", .{
-                self.cell_name, @tagName(self.family), held, self.requested(), ports[0..n],
+            sys.info("control: listener {s} {s} holds {d} of {d} check slots (TCP source ports {s}): its checks use these descriptors and ports alone, and nothing else in this process or namespace can take them", .{
+                self.listener, @tagName(self.family), held, self.requested(), ports[0..n],
             });
         } else {
-            sys.warn("control: cell {s} {s} holds {d} of {d} check slots (TCP source ports {s}); {d} unavailable: {s}. Its checks wait for a held slot and are not issued while none is; asked again every {d} ms", .{
-                self.cell_name, @tagName(self.family), held, self.requested(), if (n == 0) "none" else ports[0..n], self.requested() - held, why.text(), RETRY_MS,
+            sys.warn("control: listener {s} {s} holds {d} of {d} check slots (TCP source ports {s}); {d} unavailable: {s}. Its checks wait for a held slot and are not issued while none is; asked again every {d} ms", .{
+                self.listener, @tagName(self.family), held, self.requested(), if (n == 0) "none" else ports[0..n], self.requested() - held, why.text(), RETRY_MS,
             });
         }
     }
@@ -181,7 +179,7 @@ pub const Pool = struct {
         _ = self.in_use.fetchSub(1, .monotonic);
         _ = self.returned.fetchAdd(1, .monotonic);
         if (disconnect(s.fd)) return;
-        sys.warn("control: cell {s} {s} check slot on port {d} could not be reset to unconnected; closed, and asked for again", .{ self.cell_name, @tagName(self.family), s.port });
+        sys.warn("control: listener {s} {s} check slot on port {d} could not be reset to unconnected; closed, and asked for again", .{ self.listener, @tagName(self.family), s.port });
         sys.closeFd(s.fd);
         s.* = .{};
         _ = self.acquired.fetchSub(1, .monotonic);
@@ -200,49 +198,36 @@ pub const Pool = struct {
             closed += 1;
         }
         const held = self.acquired.swap(0, .monotonic);
-        sys.info("control: cell {s} {s} returned {d} of {d} check slots at stop; granted={d} returned={d}", .{
-            self.cell_name, @tagName(self.family), closed, held, self.granted.load(.monotonic), self.returned.load(.monotonic),
+        sys.info("control: listener {s} {s} returned {d} of {d} check slots at stop; granted={d} returned={d}", .{
+            self.listener, @tagName(self.family), closed, held, self.granted.load(.monotonic), self.returned.load(.monotonic),
         });
     }
 };
 
-/// Every funded cell's pools for the run.
+/// Every funded listener's pools for the run.
 pub const Control = struct {
     pools: []Pool = &.{},
     closed: bool = false,
 
-    /// One pool per funded cell and family its checks use, holding nothing
+    /// One pool per funded listener and family its checks use, holding nothing
     /// yet: what can fail is allocated before the workers are staged, and
     /// `acquire` takes the slots once the plan's own ports are bound.
-    pub fn init(gpa: std.mem.Allocator, cfg: *const config.Config) std.mem.Allocator.Error!Control {
+    /// `groups` are the run's, one per listener.
+    pub fn init(gpa: std.mem.Allocator, cfg: *const config.Config, groups: []const upstream.Group) std.mem.Allocator.Error!Control {
         var n: usize = 0;
-        for (cfg.cells, 0..) |*c, ci| {
-            if (c.min_checks == 0) continue;
-            n += @popCount(familiesOf(cfg, @intCast(ci)));
+        for (cfg.listeners) |*l| {
+            if (l.health.min_checks > 0) n += @popCount(familiesOf(l));
         }
         if (n == 0) return .{};
         const pools = try gpa.alloc(Pool, n);
         var k: usize = 0;
-        for (cfg.cells, 0..) |*c, ci| {
-            if (c.min_checks == 0) continue;
-            const fams = familiesOf(cfg, @intCast(ci));
+        for (cfg.listeners, groups, 0..) |*l, *g, li| {
+            if (l.health.min_checks == 0) continue;
             for (std.enums.values(Family)) |f| {
-                if (fams & (@as(u2, 1) << @backingInt(f)) == 0) continue;
-                const slots = try gpa.alloc(Slot, c.min_checks);
+                if (familiesOf(l) & (@as(u2, 1) << @backingInt(f)) == 0) continue;
+                const slots = try gpa.alloc(Slot, l.health.min_checks);
                 for (slots) |*s| s.* = .{};
-                const gs = try gpa.alloc(u16, cfg.listeners.len);
-                var ng: usize = 0;
-                for (cfg.listeners, 0..) |*l, li| {
-                    if (l.cell_index != ci or !l.health.enabled) continue;
-                    for (l.servers) |srv| {
-                        if (Family.of(srv.check_addr) == f) {
-                            gs[ng] = @intCast(li);
-                            ng += 1;
-                            break;
-                        }
-                    }
-                }
-                pools[k] = .{ .cell = @intCast(ci), .cell_name = c.name, .family = f, .slots = slots, .groups = gs[0..ng] };
+                pools[k] = .{ .lid = @intCast(li), .listener = g.label(), .family = f, .slots = slots };
                 k += 1;
             }
         }
@@ -259,9 +244,9 @@ pub const Control = struct {
     }
 
     /// The pool that funds a listener's checks of `family`, or null.
-    pub fn poolOf(self: *Control, cell: u16, family: Family) ?u16 {
+    pub fn poolOf(self: *const Control, lid: u16, family: Family) ?u16 {
         for (self.pools, 0..) |*p, i| {
-            if (p.cell == cell and p.family == family) return @intCast(i);
+            if (p.lid == lid and p.family == family) return @intCast(i);
         }
         return null;
     }
@@ -287,14 +272,10 @@ pub const Control = struct {
     }
 };
 
-/// The families of the check addresses of a cell's checked listeners, as a
-/// bit per `Family`.
-pub fn familiesOf(cfg: *const config.Config, cell: u16) u2 {
+/// The families of a listener's check addresses, as a bit per `Family`.
+pub fn familiesOf(l: *const config.Listener) u2 {
     var bits: u2 = 0;
-    for (cfg.listeners) |*l| {
-        if (l.cell_index != cell or !l.health.enabled) continue;
-        for (l.servers) |srv| bits |= @as(u2, 1) << @backingInt(Family.of(srv.check_addr));
-    }
+    for (l.servers) |srv| bits |= @as(u2, 1) << @backingInt(Family.of(srv.check_addr));
     return bits;
 }
 
