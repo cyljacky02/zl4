@@ -1,15 +1,12 @@
 # #193: the evidence for #167's integrated candidate, and how to repeat it
 
-The rules are the [contract](../../docs/research/2026-12-22-issue193-contract.md)'s. This
+The rules are the [contract](../../docs/research/2026-12-25-issue193-contract-v2.md)'s, version 2. This
 directory has the tools it needs, and no results: those of the judged
 candidates are named in the
 [evidence archive](../../docs/research/2026-12-25-issue167-evidence-archive.md).
 
-Cells left #167 on 2026-12-25, and with them what judged them: the contender
-`zl4-nocell` with its eleven cells of the comparison, the cell and `sndbuf 1`
-in `zl4`'s configuration, #184's lanes and the timed set `cell_sustain`. `zl4`
-is now what `zl4-nocell` was. That contract still names them all, and a new one
-will replace it: until then nothing here can be counted.
+Version 1 had contenders and sets for cells, which left #167 on 2026-12-25;
+`zl4-cell` is what is left of them here, as an old version to compare with.
 
 ## Repeat it
 
@@ -20,7 +17,7 @@ will replace it: until then nothing here can be counted.
 | 1 | `build.sh ZIG SOURCE.tar $C OUT` | one arm64 guest | 1 |
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
 | 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT` | an arm64 guest per kernel | 30 |
-| 4 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
+| 4 | `compare.sh GUEST setup BIN/zl4 $C MAIN CELL` with the binaries of `dba2290b` and `f2a351e7`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 110 |
 | 5 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 
 `.github/qualify.py`'s head says where in `$E` each result goes. Step 4's
