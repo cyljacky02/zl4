@@ -83,53 +83,6 @@ stats          127.0.0.1:9600
 log            info          # err | warn | info | debug
 
 # ---------------------------------------------------------------------------
-# cells (optional)
-# ---------------------------------------------------------------------------
-
-# A cell groups listeners that may interfere with each other and says what
-# they ask for. A listener without `cell <name>` is in the implicit cell
-# `default`: best effort, overload refuse_new, recovery pinned, which is what
-# zl4 does without cells. A best_effort cell is declared, not enforced: it
-# shares each worker's slots, buffers and submission queue, the process's
-# descriptors and the namespace's source ports. `guarantee enforced` makes a
-# UDP-only cell's max_flows binds process-wide. For send budgets, add
-# `overload shed`: even established datagrams can be dropped whole before
-# queueing in either direction. max_buffers, max_pending and max_bytes (actual
-# payload) apply per worker on a cell or listener. flow_max_pending and
-# flow_max_bytes apply per flow. flow_max_retiring and max_retiring (per
-# worker) bound how many replaced or closed bindings may still be retiring
-# before a move of the cell's flows waits, and max_source_ports (per worker)
-# how many UDP source ports the cell may have, of open flows and of ended ones
-# that still rest (udp_reuse_after), before its new flows are refused; they
-# need no shed. A cell's min_buffers reserve
-# requires every cell to explicitly consent to shed, so no implicit listener
-# or TCP.
-# `overload queue` and `recovery move` remain unsupported.
-# See "Cells and resource receipts" in the README.
-#
-# cell dns {
-#     protect    data          # data | control | recovery; repeat for more
-#     max_flows  4096          # requested, not reserved
-#     min_flows  256           # requested, not reserved
-#     deadline   500ms         # objective: `burst` bytes within `deadline`
-#     burst      64k
-#     link_rate  unknown       # bits/s, as declared; never measured
-# }
-#
-# A cell can fund its health checks (#171): `min_checks N` with
-# `protect control` holds N check slots per address family its checks use,
-# each a socket with its own descriptor and TCP source port, from the start
-# to the stop. Data and other programs cannot take them. What is held is
-# logged and on /metrics (zl4_control_*). No default: without it, checks
-# take free descriptors and ports as before. See "Control capacity for
-# checks" in the README.
-#
-# cell dns {
-#     protect    control
-#     min_checks 2
-# }
-
-# ---------------------------------------------------------------------------
 # TCP service
 # ---------------------------------------------------------------------------
 
@@ -172,11 +125,16 @@ listen tcp 0.0.0.0:8080 {
 # address reached. Each VIP uses its own session. See "UDP" in the README
 # for routing requirements, group traffic and VIP withdrawal.
 listen udp 0.0.0.0:5300 {
-    # cell        dns         # the cell above; without it, `default`
     balance       hash        # source-IP affinity via a consistent-hash table
     # proxy_protocol is refused here: zl4 does not yet send the header in
     # every datagram, as the specification requires for UDP.
     idle_timeout  60s         # session lifetime after the last packet
+    # The most source ports this service may use or keep, in total over all
+    # workers: for flows being opened, open or ending, and ports that still
+    # rest (udp_reuse_after). At the limit new clients are refused and the
+    # others served, so a flood here leaves the other services theirs. No limit
+    # unless set. See "UDP" in the README.
+    # max_source_ports 8000
     server 10.0.0.9:53
     server 10.0.0.10:53
 }
