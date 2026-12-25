@@ -510,6 +510,17 @@
     ]
    },
    {
+    "cases": "optional_kernel",
+    "where": {
+     "kernel": "7.3"
+    },
+    "checks": [
+     "check_ok",
+     "clean_exit",
+     "served"
+    ]
+   },
+   {
     "cases": "deadline deadline_default",
     "checks": [
      "all_reached_A",
