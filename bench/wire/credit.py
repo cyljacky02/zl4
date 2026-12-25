@@ -283,6 +283,9 @@ for n in names_all:
 by_backend = {backend[n]: n for n in names}
 for n in names:
     backend[n].setsockopt(socket.SOL_SOCKET, SO_TIMESTAMPNS, 1)
+    # Room for all of a stream (SO_RCVBUFFORCE): this driver is one thread, and
+    # one that is held up for 40 ms lost at its own sockets what zl4 had passed.
+    backend[n].setsockopt(socket.SOL_SOCKET, 33, 16 << 20)
 
 # A session that idled out after 1 s has rested by then, so its socket goes with
 # it (#187): the scenarios that end sessions look for exactly that.
@@ -1153,6 +1156,8 @@ with tempfile.TemporaryDirectory() as root:
             row['recovery_ms'] = {n: round(got[n][0] - row['relief_start_ms'], 3) if got[n] else None
                                   for n in names}
         row['after_relief'] = {n: len(got[n]) for n in names}
+        if lost := {n: d for n in names if (d := queued(backend[n].getsockname()[1])[1])}:
+            invalid(f"the backends' own sockets overflowed, behind zl4: {lost}")
         if h:
             rule('held_streams_exact_after_relief', h.released(), f'the held relays: {h.wrong} {h.left}')
         final = metrics()
