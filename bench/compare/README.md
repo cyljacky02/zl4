@@ -1,8 +1,9 @@
 # #193: the evidence for #167's integrated candidate, and how to repeat it
 
-The rules are the [contract](../../2026-12-22-issue193-contract.md)'s. This
-directory has the tools it needs and will have the record of the counted run.
-**Nothing here is counted yet.**
+The rules are the [contract](../../docs/research/2026-12-22-issue193-contract.md)'s. This
+directory has the tools it needs, and no results: those of the judged
+candidates are named in the
+[evidence archive](../../docs/research/2026-12-25-issue167-evidence-archive.md).
 
 ## Repeat it
 
@@ -10,10 +11,10 @@ directory has the tools it needs and will have the record of the counted run.
 
 | Step | Command | Where | Minutes |
 | --- | --- | --- | --- |
-| 1 | `build.sh ZIG SOURCE.tar $C OUT`, and again with `../2026-12-22-issue172-tip/movement-test-adapter.diff` | one arm64 guest | 2 |
+| 1 | `build.sh ZIG SOURCE.tar $C OUT`, and again with `test/wire/movement-test-adapter.diff` | one arm64 guest | 2 |
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
 | 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 7 + at most 45 (`cell_sustain`, #185) |
-| 4 | #184's lane, by its [contract v4](../../2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
+| 4 | #184's lane, by its [contract v4](../../docs/research/2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
 | 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
 | 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 

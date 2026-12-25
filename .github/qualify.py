@@ -27,8 +27,7 @@ DIR holds:
                                                     raw.tar.gz what a void one left
     comparison/N/rows.jsonl.gz, comparison/N/SESSION.json
 N is 1, 2 ...: every attempt at a set has a place of its own, and in it
-hostload.log and hostload.log.seal, which hostload.sh of the comparison's
-directory writes. A start that never came to a set may lie beside them as
+hostload.log and hostload.log.seal, which bench/compare/hostload.sh writes. A start that never came to a set may lie beside them as
 not-started-TIME. Anything else there is refused.
 """
 import argparse
@@ -54,7 +53,7 @@ sys.dont_write_bytecode = True
 import process_wire as pw  # noqa: E402
 
 CONTRACT = 'docs/research/2026-12-22-issue193-contract.md'
-RECORD = 'docs/research/data/2026-12-22-issue193'
+COMPARE = 'bench/compare'
 MATCHED = 'docs/research/data/2026-12-22-issue184-matched-cost-v4'
 REPO = 'cyljacky02/zl4'
 X86_KERNELS, ARM_KERNELS = ('6.12.115', '6.18.60'), ('6.12.115', '6.18.68')
@@ -131,7 +130,7 @@ def candidate(v, commit):
     if not bad and git('cat-file', '-e', f'{commit}^{{commit}}')[0]:
         bad.append('the commit is not in this checkout')
     if not bad:
-        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT, f'{RECORD}/harness', f'{RECORD}/plan.json', f'{RECORD}/hostload.sh']
+        same = ['src', 'test', 'bench', '.github', 'build.zig', 'build.zig.zon', CONTRACT]
         rc, out = git('diff', '--name-only', commit, '--', *same)
         _, new = git('ls-files', '--others', '--exclude-standard', '--', *same)
         bad += [f'{f} is not the candidate\'s' for f in (out + '\n' + new).split()]
@@ -499,7 +498,7 @@ SLOW = re.compile(r'not ready after|did not finish|TimeoutExpired')
 
 
 def comparison(v, root, commit, digest):
-    spec = importlib.util.spec_from_file_location('analyse', ROOT / RECORD / 'harness/analyse.py')
+    spec = importlib.util.spec_from_file_location('analyse', ROOT / COMPARE / 'harness/analyse.py')
     analyse = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(analyse)
 

@@ -4,7 +4,7 @@
 #
 #   build.sh ZIG SOURCE.tar COMMIT OUT_DIR [ADAPTER.diff]
 #
-# OUT_DIR gets zl4 or, with the diff (docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff), zl4-adapter.
+# OUT_DIR gets zl4 or, with the diff (test/wire/movement-test-adapter.diff), zl4-adapter.
 set -euo pipefail
 zig=$1 tar=$(realpath "$2") commit=$3 out=$4 diff=${5:+$(realpath "$5")}
 [[ $commit =~ ^[0-9a-f]{40}$ ]]

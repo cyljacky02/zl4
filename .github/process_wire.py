@@ -270,7 +270,7 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start cell_wire listener_wit
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_retiring
     udp_move_transactional udp_move_refusals recovery_capacity udp_reply_identity udp_blocked cell_budget credit udp_retention'''
-ADAPTER_PATCH = 'docs/research/data/2026-12-22-issue172-tip/movement-test-adapter.diff'
+ADAPTER_PATCH = 'test/wire/movement-test-adapter.diff'
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -430,7 +430,7 @@ SUITES = {
         for i, a in CREDIT_ROWS.items()], ident='label', own='scenario', minutes=12),
 
     # Moves. The product makes none: these need #172's labelled adapter build
-    # (docs/research/data/2026-12-22-issue172-tip/) and are run by name with
+    # (movement-test-adapter.diff in test/wire) and are run by name with
     # its --lab-suffix, `together` beside them.
     'adapter_moves': appended('udp_move_transactional.sh', [('moves', ['@BIN@', ROWS, '--wildcard', 'full-first', 'nonfull-first',
                                                                        'connect-failure'])],

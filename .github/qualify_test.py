@@ -24,7 +24,7 @@ sys.dont_write_bytecode = True
 import process_wire as pw  # noqa: E402
 import process_wire_test as pwt  # noqa: E402
 import qualify as q  # noqa: E402
-sys.path.insert(0, str(q.ROOT / q.RECORD / 'harness'))
+sys.path.insert(0, str(q.ROOT / q.COMPARE / 'harness'))
 import analyse  # noqa: E402
 
 COMMIT = pwt.REV

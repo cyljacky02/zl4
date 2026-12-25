@@ -4,6 +4,7 @@ docs/research/data/** -text
 # Test output captured from a lane is a fixture: keep it byte-for-byte as the
 # lane wrote it, so a Windows checkout does not turn its lines into CRLF.
 .github/account-lane-test/** -text
+.github/release-gate-test/** -text
 # Verbatim console transcripts: the drivers pad result columns with trailing
 # spaces, and the archive keeps those bytes. Exempt only these files from
 # whitespace checks, so `git diff --check` stays meaningful for the rest.
