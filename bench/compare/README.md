@@ -5,6 +5,12 @@ directory has the tools it needs, and no results: those of the judged
 candidates are named in the
 [evidence archive](../../docs/research/2026-12-25-issue167-evidence-archive.md).
 
+Cells left #167 on 2026-12-25, and with them what judged them: the contender
+`zl4-nocell` with its eleven cells of the comparison, the cell and `sndbuf 1`
+in `zl4`'s configuration, #184's lanes and the timed set `cell_sustain`. `zl4`
+is now what `zl4-nocell` was. That contract still names them all, and a new one
+will replace it: until then nothing here can be counted.
+
 ## Repeat it
 
 `C` is the frozen commit, `E` an empty directory for evidence.
@@ -13,17 +19,16 @@ candidates are named in the
 | --- | --- | --- | --- |
 | 1 | `build.sh ZIG SOURCE.tar $C OUT`, and again with `test/wire/movement-test-adapter.diff` | one arm64 guest | 2 |
 | 2 | dispatch `test.yml` with `process_wire=true` on `C`, then `.github/qualify.py fetch --run ID --evidence $E` | CI, x86_64 | 45 |
-| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter timed` | an arm64 guest per kernel | 30 + 7 + at most 45 (`cell_sustain`, #185) |
-| 4 | #184's lane, by its [contract v4](../../docs/research/2026-12-22-issue184-matched-cost-contract-v4.md) | the same guests | 60 per kernel |
-| 5 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
-| 6 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
+| 3 | `arm64.sh BIN SOURCE.tar $C KERNEL OUT product adapter` | an arm64 guest per kernel | 30 + 7 |
+| 4 | `compare.sh GUEST setup BIN/zl4 $C`, then `compare.sh GUEST counted "..." $C $E/comparison/1` | the comparison guest, host otherwise idle | 95 |
+| 5 | `.github/qualify.py verdict --commit $C --evidence $E` | any clean checkout of `C`, Python 3.12 or later | 1 |
 
-`.github/qualify.py`'s head says where in `$E` each result goes. Step 5's
+`.github/qualify.py`'s head says where in `$E` each result goes. Step 4's
 tables: `harness/analyse.py $E/comparison/N/rows.jsonl.gz $E/comparison/N/SESSION.json`.
 
-Steps 3, 4 and 5 go by the contract's rule on the host's load. Each set, that
-is each word after `OUT` in step 3, each lane and the comparison, has a place of
-its own, `1` and then `2` if that was void, and there a log:
+Steps 3 and 4 go by the contract's rule on the host's load. Each set, that
+is each word after `OUT` in step 3 and the comparison, has a place of its
+own, `1` and then `2` if that was void, and there a log:
 
 1. `hostload.sh PLACE/hostload.log &`, and wait until that file is there: the
    host has then been quiet for ten minutes;
@@ -44,21 +49,17 @@ loop: a message's time counts from when it was due, not from when it was sent.
 
 | Workload | What | Cells |
 | --- | --- | --- |
-| W1 | one service, a staircase of rates: datagrams of 64 and 1,400 B, TCP exchanges of 64 B, 64 KiB up, 64 KiB down, new connections | 26 |
-| W2 | a quiet TCP and a quiet UDP service, 500 messages/s each, alone (`base`) and beside: one UDP listener at 250,000/s (`o1`), two at 150,000/s (`o2`), 40,000 new connections/s (`oc`), slow TCP readers (`st`), slow UDP clients on a busy listener (`sx`), and `o2`, `st` and `sx` at once (`all`) | 35 |
-| W3 | the quiet services through 3 s of light load, 4 s of overload and 8 s after it, UDP or new connections | 10 |
+| W1 | one service, a staircase of rates: datagrams of 64 and 1,400 B, TCP exchanges of 64 B, 64 KiB up, 64 KiB down, new connections | 24 |
+| W2 | a quiet TCP and a quiet UDP service, 500 messages/s each, alone (`base`) and beside: one UDP listener at 250,000/s (`o1`), two at 150,000/s (`o2`), 40,000 new connections/s (`oc`), slow TCP readers (`st`), slow UDP clients on a busy listener (`sx`), and `o2`, `st` and `sx` at once (`all`) | 28 |
+| W3 | the quiet services through 3 s of light load, 4 s of overload and 8 s after it, UDP or new connections | 8 |
 
-The slow UDP clients are 256, asking for 8,000 replies/s of 1,400 B. zl4 keeps
-at most 64 replies waiting per client, so it takes that many to fill its 8,192
-relay buffers, which is what a cell is there to prevent. With 8 clients, as
-first planned, the arena never filled, and in uncounted runs cells made no
-difference to the quiet services.
+The slow UDP clients are 256, asking for 8,000 replies/s of 1,400 B. The number
+comes from when a zl4 reply waited for room, at most 64 of them per client: it
+took that many clients to fill its 8,192 relay buffers.
 
-71 cells, five valid repetitions of each. `plan.json` is the plan the driver
-reads. In W1 the one UDP listener counts as busy, so `zl4` has it in its cell;
-a configuration without UDP listeners is the same with and without cells, so
-W1's TCP kinds have no `zl4-nocell`. One service cannot be split between two
-processes, so W1 has no `zl4-2p`.
+60 cells of the plan, five valid repetitions of each. `plan.json` is the plan
+the driver reads. One service cannot be split between two processes, so W1 has
+no `zl4-2p`.
 
 ### NGINX, tuned
 
@@ -80,8 +81,7 @@ connections/s the quiet services got 264 and 271 of 1,500 messages on time,
 against all of them with it off, while memory reached 670 MiB. This comparison
 is about the quiet services. `nginx-alt` in `run.py smoke` is the other setting.
 
-Socket buffers are the kernel's defaults for every contender, except that
-`zl4`'s busy UDP listeners have `sndbuf 1`, which is part of the profile.
+Socket buffers are the kernel's defaults for every contender.
 
 Every zl4 process has a `udp_reuse_dir` of its own, empty at the start of each
 cell. `zl4-2p` needs that: with the default directory for both, the second
@@ -132,7 +132,6 @@ messages offered, and every figure that the contract asks for.
 | Datagram longer than the buffer | refused whole, counted | its first `proxy_buffer_size` bytes are delivered; no datagram here is that long |
 | Reload | routing policy without touching flows; everything else needs a restart | new workers beside the old; UDP sessions are cut |
 | Replacement of the binary | the successor starts after the exit | overlapping |
-| Budget per listener, and a count of what it shed | with an enforced cell | none |
 | Health checks | active | passive only, in this build |
 
 None of these is measured or scored. `zl4-2p` has no common policy, stop,

@@ -1,7 +1,7 @@
 #!/bin/bash
 # The arm64 suites of #193 in one disposable laboratory guest, as its ordinary user (passwordless sudo):
 #
-#   arm64.sh BIN_DIR SOURCE.tar COMMIT KERNEL OUT_DIR product|timed|adapter...
+#   arm64.sh BIN_DIR SOURCE.tar COMMIT KERNEL OUT_DIR product|adapter...
 #
 # BIN_DIR holds build.sh's zl4 and zl4-adapter, SOURCE.tar is `git archive COMMIT`, KERNEL is the version without its suffix.
 # Each set runs as the CI lane does (.github/process-wire-guest.sh), in a private mount namespace and under the guest's timing
@@ -15,7 +15,7 @@ t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 mkdir "$t/tree"; tar -xf "$tar" -C "$t/tree" || exit 2
 for set in "$@"; do
   zl4=$bin/zl4 only=() minutes=90
-  case $set in product) ;; timed|adapter) only=(--only "$(python3 -IB "$t/tree/.github/qualify.py" suites "$set")") ;; *) echo "no set $set" >&2; exit 2 ;; esac
+  case $set in product) ;; adapter) only=(--only "$(python3 -IB "$t/tree/.github/qualify.py" suites "$set")") ;; *) echo "no set $set" >&2; exit 2 ;; esac
   [ "$set" != adapter ] || zl4=$bin/zl4-adapter
   if [ "${only[1]-x}" = '' ]; then echo "$set: none of its suites is in this tree"; continue; fi
   [ ! -e "$out/$set.tar.gz" ] || { echo "$out/$set.tar.gz is there" >&2; exit 2; }

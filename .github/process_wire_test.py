@@ -21,7 +21,7 @@ sys.path.insert(0, str(HERE))
 sys.dont_write_bytecode = True
 import process_wire as pw  # noqa: E402
 
-# The lane's own suites; a laboratory's timed ones are not in it.
+# The lane's own suites; a laboratory's are not in it.
 LANE = {n: pw.SUITES[n] for n in pw.chosen('')}
 K, KERNEL = '6.12.115', '6.12.115-0612115-generic'
 REV, SHA, BOOT = '0123456789abcdef' * 2 + '01234567', 'ab' * 32, '7d8c4f7b-e26b-4c53-a16b-7c985cfe129b'
@@ -114,8 +114,8 @@ def differs(name, rid, extra):
 ALL = len(LANE)
 CASES = {
     'known-good': (lambda d: None, []),
-    'missing suite': (lambda d: (shutil.rmtree(d / 'cell_wire'), drop_status(d, 'cell_wire')), ['cell_wire: 0 runs of this suite, want 1']),
-    'suite ran twice': (lambda d: drop_status(d, 'cell_wire', copies=2), ['cell_wire: 2 runs of this suite, want 1']),
+    'missing suite': (lambda d: (shutil.rmtree(d / 'plan_wire'), drop_status(d, 'plan_wire')), ['plan_wire: 0 runs of this suite, want 1']),
+    'suite ran twice': (lambda d: drop_status(d, 'plan_wire', copies=2), ['plan_wire: 2 runs of this suite, want 1']),
     'missing row': (lambda d: edit_rows(d, 'plan_wire', lambda r: r[1:]), ['plan_wire: dual_tcp: no row']),
     'row twice': (lambda d: edit_rows(d, 'plan_wire', lambda r: r + r[:1]), ['plan_wire: dual_tcp: 2 rows, want 1']),
     'no rows at all': (lambda d: edit_rows(d, 'config_range', lambda r: []),
@@ -138,7 +138,7 @@ CASES = {
                       'aux_startup: valid: error: 0 output lines, want exactly 1 row (watchdog, crash or extra output)']),
     'pass from a driver that crashed': (lambda d: edit_rows(d, 'aux_startup', first(driver_rc=139)),
                                         ['aux_startup: valid: error: a pass contradicted: driver status 139']),
-    'runner failed, rows pass': (lambda d: status(d, 'cell_budget', rcs={'retire-off': 1}), ['cell_budget: retire-off exited 1']),
+    'runner failed, rows pass': (lambda d: status(d, 'credit', rcs={'credit-paced': 1}), ['credit: credit-paced exited 1']),
     'pass beside the driver\'s own failure': (lambda d: edit_rows(d, 'health_turns', first(ok=False)),
                                               ['health_turns: many-fwd-BQ: error: driver status 0 contradicts a row that is not a pass']),
     'pass without the driver\'s own outcome': (lambda d: edit_rows(d, 'health_turns', lambda r: [

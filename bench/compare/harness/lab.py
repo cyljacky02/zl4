@@ -238,10 +238,8 @@ class Contender:
 
 
 class Zl4(Contender):
-    """The candidate with #185's profile: every busy UDP listener in one enforced cell whose cap leaves the others an eighth of
-    the arena, and the smallest send buffer, so that its replies queue where the cap counts them."""
+    """The candidate: one pool of relay buffers for every listener, default send buffers."""
     name = binary = "zl4"
-    cells = True
     QUIET = (8001, 8101)  # the quiet services' ports (steady.TCPQ, UDPQ)
 
     def write(self, g):
@@ -253,12 +251,8 @@ class Zl4(Contender):
         shutil.chown(reuse, USER, USER)
         t = [f"workers {self.w}", "affinity on", f"max_conns {o.get('max_conns', SESSION_CAP)}", f"buffers {buffers}", f"stats 127.0.0.1:{o.get('stats', 9600)}",
              "drain_timeout 10s", f"udp_reuse_dir {reuse}"]
-        busy = [lp for p, lp, _ in self.sv if p == "udp" and lp not in self.QUIET] if self.cells else []
-        if busy:
-            t += ["cell busy {", "    guarantee enforced", "    overload shed", f"    max_buffers {buffers * 7 // 8}", "}"]
         for p, lp, b in self.sv:
-            t += [f"listen {p} {P_IP}:{lp} {{", *(["    cell busy", "    sndbuf 1"] if lp in busy else []),
-                  *(["    backlog 65535", "    idle_timeout 10m"] if p == "tcp" else ["    idle_timeout 60s"]), f"    server {b}", "}"]
+            t += [f"listen {p} {P_IP}:{lp} {{", *(["    backlog 65535", "    idle_timeout 10m"] if p == "tcp" else ["    idle_timeout 60s"]), f"    server {b}", "}"]
         return self.cfg(f"zl4-{o.get('part', g)}.conf", "\n".join(t) + "\n")
 
     def argv(self, g):
@@ -268,13 +262,7 @@ class Zl4(Contender):
         return "serving: " in self.log(f"g{g}")
 
 
-class Zl4NoCell(Zl4):
-    """The same binary as it is without any cell: one shared pool, default send buffers."""
-    name = "zl4-nocell"
-    cells = False
-
-
-class Zl4Two(Zl4NoCell):
+class Zl4Two(Zl4):
     """Two processes, the quiet services in one and the rest in the other, on the same CPU, with half of the relay buffers and
     sessions each, in one cgroup."""
     name = "zl4-2p"
@@ -318,7 +306,7 @@ class NginxAlt(Nginx):
     multi_accept = "on"
 
 
-CONTENDERS = {c.name: c for c in (Zl4, Zl4NoCell, Zl4Two, Nginx, NginxAlt)}
+CONTENDERS = {c.name: c for c in (Zl4, Zl4Two, Nginx, NginxAlt)}
 
 
 # ---- load --------------------------------------------------------------------------

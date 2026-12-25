@@ -154,7 +154,7 @@ class Cell:
             series = self.sm.stop()
             drops = {k: v - self.d0.get(k, 0) for k, v in udp_drops(self.pid).items()}
             own = [l for i in range(2) for l in sh(["ip", "netns", "exec", "lp", "curl", "-s", "-m", "2", f"http://127.0.0.1:{9600 + i}/metrics"], check=False).splitlines()
-                   if re.match(r"zl4_(udp_(failed|rejected|dropped|flows_refused)|cell_shed|conns_rejected)", l) and not l.endswith(" 0")]
+                   if re.match(r"zl4_(udp_(failed|rejected|dropped|flows_refused)|conns_rejected)", l) and not l.endswith(" 0")]
         g, s = self.L.finish()
         invalid, failures = witness(g, s, d, d["t"] / 1e9)
         row = {"identity": self.c.identity() if self.c else {"contender": "direct"}, "gen": {n: v["gen"] for n, v in g.items() if v},
@@ -175,7 +175,7 @@ def w1(session, name, kind, grid=None, step=None, plant=(), dead=False, frozen=F
 
     def cell(alive):
         proto, direct = proto_of(kind), name == "direct"
-        port = 8102 if proto == "udp" else 8001  # a busy listener: in the candidate's cell if it is UDP
+        port = 8102 if proto == "udp" else 8001
         x = Cell(rec, lay, name, [(proto, port, f"{S_IP}:{port + 1000}")], alive)
         x.L.sink("s", [(proto, port + 1000)], plant=plant, ontime_us=ONTIME)
         phases, edges, at = [(p["gap_rate"], p["warm_s"])], [], p["warm_s"]

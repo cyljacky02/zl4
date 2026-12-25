@@ -4,7 +4,7 @@
     analyse.py ROWS.jsonl[.gz] SESSION.json [--commit C] [--sha256 S]
 
 First whether it is valid (`problems`: controls, identities, five valid repetitions of every cell, each run once, in the seed's
-order and whole), then the tables, then in which words cells earn their place. Exit 0 only if it is valid. The rules are the
+order and whole), then the tables, then where the quiet services did better or worse with zl4. Exit 0 only if it is valid. The rules are the
 contract's."""
 import collections, gzip, hashlib, json, math, random, re, statistics as st, sys
 from pathlib import Path
@@ -398,8 +398,8 @@ def w23(R, out):
                 print(f"- {cond} {c} memory: " + ", ".join(fmt(med([(r["memory_by_phase"][k] or {}).get("peak", 0) / 2**20 for r in good])) for k in ("before", "during", "after")))
 
 
-def earned(R, other):
-    """Do cells earn their place against `other`? (sentence, conditions better, conditions worse), by the contract's rule: in every
+def against(R, other):
+    """Where the quiet services were on time more often with zl4 than with `other`, and where less often, by the contract's rule: in every
     valid pair, by more than any A/A pair differed and by more than 5 %."""
     better, worse = [], []
     for cond in PLAN["W2"]["conditions"][1:]:
@@ -412,14 +412,14 @@ def earned(R, other):
                 better.append(f"{cond}/{s}")
             if len(d) >= MIN_PAIRS and max(d) < -noise and all(y > MIN_RATIO * x for x, y in pairs):
                 worse.append(f"{cond}/{s}")
-    return ("earn their place" if better and not worse else "are not shown to earn their place"), better, worse
+    return better, worse
 
 
 def statement(rows):
     R = repetitions(rows)
-    for other in ("zl4-nocell", "zl4-2p", "nginx"):
-        said, better, worse = earned(R, other)
-        yield f"Against {other}, cells {said}: quiet services on time more often in {', '.join(better) or 'no condition'}, less often in {', '.join(worse) or 'none'}."
+    for other in ("zl4-2p", "nginx"):
+        better, worse = against(R, other)
+        yield f"Against {other}: quiet services on time more often in {', '.join(better) or 'no condition'}, less often in {', '.join(worse) or 'none'}."
 
 
 def main():
@@ -430,7 +430,7 @@ def main():
     for b in bad:
         print(f"- {b}")
     R, out = repetitions(rows), []
-    print("\n## Do cells earn their place\n")
+    print("\n## The quiet services\n")
     for line in statement(rows):
         print(f"- {line}")
     print("\n## Tables")

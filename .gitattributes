@@ -87,8 +87,6 @@ docs/research/data/2026-12-20-issue171/*/171-lr-final-*/budget/regress/unit.log 
 # #184: unified diffs keep a blank context line as one space; the lane1 and
 # smoke2 consoles are verbatim summary tables with padded columns (lane2 and
 # lane3 consoles are clean and stay checked).
-test/wire/udp_retention_detach.patch -whitespace
-test/wire/udp_retention_mutant.patch -whitespace
 docs/research/data/2026-12-20-issue184/z149-next/lane1-14ddf33/lane1.out -whitespace
 docs/research/data/2026-12-20-issue184/z149-next/smoke/smoke2.out -whitespace
 # #189 tick-vs-grace receipts: the scripts exactly as run in the guest, and verbatim

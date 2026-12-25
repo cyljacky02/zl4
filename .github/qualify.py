@@ -4,7 +4,7 @@ docs/research/2026-12-22-issue193-contract.md.
 
     qualify.py list
         Every required piece of evidence, and where `verdict` looks for it.
-    qualify.py suites timed|adapter
+    qualify.py suites adapter
         The suites of a laboratory set, for process_wire.py's --only.
     qualify.py fetch --run ID --evidence DIR
         Downloads one test.yml run with its artifacts into DIR/ci.
@@ -21,10 +21,8 @@ docs/research/2026-12-22-issue193-contract.md.
 DIR holds:
     ci/run.json, ci/<artifact>/                     `fetch`
     bin/aarch64/zl4, bin/aarch64/zl4-adapter        build.sh of the comparison
-    arm64/<kernel>/{product,timed,adapter}/N/<kernel>/ process_wire.py's --out,
+    arm64/<kernel>/{product,adapter}/N/<kernel>/ process_wire.py's --out,
                                                     or that packed as product.tar.gz ...
-    matched-cost/<kernel>/N/lane.tar.gz             #184's exported lanes, or as
-                                                    raw.tar.gz what a void one left
     comparison/N/rows.jsonl.gz, comparison/N/SESSION.json
 N is 1, 2 ...: every attempt at a set has a place of its own, and in it
 hostload.log and hostload.log.seal, which bench/compare/hostload.sh writes. A start that never came to a set may lie beside them as
@@ -54,31 +52,29 @@ import process_wire as pw  # noqa: E402
 
 CONTRACT = 'docs/research/2026-12-22-issue193-contract.md'
 COMPARE = 'bench/compare'
-MATCHED = 'docs/research/data/2026-12-22-issue184-matched-cost-v4'
 REPO = 'cyljacky02/zl4'
 X86_KERNELS, ARM_KERNELS = ('6.12.115', '6.18.60'), ('6.12.115', '6.18.68')
 # What the lane's builds print after version and commit.
 TRIPLE = r' -Dtarget=aarch64-linux\S* -Dcpu=generic\+lse'
-SUFFIX = dict(product=TRIPLE, timed=TRIPLE, adapter=' TEST-ADAPTER-172-movement' + TRIPLE)
+SUFFIX = dict(product=TRIPLE, adapter=' TEST-ADAPTER-172-movement' + TRIPLE)
 
 # The contract's table: which suites decide each group. Named here and not
 # taken from process_wire.py, so that one lost there is missing here.
 GROUPS = {
     '1 no phantom sessions': 'udp_source_exhaustion udp_admission_pressure udp_local_refusals',
     '2 health and recovery': 'control_capacity control_ownership health_turns health_evidence',
-    '3 movement and overload': 'udp_move_pinned recovery_refused',
+    '3 movement and overload': 'udp_move_pinned',
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
-    '6 isolation': 'cell_budget negative_cell_budget_off credit',
+    '6 isolation': 'credit',
     '7 wire semantics': 'udp_reply_identity udp_reply_identity_controls udp_port_stranger udp_early_datagram udp_port_reuse relay_end',
     '8 shutdown': 'stop_deadline control_retirement udp_blocked udp_accounting lifecycle_receipts',
     '9 release evidence': 'negative_driver_outputs negative_policy_faults negative_together driver_selftests',
     'all together': 'together',
-    'in the same lanes': 'cell_wire runner_check udp_retiring',
+    'in the same lanes': 'runner_check udp_retiring',
 }
 PRODUCT = ' '.join(GROUPS.values()).split()
-LAB = dict(timed='cell_sustain'.split(), adapter='''adapter_moves adapter_refusals adapter_recovery negative_adapter_recovery
-    adapter_retiring together'''.split())
+LAB = dict(adapter='adapter_moves adapter_refusals adapter_retiring together'.split())
 # test.yml's Required steps: the log each keeps, and what it asks of it with
 # `account-lane.sh required`. qualify_test.py holds the two together.
 MASK = ('--exactly', 'metrics.test.the slot-use mask costs a normal build nothing and a mask build no cache line',
@@ -159,7 +155,7 @@ def lane(v, where, root, kernel, a, names):
         elif not (root / kernel / n).is_dir():
             v.add(where, n, ['no rows'], missing=True)
         else:
-            v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'], note=table.get(n, {}).get('attempts'))
+            v.add(where, n, table[n]['problems'] if n in table else ['its lane could not be read'])
 
 
 # The host's load (the contract, under that name). A log has one line for every
@@ -377,10 +373,9 @@ def built(v, where, path, commit, what):
 
 def arm64(v, root, commit, work):
     digests = {k: built(v, 'arm64', root / 'bin/aarch64' / n, commit, n) for k, n in (('product', 'zl4'), ('adapter', 'zl4-adapter'))}
-    digests['timed'] = digests['product']
     for kernel in ARM_KERNELS:
         boots = {}
-        for kind in ('product', 'timed', 'adapter'):
+        for kind in ('product', 'adapter'):
             where = f'arm64 {kernel} {kind}'
 
             def opened(d):
@@ -408,89 +403,6 @@ def arm64(v, root, commit, work):
                  LAB.get(kind, PRODUCT))
         if boots:
             v.add(f'arm64 {kernel}', 'one boot', [] if len(set(boots.values())) == 1 else [f'{len(set(boots.values()))} boots: {boots}'])
-
-
-def lane_rows(d):
-    """(rows, blocks.log) of a #184 lane, exported or as it lay in the guest."""
-    archive = next((d / n for n in ('lane.tar.gz', 'raw.tar.gz') if (d / n).exists()), None)
-    if archive is None:
-        return [], ''
-    with tarfile.open(archive) as t:
-        files = {Path(m.name).name: t.extractfile(m).read().decode() for m in t if Path(m.name).name in ('rows.jsonl', 'blocks.log')}
-    return [json.loads(ln) for ln in files.get('rows.jsonl', '').splitlines()], files.get('blocks.log', '')
-
-
-def lane_ran(d):
-    """From the start of the first row, which its scope names, to the last
-    time of day in blocks.log."""
-    rows, log = lane_rows(d)
-    starts = [int(re.search(r'-(\d{10})-\d+\.scope$', r['scope'])[1]) for r in rows]
-    h, m, s = map(int, re.findall(r'\b(\d\d):(\d\d):(\d\d)\b', log)[-1])
-    return min(starts), max(starts) + (h * 3600 + m * 60 + s - max(starts)) % 86400
-
-
-def lane_complete(d):
-    """It came to its end, or to the stop of its own rule."""
-    rows, log = lane_rows(d)
-    return 'lane complete' in log or len(rows) >= 3 and all(r.get('invalid_reasons') or r.get('invalid') for r in rows[-3:])
-
-
-# In a void lane: what of D's gates is about time, and of its two protected
-# services the late messages. Another arm may fail its gates in any lane; a
-# product build that ends with a failure may not.
-LATE_GATES = {'protected', 'useful', 'recovery', 'cpu-ceiling'}
-
-
-def lane_reading(d):
-    red, wrong = [], []
-    for r in lane_rows(d)[0]:
-        label, gates = r.get('label'), r.get('gate_failures') or []
-        red += [f'{label}: {", ".join(gates)}'] if gates else [f'{label}: no account: {r["invalid"]}'] if r.get('invalid') else []
-        if r.get('arm') == 'D':
-            wrong += [f'{label}: {g}' for g in gates if g not in LATE_GATES]
-            wrong += [f'{label}: protected {kind}: {p[k]} {k}' for kind, p in (r.get('protected') or {}).items() if isinstance(p, dict) for k in ('missing',) if p.get(k)]
-            wrong += [f'{label}: protected: {n} stray replies' for k in ('udp_stray', 'tcp_stray') if (n := (r.get('protected') or {}).get(k))]
-            # Offered after the relief, when nothing is shed for the budget any more: late is late, and absent is lost.
-            wrong += [f'{label}: recovery: {n} absent' for n in [(r.get('recovery') or {}).get('absent')] if n]
-        # Every end that is not 0, one that had to be killed for it included.
-        if r.get('arm') not in ('X', 'Xm') and any(x != 0 for x in (r.get('exit') or {}).values()):
-            wrong.append(f'{label}: exit {r["exit"]}')
-    return red or ([] if lane_rows(d)[0] else ['it kept no rows']), wrong
-
-
-def matched_cost(v, root, commit):
-    """#184's lanes, by its own verifier, on the archives it exported. The
-    profile asked for is D. That contract has a fallback, Dd, which stands only
-    if it qualifies on both kernels: it is reported, and is no pass of D."""
-    tool, qualify = ROOT / 'test/wire/udp_matched_cost_verify_v4.py', {}
-    for kernel in ARM_KERNELS:
-        where, manifest = f'arm64 {kernel}', one_dir(ROOT / MATCHED, f'manifest-{kernel}*.txt')
-        archive = (the_set(v, where, root / f'matched-cost/{kernel}', "#184's matched-cost lane", lane_ran, lane_complete, lane_reading) or root / 'none') / 'lane.tar.gz'
-        gone = [what for what, there in ((f'{tool.name} is not in this tree', tool.exists()), ('no committed manifest', manifest), ('no exported lane', archive.exists())) if not there]
-        if gone:
-            v.add(where, "#184's matched-cost lane", gone, missing=True)
-            continue
-        p = sp.run([sys.executable, '-IB', str(tool), str(archive), '--manifest', str(manifest)], capture_output=True, text=True)
-        try:
-            said = json.loads(p.stdout.splitlines()[0])
-        except (IndexError, ValueError):
-            v.add(where, "#184's matched-cost lane", [f'its verifier said nothing: {p.stderr.strip()[-200:]}'])
-            continue
-        bad = [] if said.get('source') == commit else [f"of {said.get('source')}"]
-        if not re.match(re.escape(kernel) + '[-+]', str(said.get('kernel'))):
-            bad.append(f"a lane of kernel {said.get('kernel')}, not {kernel}")
-        if said.get('status') != 'decided':
-            bad.append(f"{said.get('status')}: {str(said.get('problems'))[:300]}")
-        elif not bad:
-            qualify[kernel] = said.get('config_qualifying') or ()
-            if 'D' not in qualify[kernel]:
-                bad.append(f"D does not qualify, but {', '.join(qualify[kernel]) or 'no arm'}")
-        v.add(where, "#184's matched-cost lane", bad)
-    if len(qualify) == len(ARM_KERNELS) and not all('D' in q for q in qualify.values()):
-        fallback = all('Dd' in q for q in qualify.values())
-        v.add('arm64', "#184's profile D", [
-            "its fallback Dd qualifies on both kernels and is the profile by #184's contract v4; the profile asked for here is D"
-            if fallback else 'and its fallback Dd does not qualify on both kernels: #184 is not complete'])
 
 
 # A cell of the comparison that ended without a result because it took too long.
@@ -556,7 +468,6 @@ def verdict(commit, root):
     with tempfile.TemporaryDirectory() as work:
         ci(v, root / 'ci', commit, Path(work))
         arm64(v, root, commit, Path(work))
-    matched_cost(v, root, commit)
     binary = root / 'bin/aarch64/zl4'
     return v, comparison(v, root / 'comparison', commit, sha256(binary.read_bytes()) if binary.exists() else 'not kept')
 
@@ -623,7 +534,7 @@ def main():
                         + [f'  {g}: {s}' for g, s in GROUPS.items()]
                         + [f'arm64 {", ".join(ARM_KERNELS)} (arm64/<kernel>/{k}/): {" ".join(s)}' for k, s in LAB.items()]
                         + [f'x86_64 runner, {", ".join(X86_KERNELS)}, debug and fast (ci/): unit suites',
-                           f"arm64 {', '.join(ARM_KERNELS)} (matched-cost/): #184's lane", 'arm64 6.18.68 (comparison/): the comparison']
+                           'arm64 6.18.68 (comparison/): the comparison']
                         + [f'not in this tree yet: {n}' for n in dict.fromkeys(PRODUCT + sum(LAB.values(), [])) if n not in pw.SUITES]))
         return 0
     v, said = verdict(a.commit, a.evidence)

@@ -32,7 +32,7 @@ def port(r):
 
 
 # case: (workload, its arguments, the rule the row must meet)
-CASES = {f"C-clean-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE), clean) for n in ("direct", "zl4", "zl4-nocell", "nginx")}
+CASES = {f"C-clean-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE), clean) for n in ("direct", "zl4", "nginx")}
 CASES |= {f"C-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="udp64", grid=RATE, plant=[p]), ok) for n in ("direct", "zl4", "nginx") for p, ok in PLANTS.items()}
 # On a TCP connection a lost reply is seen as the next one in its place, which the generator counts as foreign.
 CASES |= {f"C-tcp-{p.split(':')[0]}-{n}": ("w1", dict(name=n, kind="rr64", grid=RATE, plant=[p]), only(lambda a, k=k: a[k] > 0, failure=f))
@@ -56,7 +56,7 @@ CASES |= {
     "C-quiet-loss": ("w2", dict(name="zl4", cond="base", secs=2.0, plant=["loss-down:0.02"]),
                      lambda r: r["status"] == "ok" and all(r["services"][n]["missing"] > 0 for n in ("quiet-tcp", "quiet-udp"))),
     # Replies on the slow path fill the send buffer: the total must hold what the cgroup does not.
-    "C-send-queue": ("w2", dict(name="zl4-nocell", cond="sx", secs=3.0),
+    "C-send-queue": ("w2", dict(name="zl4", cond="sx", secs=3.0),
                      lambda r: r["status"] == "ok" and r["memory"]["peak"] - r["memory"]["at_peak"]["memory"] > 100_000),
     # A changed binary must not run under a pinned name.
     "C-changed-binary": ("w1", dict(name="nginx", kind="udp64", grid=RATE, step=1.0), lambda r: r["status"] == "failed" and "identities.json" in r.get("error", "")),

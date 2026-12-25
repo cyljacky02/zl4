@@ -32,7 +32,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["smoke", "controls", "counted", "list"])
     ap.add_argument("--only", default="W1,W2,W3")
-    ap.add_argument("--contenders", default="zl4,zl4-nocell,zl4-2p,nginx")
+    ap.add_argument("--contenders", default="zl4,zl4-2p,nginx")
     ap.add_argument("--cells", default="")
     ap.add_argument("--reps", type=int, default=1)
     ap.add_argument("--full", action="store_true", help="smoke: the plan's own grid and lengths")
