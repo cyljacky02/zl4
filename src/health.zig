@@ -392,6 +392,10 @@ const Sweep = struct {
             linux.SOCK.STREAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC,
             0,
         );
+        // With no slot held, a port that came back a moment later than the slot
+        // was asked for is this check's. Its close resets, as the slot's does,
+        // so that the port is the slot's next and not in TIME_WAIT for a minute.
+        if (linux.errno(rc) == .SUCCESS and slot.fd < 0) sys.resetOnClose(@intCast(rc));
         var why = if (linux.errno(rc) == .SUCCESS)
             self.issue(i, @intCast(rc), false, now) orelse return true
         else
@@ -1031,6 +1035,28 @@ test "what comes back while no slot is held goes to the slot, not to a check" {
     try testing.expect(slot.checks.load(.monotonic) >= 2);
     try testing.expectEqual(upstream.Result.pass, rig.evidence(0).lastResult());
     try testing.expectEqual(@as(u64, 0), rig.evidence(0).unknowns());
+}
+
+test "a check on a socket of its own while no slot is held leaves nothing in TIME_WAIT" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const up = try TestPeer.open(128);
+    defer up.close();
+    for ([_]bool{ false, true }) |held| {
+        var text: [128]u8 = undefined;
+        const rig = try testing.allocator.create(Rig);
+        defer testing.allocator.destroy(rig);
+        try rig.init(try std.mem.print(&text, "listen udp 127.0.0.1:53 {{ health_interval 10s server 127.0.0.1:{d} }}", .{up.addr.port}));
+        defer rig.deinit();
+        const slot = &rig.slots[0];
+        if (held) control.acquire(&rig.slots) else slot.wanted = false; // as one that cannot be had
+        try testing.expect(rig.sweep.start(0));
+        const fd = rig.sweep.fds[0].fd;
+        var linger: [2]i32 = undefined;
+        var len: linux.socklen_t = @sizeOf(@TypeOf(linger));
+        try testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&linger), &len)));
+        try testing.expectEqual(@as(i32, @intFromBool(!held)), linger[0]);
+        try testing.expectEqual(@as(i32, 0), linger[1]);
+    }
 }
 
 test "a probe whose socket error cannot be read is unknown, never a pass" {
