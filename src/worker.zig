@@ -4445,11 +4445,11 @@ fn udpCancelledSend(fx: *Fixture) !void {
     try std.testing.expectEqual(@as(u32, 64), w.br.available());
 }
 
-test "a UDP reply never waits for room: a full send buffer drops it whole, by its own reason, and the next one is offered" {
-    try Fixture.inChild(.{ .proto = .udp }, replyFindsNoRoom);
+test "a UDP send never waits for room, either way: a full send buffer drops it whole, by its own reason, and the next one is offered" {
+    try Fixture.inChild(.{ .proto = .udp }, sendFindsNoRoom);
 }
 
-fn replyFindsNoRoom(fx: *Fixture) !void {
+fn sendFindsNoRoom(fx: *Fixture) !void {
     const w = &fx.w;
     const shift = linux.IORING_CQE_BUFFER_SHIFT;
     const up = fx.stats.udp(.up);
@@ -4458,9 +4458,8 @@ fn replyFindsNoRoom(fx: *Fixture) !void {
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 0, client, "ping")), F_MORE | F_BUFFER));
     const request = UD.unpack(queued(w, 0).user_data);
     const recv = UD.unpack(queued(w, 2).user_data);
-    // Replies alone: a request still waits for room on its flow's own socket.
     try std.testing.expectEqual(Op.udp_send_up, request.op);
-    try std.testing.expectEqual(MSG_NOSIGNAL, queued(w, 0).rw_flags);
+    try std.testing.expectEqual(MSG_NOSIGNAL | linux.MSG.DONTWAIT, queued(w, 0).rw_flags);
     w.dispatch(posted(request, 4, 0));
 
     w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (1 << shift)));
@@ -4483,17 +4482,25 @@ fn replyFindsNoRoom(fx: *Fixture) !void {
     w.dispatch(posted(UD.unpack(queued(w, 0).user_data), 4, 0));
     try std.testing.expectEqual(@as(u64, 1), down.local_completed.get());
 
-    // Any other shortage is still an error, and so is a request's EAGAIN.
+    // Any other shortage is still an error.
     w.dispatch(posted(recv, 4, F_MORE | F_BUFFER | (3 << shift)));
     w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.NOBUFS), 0));
     try std.testing.expectEqual(@as(u64, 1), down.failed.get(.local_resource));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.io_errors.get());
+
+    // A request the same: the flow, its backend and its binding stay.
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(datagram(w, 4, client, "ping")), F_MORE | F_BUFFER | (4 << shift)));
+    try std.testing.expectEqual(MSG_NOSIGNAL | linux.MSG.DONTWAIT, queued(w, 0).rw_flags);
+    try std.testing.expectEqual(@as(u32, 63), w.br.available());
     w.dispatch(posted(UD.unpack(queued(w, 0).user_data), negErrno(.AGAIN), 0));
-    try std.testing.expectEqual(@as(u64, 1), up.failed.get(.local_resource));
-    try std.testing.expectEqual(@as(u64, 0), up.failed.get(.send_buffer_full));
-    try std.testing.expectEqual(@as(u64, 2), fx.stats.io_errors.get());
-    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 64), w.br.available());
+    try std.testing.expectEqual(@as(i64, 0), up.pending.get());
+    try std.testing.expectEqual(@as(u64, 1), up.failed.get(.send_buffer_full));
+    try std.testing.expectEqual(@as(u64, 0), up.failed.get(.local_resource));
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.io_errors.get());
+    try std.testing.expectEqual(@as(u64, 2), fx.stats.udp_dropped.get());
+    try std.testing.expectEqual(@as(u32, 1), w.sessions.live);
+    try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
 }
 
 test "UDP cancellation of a named reply releases the session only at the target completion" {

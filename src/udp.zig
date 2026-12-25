@@ -55,10 +55,17 @@ pub const MAX_INFLIGHT: u16 = 64;
 const MSG_TRUNC: u32 = linux.MSG.TRUNC;
 const RECVMSG_HDR = @sizeOf(linux.io_uring_recvmsg_out);
 const NAME_RESERVED = @sizeOf(posix.sockaddr.in6);
-/// Of a reply's SEND or SENDMSG. With MSG_DONTWAIT the ring makes one attempt
+/// Of every UDP SEND and SENDMSG. With MSG_DONTWAIT the ring makes one attempt
 /// as it takes the entry and does not poll for room: a full send buffer
 /// completes it with EAGAIN, whether or not the socket is O_NONBLOCK.
-const REPLY_FLAGS = wrk.MSG_NOSIGNAL | linux.MSG.DONTWAIT;
+///
+/// A datagram that waited there would keep one of the worker's relay buffers
+/// meanwhile. Behind this host's own congested egress enough of them left no
+/// listener, TCP or UDP, a buffer to receive into: replies soon, because every
+/// client of a listener shares its socket, and requests too once 128 flows
+/// were blocked, each with a socket of its own. So the kernel tries once, and
+/// a datagram without room is dropped whole and counted (`onSendDone`).
+const SEND_FLAGS = wrk.MSG_NOSIGNAL | linux.MSG.DONTWAIT;
 
 /// Where the payload of a client's datagram starts in its buffer: the
 /// listener's receive writes its header first, then leaves the space its
@@ -366,7 +373,7 @@ fn forward(w: *Worker, lid: u16, bid: u16, total: u32) void {
     const s = w.sessions.at(si);
 
     var op: linux.io_uring_sqe = undefined;
-    op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], wrk.MSG_NOSIGNAL);
+    op.prep_send(s.fd_up, w.br.data(bid)[payload_off..][0..len], SEND_FLAGS);
     const ud: UD = .{ .op = .udp_send_up, .idx = @intCast(si), .gen = s.gen, .aux = bid };
     // Nothing asked and nothing in flight: this is the first request, or
     // the first after one the kernel did not send.
@@ -787,13 +794,6 @@ pub fn armUpstreamRecv(w: *Worker, si: u32) void {
 
 /// Send one whole reply to the session's client: `len` bytes of buffer
 /// `bid`, or an empty datagram when there is no buffer (`NILB`).
-///
-/// It never waits for room (`REPLY_FLAGS`). Every client of a listener shares
-/// the socket it leaves on. Once this host's own egress is congested and that
-/// socket's send buffer is full, a reply that waited there would keep one of
-/// the worker's relay buffers meanwhile, and enough of them would leave no
-/// listener, TCP or UDP, a buffer to receive into. So the kernel tries once
-/// and the whole datagram is dropped and counted (`onSendDone`).
 fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
     const s = w.sessions.at(si);
     if (s.state != .open) return reject(w, .down, bid, .closing);
@@ -813,7 +813,7 @@ fn reply(w: *Worker, si: u32, bid: u16, len: u32) void {
         // shared listening socket without a msghdr round trip, from the one
         // address the socket has or, with nothing to name, the route's.
         var op: linux.io_uring_sqe = undefined;
-        op.prep_send(fd, payload, REPLY_FLAGS);
+        op.prep_send(fd, payload, SEND_FLAGS);
         op.off = @intFromPtr(&s.sa);
         op.splice_fd_in = @intCast(s.sa_len);
         break :sent w.submitFor(s, ud, op);
@@ -849,7 +849,7 @@ const NamedReply = struct {
             .controllen = control.len,
             .flags = 0,
         };
-        e.prep_sendmsg(r.fd, &m.msg, REPLY_FLAGS);
+        e.prep_sendmsg(r.fd, &m.msg, SEND_FLAGS);
         return r.ud;
     }
 };
@@ -955,15 +955,15 @@ fn onSendDone(w: *Worker, si: u32, ud: UD, cqe: linux.io_uring_cqe) void {
             work.failed.inc(.interrupted);
         },
         else => |err| {
-            // A reply that found no room (`reply`): shed, not an error.
-            if (err == .AGAIN and ud.op == .udp_send_cli) {
+            // No room, and it does not wait (`SEND_FLAGS`): shed, no error.
+            if (err == .AGAIN) {
                 w.stats.udp_dropped.inc();
                 return work.failed.inc(.send_buffer_full);
             }
             w.stats.io_errors.inc();
             work.failed.inc(switch (err) {
                 .MSGSIZE => .message_size,
-                .NOBUFS, .NOMEM, .AGAIN, .MFILE, .NFILE, .ADDRNOTAVAIL => .local_resource,
+                .NOBUFS, .NOMEM, .MFILE, .NFILE, .ADDRNOTAVAIL => .local_resource,
                 else => .socket,
             });
         },
