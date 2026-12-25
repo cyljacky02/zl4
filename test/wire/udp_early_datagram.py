@@ -229,6 +229,7 @@ def hold_buffers(row):
         # zl4 reads a stream over several laps (tcp.recv_turn), each held here.
         have = None
         while have != (have := scrape()['bufs_held']):
+            require(now() < end, f'the held buffers come to rest: {have}')
             time.sleep(3.2 * HELD_MS / 1e3)
         return have
     # Each 2,048 bytes take a buffer once the sockets on the way are full. The

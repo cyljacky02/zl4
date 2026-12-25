@@ -41,10 +41,11 @@ The measured 18-20k is not the predicted ~23k because both floors moved when the
 **The 20000-descriptor cap was not the only thing blocking this, and probably not the binding one.** `bench/conf/zl4.conf` and `bench/conf/haproxy.cfg` both cap connections at 9000, so neither proxy would have accepted 23k however many descriptors were spare. And on loopback each connection consumes two ephemeral ports — client-to-proxy and proxy-to-backend — from a single default range of 28,231, which stalls the sweep near 14k at any file-descriptor limit. `bench/memsweep.sh` uses `-mem` configs sized to 60000 and widens `ip_local_port_range`; the ADR-0004 benchmark configs are left at 9000 so they still describe the run recorded above.
 
 **Amended 2026-12-26: a receive has an end.** Every TCP receive is armed for at
-most 16 full buffers (`tcp.recv_turn`, passed as `optlen`), and asked for again
-in the next lap. Before Linux 7.2, a receive that had read 33 times and had
+most the bytes of 16 full buffers (`tcp.recv_turn`, passed as `optlen`), and
+asked for again in the next lap. Before Linux 7.2, a receive that had read 33 times and had
 more to read ran again in the next enter. Since then it runs again in the same
-one, up to 20 times, so one stream could take 660 buffers in a lap. Measured on
+one, up to 20 times in each of an enter's two passes, so one stream could take
+some 1,350 buffers in a lap. Measured on
 7.3.11 (arm64 guest, loopback, one worker, streams at full speed beside a quiet
 relay, median of three):
 
@@ -55,5 +56,15 @@ relay, median of three):
 | 16 | 9.2 / 2.6 ms | 7,991 / 218 of 8,192 | 47.5 / 40.6 Gbit/s |
 | 64 | 17.2 / 10.2 ms | 7,465 / 816 | 41.9 / 37.7 Gbit/s |
 
-The kernel has no such limit for `RECVMSG`, which the UDP listener uses. Two
-senders at full speed held about 300 buffers there and ran none out.
+What the limit does not cover:
+
+- It counts bytes. Short reads take a buffer each, and more than 16 then fit
+  into it. A read takes all there is, so that needs bytes to keep arriving
+  between one read and the next.
+- UDP. The kernel has no such limit for `RECVMSG`, which the listener uses; the
+  flow's own `RECV` could have one and has not. A socket's receive buffer
+  bounds both in practice: two senders at full speed held about 300 buffers at
+  a listener and ran none out. The flow's own socket was not measured.
+
+A higher `recv_high` does not win the throughput back: at 1 MiB sixteen streams
+carried 4 % more, and the quiet p99 was two and a half times as long.

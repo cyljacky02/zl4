@@ -6004,23 +6004,35 @@ test "a lap whose enter failed judges no deadline" {
     }.scenario);
 }
 
-// 45 buffers unread and then the end, all there before the kernel first looks:
-// the receive runs again after the 33rd, and finds the last bytes.
+// 45 buffers unread and then the end, all there before the kernel first looks.
+// A receive without its limit runs again after the 33rd, and finds the last
+// bytes: short reads, which the limit does not end, bring that about as well.
 test "however a stream ends behind a long run of its bytes, the relay does not stand" {
     inline for (.{ Ending.end, Ending.end_reset, Ending.reset }) |how| {
-        try Fixture.inChild(.{ .ring_flags = kernel.ring_flags, .sq_entries = 128 }, struct {
-            fn scenario(fx: *Fixture) !void {
-                try endsBehindRun(fx, how);
-            }
-        }.scenario);
+        inline for (.{ true, false }) |limited| {
+            try Fixture.inChild(.{ .ring_flags = kernel.ring_flags, .sq_entries = 128 }, struct {
+                fn scenario(fx: *Fixture) !void {
+                    try endsBehindRun(fx, how, limited);
+                }
+            }.scenario);
+        }
     }
 }
 const Ending = @import("test_worker.zig").Ending;
 
-fn endsBehindRun(fx: *Fixture, how: Ending) !void {
+fn endsBehindRun(fx: *Fixture, how: Ending, limited: bool) !void {
     const w = &fx.w;
     const tcpPair = @import("test_worker.zig").tcpPair;
     const r = try Relayed.on(fx, .{ try tcpPair(1 << 20), try tcpPair(1 << 20) });
+    const sq = &w.ring.sq;
+    var receives: u32 = 0;
+    for (0..w.ring.sq_ready()) |i| {
+        const s = &sq.sqes[(sq.sqe_tail -% 1 -% @as(u32, @intCast(i))) & sq.mask];
+        if (s.opcode != .RECV) continue;
+        receives += 1;
+        if (!limited) s.splice_fd_in = 0;
+    }
+    try std.testing.expectEqual(@as(u32, 2), receives);
     _ = try w.ring.submit();
     const bytes: [45 * 4096 + 100]u8 = @splat('b');
     var sent: usize = 0;

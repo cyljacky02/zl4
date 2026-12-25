@@ -170,6 +170,8 @@ deployment.
 - That a burst above the send buffer survives. A host whose
   `net.core.wmem_max` is below 524,288 gives less than zl4 asks for.
 - Any kernel but 7.3.11, and any distribution but Debian 13.
+- `recv_bundle`, `zerocopy_min` and NAPI busy polling, all off by default: only
+  what the suites above happen to run with them.
 - That bulk TCP streams leave a quiet flow of the same worker unharmed: they
   share its CPU. ADR-0004 has what was measured.
 - That a late reply is told from a new flow's once its port has rested.

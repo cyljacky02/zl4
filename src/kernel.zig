@@ -263,11 +263,15 @@ const Probe = struct {
         sqe.splice_fd_in = 1;
         const rc = linux.io_uring_enter(self.ring.fd, self.ring.flush_sq(), 1, linux.IORING_ENTER_GETEVENTS, null);
         const cqe: ?linux.io_uring_cqe = if (linux.errno(rc) == .SUCCESS and self.ring.cq_ready() > 0) self.ring.copy_cqe() catch null else null;
-        return switch ((cqe orelse return error.IoUringSetupFailed).err()) {
-            .BADF => true,
-            .INVAL => false,
-            else => error.IoUringSetupFailed,
-        };
+        const e = if (cqe) |c| c.err() else linux.errno(rc);
+        switch (e) {
+            .BADF => return true,
+            .INVAL => return false,
+            else => {
+                sys.err("kernel {s} answered {s} (errno {d}) to a receive on the probe ring: a security policy may refuse that opcode, and zl4 always uses it", .{ self.release, errnoName(e), @backingInt(e) });
+                return if (classify(e) == error.IoUringBlocked) error.IoUringBlocked else error.IoUringSetupFailed;
+            },
+        }
     }
 
     /// Checks that the kernel lists every core opcode and has the enter's

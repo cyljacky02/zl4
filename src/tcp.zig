@@ -50,7 +50,7 @@ pub const Flags = packed struct(u8) {
 ///
 /// A multishot receive reads on while the socket has more, and each completion
 /// says so (`IORING_CQE_F_SOCK_NONEMPTY`). After every 33rd of those since it
-/// was armed (`MULTISHOT_MAX_RETRY`, io_uring/net.c, 6.12 to 6.18) it is
+/// was armed (`MULTISHOT_MAX_RETRY`, io_uring/net.c, 6.12 to 7.4) it is
 /// queued to run again, and has by then used up the wake-up of a reset that
 /// had come before. If the run then finds the last bytes, the kernel waits for
 /// a wake-up that will not come. (An end of stream counts as more waiting.)
@@ -493,10 +493,12 @@ fn sendProxyHeader(w: *Worker, ci: u32) bool {
 // receive
 // ---------------------------------------------------------------------------
 
-/// The full buffers one direction receives before it is asked for again, in
-/// the next lap. Without a limit the kernel runs a receive that has more to
-/// read up to 20 times in one enter, 33 buffers each time: since 7.2 it takes
-/// what is queued meanwhile in the same run. On 7.3.11 one stream at full
+/// The full buffers' worth of bytes one direction receives before it is asked
+/// for again, in the next lap. Reads that leave their buffers part empty take
+/// more of them; that needs bytes to go on arriving between one read and the
+/// next, since a read takes all there is. Without a limit the kernel runs a
+/// receive that has more to read up to 40 times in one enter, 33 buffers each
+/// time: since 7.2 it takes what is queued meanwhile in the same run. On 7.3.11 one stream at full
 /// speed then held 1,289 buffers and sixteen the whole arena, and the p99 of
 /// a quiet relay beside them was 2.8 and 9.2 ms. With 16 it is 0.2 and 2.6 ms,
 /// for 15 % less throughput of sixteen streams and 13 % more of one; 8 is no
