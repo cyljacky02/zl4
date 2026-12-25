@@ -7,6 +7,13 @@ so nothing on the wire keeps them there: the worker is held at its system calls
 (worker_trace.py), first with the 16 sends queued, then with them delivered and
 their completions unread. FAULT `released` lets it go before the first reading,
 and the case must fail.
+
+`ring_full` fills the submission queue while the kernel takes no entry from it:
+160 replies of five flows come in one lap, and behind them a new client's first
+datagram. Without room for a flow's first three entries none is opened: the
+datagram is rejected as `submission`, and no session, and no socket with a
+source port, is there for a client that nobody heard. Its next datagram opens
+one. FAULT `roomy` leaves the ring to the kernel, and the case must fail.
 """
 import ctypes
 import errno
@@ -296,6 +303,74 @@ def verify_delayed(m):
     expect(m, 'io_errors', 0)
 
 
+def flows_to_server():
+    """zl4's sockets connected to the server: one source port each."""
+    rows = [line.split() for line in Path('/proc/net/udp').read_text().splitlines()[1:]]
+    return sum(int(r[2].split(':')[1], 16) == SERVER[1] for r in rows)
+
+
+def ring_full(client, server):
+    flows = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(5)]
+    peers = []
+    for i, c in enumerate(flows):
+        c.settimeout(2)
+        c.sendto(b'open%d' % i, VIP)
+        peers.append(receive(server, b'open%d' % i))
+    (tid,) = worker_trace.worker_tids(ROW['pid'], 1)
+    tracer = worker_trace.WorkerTracer(tid).attach()
+    try:
+        tracer.hold('entry')
+        for i, peer in enumerate(peers):
+            for j in range(32):
+                server.sendto(b'%d/%02d' % (i, j), peer)
+        client.sendto(b'unheard', VIP)
+        # An enter that offers nothing still runs, and brings all of it in.
+        tracer.mode = 'pass' if FAULT == 'roomy' else 'refuse_all'
+        tracer.hold('exit')
+        tracer.release()
+        time.sleep(.05)
+        ROW['during'] = [scrape()]
+        ROW['refused_enters'] = tracer.refused['enter']
+        full = ROW['during'][0]
+        require(full[key('rejected', 'down', 'submission')] > 0 and ROW['refused_enters'] > 0, 'the ring was full')
+        expect(full, key('rejected', 'up', 'submission'), 1)
+        expect(full, 'udp_sessions_opened', 5)
+        expect(full, 'udp_sessions_active', 5)
+        expect(full, 'udp_ports_resting', 0)
+        require(flows_to_server() == 5, 'a source port for a flow that never opened')
+        tracer.mode = 'pass'
+    finally:
+        tracer.mode = 'pass'
+        tracer.detach()
+    # Whole, once and to its own client, or rejected and counted.
+    came = []
+    for i, c in enumerate(flows):
+        while select.select([c], [], [], .1)[0]:
+            data, addr = c.recvfrom(65536)
+            require(addr == VIP and data[:2] == b'%d/' % i and len(data) == 4, 'wrong reply or source')
+            came.append(data)
+    ROW['came'] = len(came)
+    require(len(set(came)) == len(came), 'a reply came twice')
+    quiet(client, server)
+    client.sendto(b'heard', VIP)
+    peer = receive(server, b'heard')
+    require(peer not in peers and flows_to_server() == 6, 'the next datagram opens a flow of its own')
+    server.sendto(b'answer', peer)
+    receive(client, b'answer', VIP)
+    for c in flows:
+        c.close()
+
+
+def verify_ring_full(m):
+    lost = m[key('rejected', 'down', 'submission')]
+    require(ROW['came'] == 160 - lost, 'every reply arrived or was counted')
+    check(m, 'up', 7, 6, 6, submission=1)
+    check(m, 'down', 161, 161 - lost, 161 - lost, submission=lost)
+    expect(m, 'udp_dropped', lost + 1)
+    expect(m, 'udp_sessions_opened', 6)
+    expect(m, 'io_errors', 0)
+
+
 def unreachable(client, server):
     # Independent sentinel proves the route, then close the port. Linux
     # reports ICMP on the connected receive; no second datagram existed.
@@ -327,7 +402,7 @@ def main():
     run, verify = {'cohort': (cohort, verify_cohort), 'fail_up': (too_large, verify_failure),
                    'kernel': (kernel_drops, verify_kernel), 'unknown': (kernel_drops, verify_kernel),
                    'local_connect': (local_connect, verify_local_connect),
-                   'delayed': (delayed, verify_delayed),
+                   'delayed': (delayed, verify_delayed), 'ring_full': (ring_full, verify_ring_full),
                    'fail_down': (too_large, verify_failure), 'unreachable': (unreachable, verify_unreachable)}[CASE]
     if CASE == 'fail_up':
         VIP = ('::1', VIP[1], 0, 0)
@@ -337,9 +412,10 @@ def main():
 affinity off
 stats {STATS[0]}:{STATS[1]}
 {'udp_reuse_after 1s' if CASE == 'unknown' else ''}
-buffers 128
+buffers {256 if CASE == 'ring_full' else 128}
 tick 20ms
-buffer_size {4096 if CASE == 'cohort' else 65600}
+buffer_size {4096 if CASE in ('cohort', 'ring_full') else 65600}
+{'sq_entries 128' if CASE == 'ring_full' else ''}
 max_conns 16
 drain_timeout 2s
 listen udp {endpoint(VIP)} {{

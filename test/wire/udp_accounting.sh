@@ -13,8 +13,8 @@ here=$(dirname "$(realpath "$0")")
 . "$here/wire_verdict.sh"
 # A passing row of this driver (wire_verdict.py): its outcome field if not
 # `verdict`, and every other field a row and a check may carry.
-wire_shape=(--fields 'after arch before binary boot config driver during exit final kernel netns pid proc_drops
-    receipts version')
+wire_shape=(--fields 'after arch before binary boot came config driver during exit final kernel netns pid proc_drops
+    receipts refused_enters version')
 c=${3:-cohort}
 rc=0 raw=$out.now
 sudo -n timeout -k 5 50 unshare -n --fork bash -ec '
