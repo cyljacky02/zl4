@@ -365,7 +365,7 @@ def share(r, service, during=False):
 
 
 def w23(R, out):
-    print("\n### W2 quiet services\n\nOn-time share, and p99 in ms with missing messages at infinity: medians of five repetitions.\n")
+    print("\n### W2 quiet services\n\nOn-time share, and p99 in ms with missing messages at infinity: medians of five repetitions. In brackets the share of the worst one, where it is under 0.99.\n")
     cs = PLAN["W2"]["contenders"]
     print("| condition | service | " + " | ".join(cs) + " |\n|---|---|" + "---|" * len(cs))
     for cond in PLAN["W2"]["conditions"]:
@@ -375,7 +375,8 @@ def w23(R, out):
                 for c in cs:
                     v = [r["services"][s]["by_size"][i] for r in R[f"W2-{cond}-{c}"] if r]
                     p = [x["rtt_us"]["p99_all"] for x in v]
-                    cell.append("-" if not v else f"{med([x['ontime'] / x['offered'] for x in v]):.4f}, " + ("inf" if sum(x is None for x in p) * 2 > len(p) else f"{med([math.inf if x is None else x for x in p]) / 1000:.1f}"))
+                    on = [x["ontime"] / x["offered"] for x in v]
+                    cell.append("-" if not v else f"{med(on):.4f}{f' [{min(on):.4f}]' if min(on) < 0.99 else ''}, " + ("inf" if sum(x is None for x in p) * 2 > len(p) else f"{med([math.inf if x is None else x for x in p]) / 1000:.1f}"))
                 print(f"| {cond} | {s} {size} B | " + " | ".join(cell) + " |")
     print("\nThe other services, on time of offered:\n")
     for cond in PLAN["W2"]["conditions"][1:]:

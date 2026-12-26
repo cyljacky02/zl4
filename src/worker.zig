@@ -187,6 +187,11 @@ pub const Listener = struct {
     fd: sys.fd_t = -1,
     /// Its accept (TCP) or recvmsg (UDP); rearm.zig says when it is due.
     arm: rearm.Arm = .{},
+    /// TCP only: accepts in flight beside `arm`, none of which waits for a
+    /// client (`giveAccepts`).
+    extra_accepts: u8 = 0,
+    /// TCP only: the last accept left clients in the listen backlog.
+    more_wait: bool = false,
     /// The first listener also backs the worker's eventfd read. Unlike the
     /// owner-allocated Worker record, this mapping survives fatal retention.
     wake_buf: u64 = 0,
@@ -308,6 +313,10 @@ pub const Worker = struct {
     judge_by: u64 = 0,
     /// The time it judges by: when its deadline was met.
     judged_at: u64 = 0,
+    /// A TCP listener's accept is due, and waits for `giveAccepts`.
+    accepts_due: bool = false,
+    /// The listener `giveAccepts` looks at first.
+    accept_next: u16 = 0,
     /// This lap's completions so far, a tick's aside (`dispatchReady`).
     came: usize = 0,
     /// Enters that have failed one after the other, for whatever reason.
@@ -735,7 +744,7 @@ pub const Worker = struct {
         for (self.listeners) |*l| {
             // A drain may have closed the descriptor already and still owe
             // the accept's cancel: that reference is said too.
-            if (l.borrowed and (l.fd >= 0 or l.arm.inFlight())) {
+            if (l.borrowed and (l.fd >= 0 or l.arm.inFlight() or l.extra_accepts != 0)) {
                 var ab: [64]u8 = undefined;
                 sys.err("worker {d}: borrowed listener tcp {s} not shut down: its holder keeps it listening. What this worker and the accept its unusable ring armed still hold of it is released only when this process exits, before which no successor can claim the port", .{
                     self.id, l.local.str(&ab),
@@ -1020,16 +1029,73 @@ pub const Worker = struct {
         const l = &self.listeners[lid];
         if (!l.arm.due()) return;
         const s = self.sqe() orelse {
-            self.retry_due = true; // left due, for `retryRefused` to find
+            self.accepts_due = true; // left due, for `giveAccepts` to find
             return;
         };
-        // No address buffer: multishot completions would race on it. When the
-        // peer address is actually needed we call getpeername once, on the
-        // paths that need it.
-        s.prep_multishot_accept(l.fd, null, null, linux.SOCK.CLOEXEC);
+        // No address buffer. When the peer address is actually needed we call
+        // getpeername once, on the paths that need it.
+        s.prep_accept(l.fd, null, null, linux.SOCK.CLOEXEC);
         s.user_data = (UD{ .op = .accept, .idx = lid }).pack();
         l.arm.submitted();
     }
+
+    /// How many connections a lap takes in at most, over all listeners.
+    ///
+    /// An enter does at most 20 pieces of deferred work (the kernel's
+    /// IO_LOCAL_TW_DEFAULT_MAX) and leaves the rest queued in order. A new
+    /// connection brings several, so a worker that takes in connections
+    /// faster than it does their work queues without bound, and what every
+    /// connection it already has asks for waits behind that. A multishot
+    /// accept does just that: it empties the listen backlog in one go. What a
+    /// lap does not take in stays in the listen backlog, which has a bound
+    /// (ADR-0030).
+    pub const accept_turn = 4;
+
+    /// Give the listeners whose accept is due this lap's connections, in turn.
+    /// Each gets an accept that waits for a client; what is left goes round
+    /// those known to have more, as accepts that do not wait.
+    fn giveAccepts(self: *Worker) void {
+        if (!self.accepts_due) return;
+        self.accepts_due = false;
+        if (self.draining) return;
+        const n = self.listeners.len;
+        var left: usize = accept_turn;
+        var given: [accept_turn]u16 = undefined;
+        var busy: usize = 0;
+        const from = self.accept_next;
+        var looked: usize = 0;
+        while (looked < n) : (looked += 1) {
+            const lid: u16 = @intCast((from + looked) % n);
+            const l = &self.listeners[lid];
+            if (l.cfg.proto != .tcp or !l.arm.due()) continue;
+            if (left == 0) {
+                self.accepts_due = true;
+                self.accept_next = lid;
+                break;
+            }
+            self.armAccept(lid);
+            if (self.accepts_due) return; // the ring refused it
+            left -= 1;
+            if (!l.more_wait) continue;
+            // Never more than `accept_turn`: each took one from `left`.
+            given[busy] = lid;
+            busy += 1;
+        }
+        // Everyone had one: another is first at the next lap's remainder.
+        if (!self.accepts_due) self.accept_next = @intCast((from + 1) % n);
+        if (busy == 0) return;
+        for (0..left) |i| {
+            const lid = given[i % busy];
+            const l = &self.listeners[lid];
+            const s = self.sqe() orelse return;
+            s.prep_accept(l.fd, null, null, linux.SOCK.CLOEXEC);
+            s.ioprio |= IORING_ACCEPT_DONTWAIT;
+            s.user_data = (UD{ .op = .accept, .idx = lid, .aux = 1 }).pack();
+            l.extra_accepts += 1;
+        }
+    }
+    /// Linux 6.10, and not in Zig's std: an accept that finds nobody ends.
+    const IORING_ACCEPT_DONTWAIT = 1 << 1;
 
     fn armUdpRecv(self: *Worker, lid: u16) void {
         const l = &self.listeners[lid];
@@ -1089,7 +1155,7 @@ pub const Worker = struct {
     /// so waiting on would make the tick the only way back.
     fn mayWait(self: *const Worker) bool {
         if (!self.tick_armed or (!self.wake_armed and !self.draining)) return false;
-        if (self.retry_due) return false;
+        if (self.retry_due or self.accepts_due) return false;
         // Withdrawn listeners wait for the ring to take what names them.
         if (self.draining) for (self.listeners) |*l| if (l.fd >= 0) return false;
         return self.turn_armed or !self.parked.waiting() or self.br.available() == 0;
@@ -1358,7 +1424,7 @@ pub const Worker = struct {
         }
         if (self.conns.live != 0 or self.sessions.live != 0) return .busy;
         if (self.wake_armed or self.control_inflight != 0) return .busy;
-        for (self.listeners) |*l| if (l.arm.inFlight()) return .busy;
+        for (self.listeners) |*l| if (l.arm.inFlight() or l.extra_accepts != 0) return .busy;
         if (!self.tick_armed) return .retired;
         if (!self.tick_retiring) {
             self.tick_retiring = true;
@@ -1377,7 +1443,7 @@ pub const Worker = struct {
         var owned: usize = 0;
         var borrowed: usize = 0;
         for (self.listeners) |*l| {
-            if (l.fd >= 0 or l.arm.inFlight()) return;
+            if (l.fd >= 0 or l.arm.inFlight() or l.extra_accepts != 0) return;
             if (l.borrowed) borrowed += 1 else owned += 1;
         }
         self.withdrawn = true;
@@ -1419,6 +1485,7 @@ pub const Worker = struct {
     fn finishLap(self: *Worker) void {
         if (self.retry_due) self.retryRefused();
         if (self.draining) self.closeListeners();
+        self.giveAccepts();
         self.publishBuffers();
     }
 
@@ -1634,10 +1701,17 @@ pub const Worker = struct {
     fn onAccept(self: *Worker, ud: UD, cqe: linux.io_uring_cqe) void {
         const lid: u16 = @intCast(ud.idx);
         const l = &self.listeners[lid];
-        const more = hasMore(cqe);
+        const extra = ud.aux != 0;
+        if (extra) l.extra_accepts -= 1;
+        l.more_wait = cqe.res >= 0 and cqe.flags & linux.IORING_CQE_F_SOCK_NONEMPTY != 0;
 
         if (cqe.res >= 0) {
             tcp.onAccept(self, lid, @intCast(cqe.res));
+        } else if (extra) {
+            // One beside the listener's own accept, which did not wait: nobody
+            // was there, or it met what the listener's own meets too and says.
+            if (isPeerAbort(cqe.err())) self.stats.peer_resets.inc();
+            return;
         } else switch (cqe.err()) {
             .CANCELED, .INTR => {},
             // io_uring takes the descriptor (`io_accept`), then the socket
@@ -1650,7 +1724,7 @@ pub const Worker = struct {
             // the tick instead (rearm.zig), so accepting resumes at most a
             // tick after the shortage ends.
             .MFILE, .NFILE, .NOMEM => |e| {
-                if (!more) l.arm.ranOut();
+                l.arm.ranOut();
                 if (l.episode.begin(self.now)) {
                     sys.warn("worker {d}: accept: out of {s}; retrying every tick ({d} ms) while connections wait in the listen backlog", .{
                         self.id, shortage(e), self.shared.cfg.tick_ms,
@@ -1666,10 +1740,9 @@ pub const Worker = struct {
             },
         }
 
-        if (!more) {
-            l.arm.ended();
-            self.armListener(lid);
-        }
+        if (extra) return;
+        l.arm.ended();
+        if (l.arm.due()) self.accepts_due = true;
     }
 
     /// What an accept that failed with `e` ran out of, for its warning.
@@ -1751,7 +1824,7 @@ pub const Worker = struct {
             if (l.cancel_owed) {
                 l.cancel_owed = false;
                 if (l.arm.inFlight()) self.cancelListener(@intCast(i));
-            } else if (l.arm.due()) self.armListener(@intCast(i));
+            } else if (l.cfg.proto == .udp and l.arm.due()) self.armUdpRecv(@intCast(i));
             if (self.retry_due) return;
         }
         if (self.wake_cancel_owed) {
@@ -6621,6 +6694,98 @@ fn listening(fd: sys.fd_t) bool {
 
 fn descriptorOpen(fd: sys.fd_t) bool {
     return linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// A storm of new connections (ADR-0030)
+// ---------------------------------------------------------------------------
+
+/// `n` listeners in place of the fixture's one, each with an accept armed as
+/// `run` leaves it, and `clients(i)` connections in the backlog of the i-th.
+fn stormed(fx: *Fixture, comptime n: usize, clients: [n]u16) !void {
+    const w = &fx.w;
+    const many = try fx.cfg.arena.allocator().alloc(Listener, n);
+    const connect_ts = try fx.cfg.arena.allocator().alloc(linux.kernel_timespec, n);
+    @memset(connect_ts, fx.shared.connect_ts[0]);
+    fx.shared.connect_ts = connect_ts;
+    for (many, clients) |*l, waiting| {
+        l.* = .{ .cfg = &fx.lc, .group = fx.listeners[0].group, .sel = fx.listeners[0].sel };
+        l.fd = try sys.makeListener(try sys.Addr.parse("127.0.0.1:0"), .{ .stream = true, .reuseport = false, .backlog = 64 });
+        var at: posix.sockaddr.storage = undefined;
+        const len = (try sys.localAddr(l.fd)).toSockaddr(&at);
+        for (0..waiting) |_| {
+            const rc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+            if (linux.errno(rc) != .SUCCESS) return error.Unexpected;
+            if (linux.errno(linux.connect(@intCast(rc), @ptrCast(&at), len)) != .SUCCESS) return error.Unexpected;
+        }
+    }
+    w.listeners = many;
+    w.armTick();
+    w.armWake();
+    for (0..n) |i| w.armListener(@intCast(i));
+}
+
+test "a lap takes in at most accept_turn new connections, over all listeners, however many wait" {
+    inline for (.{ 1, 3, 8 }) |n| try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            try stormed(fx, n, @splat(48 / n));
+            // Armed before anybody was served, each listener has one.
+            try lap(w);
+            var had = fx.stats.conns_accepted.get();
+            try std.testing.expect(had <= @max(n, Worker.accept_turn));
+            var most: u64 = 0;
+            for (0..1000) |_| {
+                if (had == 48) break;
+                try lap(w);
+                const has = fx.stats.conns_accepted.get();
+                most = @max(most, has - had);
+                had = has;
+            }
+            try std.testing.expectEqual(@as(u64, 48), had);
+            // All of a turn is used, and never more.
+            try std.testing.expectEqual(@as(u64, Worker.accept_turn), most);
+        }
+    }.scenario);
+}
+
+test "listeners with long backlogs do not keep the others' clients waiting" {
+    try Fixture.inChild(.{ .ring_flags = kernel.ring_flags }, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            // As many busy ones as a lap has accepts: without turns they have
+            // every one of them.
+            try stormed(fx, 8, .{ 15, 15, 15, 15, 2, 2, 2, 2 });
+            // One each, then the second of each in two laps of four; a few
+            // more for laps that a tick or a closed connection ended.
+            for (0..8) |_| try lap(w);
+            for (w.listeners, 0..) |*l, i| try std.testing.expectEqual(i < 4, sys.readable(l.fd));
+        }
+    }.scenario);
+}
+
+test "a drain waits for the accepts beside a listener's own" {
+    try Fixture.inChild(.{}, struct {
+        fn scenario(fx: *Fixture) !void {
+            const w = &fx.w;
+            const holder = try armSharedListener(fx, true);
+            const accept = UD{ .op = .accept, .idx = 0 };
+            const extra = UD{ .op = .accept, .idx = 0, .aux = 1 };
+            w.listeners[0].extra_accepts = 2;
+            fx.stop.store(true, .release);
+            w.beginDrain();
+            w.dispatch(posted(accept, negErrno(.CANCELED), 0));
+            w.dispatch(posted(extra, negErrno(.AGAIN), 0));
+            // One may still take a client out of the holder's backlog.
+            try std.testing.expectEqual(Worker.Settle.busy, w.settle());
+            try std.testing.expect(!w.withdrawn);
+            w.dispatch(posted(extra, negErrno(.AGAIN), 0));
+            _ = w.settle();
+            try std.testing.expect(w.withdrawn);
+            try std.testing.expect(listening(holder));
+            try std.testing.expectEqual(@as(u64, 0), fx.stats.io_errors.get());
+        }
+    }.scenario);
 }
 
 test "a drain closes a borrowed listener's reference and leaves its holder's socket listening" {
