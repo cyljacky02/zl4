@@ -92,9 +92,10 @@ pub const NetLimit = struct {
     pub const Verdict = enum { within, over };
 
     /// One new flow of `client`, at `now_ms` on the caller's clock. The cell
-    /// with less in it is the one that counts, and the other is brought up to
-    /// it: so a cell others share grows no faster than it must. A worker whose
-    /// clock is behind takes nothing out of either.
+    /// with less in it decides, and is checked where it is written. Both are
+    /// charged: to bring the other only up to the first would lose a flow each
+    /// time two workers are at it together. A worker whose clock is behind
+    /// takes nothing out of either.
     pub fn take(self: *NetLimit, client: sys.Addr, now_ms: u64) Verdict {
         const now = now_ms * std.time.ns_per_ms;
         const cost = @max(1, std.time.ns_per_s / self.per_second);
@@ -106,15 +107,18 @@ pub const NetLimit = struct {
         while (true) {
             const at = [2]u64{ cells[0].load(.monotonic), cells[1].load(.monotonic) };
             const less: u1 = @intFromBool(at[1] < at[0]);
-            if (at[less] + cost > now + horizon_ns) {
+            const full = now + horizon_ns;
+            if (at[less] + cost > full) {
                 _ = self.over.fetchAdd(1, .monotonic);
                 return .over;
             }
             const next = @max(at[less], now) + cost;
             if (cells[less].cmpxchgWeak(at[less], next, .monotonic, .monotonic) != null) continue;
-            // Another worker that looks before this line sees the old value
-            // there and lets one more in: now and then one, never a stream.
-            _ = cells[1 - less].fetchMax(next, .monotonic);
+            // A worker that looks before the other is charged may let one in
+            // that is over: at most one for each worker at a time.
+            const other = cells[1 - less];
+            var had = other.load(.monotonic);
+            while (true) had = other.cmpxchgWeak(had, @max(had, @min(@max(had, now) + cost, full)), .monotonic, .monotonic) orelse break;
             return .within;
         }
     }
@@ -263,10 +267,14 @@ test "rates at the ends of the range neither overflow nor lie" {
     try testing.expectEqual(@as(u32, 1000), taken(l, "192.0.2.1:1", 1000, 5000));
 }
 
-test "several workers let in hardly more than one" {
+test "several workers at one network at once let in no more than one over each" {
+    for (0..50) |round| try race(round);
+}
+
+fn race(round: u64) !void {
     const l = try testing.allocator.create(NetLimit);
     defer testing.allocator.destroy(l);
-    l.* = .{ .per_second = 1000, .seed = 1 };
+    l.* = .{ .per_second = 1000, .seed = round };
     var in = std.atomic.Value(u32).init(0);
     var threads: [4]std.Thread = undefined;
     for (&threads) |*t| t.* = try std.Thread.spawn(.{}, struct {
@@ -276,6 +284,7 @@ test "several workers let in hardly more than one" {
     }.run, .{ l, &in });
     for (threads) |t| t.join();
     const n = in.load(.monotonic);
-    try testing.expect(n >= 10_000 and n <= 10_100);
+    if (n < 10_000 or n > 10_000 + threads.len) std.debug.print("round {d}: {d} of 10000 let in\n", .{ round, n });
+    try testing.expect(n >= 10_000 and n <= 10_000 + threads.len);
     try testing.expectEqual(@as(u64, 80_000 - n), l.over.load(.monotonic));
 }
