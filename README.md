@@ -541,7 +541,7 @@ still name them.** An early version issued half-closes as `IORING_OP_SHUTDOWN`;
 under load a shutdown occasionally executed after its descriptor had been
 closed and recycled, applying the half-close to an unrelated connection that
 had inherited the number. `shutdown(2)` never blocks, so it is now a direct
-syscall. The same reasoning applies at drain time: an armed multishot accept
+syscall. The same reasoning applies at drain time: an armed accept
 holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
 entirely if the worker finishes draining before io_uring issues it. The
@@ -1709,9 +1709,10 @@ workers rely on that check and do not repeat it.
 | Feature | Since | Kind |
 |---|---|---|
 | `IORING_ENTER_EXT_ARG`: a draining worker's wait bounded by its deadlines | 5.11 | core |
-| Provided buffer rings, multishot accept | 5.19 | core |
+| Provided buffer rings | 5.19 | core |
 | Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
 | `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
+| An accept that does not wait (`IORING_ACCEPT_DONTWAIT`), for a listener's further clients in the same lap (ADR-0030) | 6.10 | core |
 | A limit on what a multishot receive takes in all (`optlen`): 16 full buffers of a TCP stream, then the others' turn (ADR-0004) | 6.17 | core |
 | `zerocopy_min`: `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 | optional |
 | `zl4_zc_copied`: `IORING_SEND_ZC_REPORT_USAGE`, asked on every zero-copy send | 6.2, and 6.1.y from 6.1.2 | with `zerocopy_min` |
@@ -2038,6 +2039,14 @@ runs out of descriptors, files or kernel memory warns once, naming which, and
 retries every `tick` until it accepts again, which it logs too. Connections
 wait in the listen backlog meanwhile and do not count in `zl4_conns_rejected`
 (#117).
+
+**A storm of new TCP connections** waits in the listen backlog too: a worker
+takes in at most four each time round its loop, over all listeners, so that
+established connections are served on time (ADR-0030). Clients the backlog has no
+room for are not counted by zl4 but by the kernel (`nstat -az TcpExtListenOverflows
+TcpExtListenDrops`). The backlog is the listener's `backlog` (8192), cut to
+`net.core.somaxconn` (4096). A long one serves more clients late, a short one
+turns more away early.
 
 ---
 

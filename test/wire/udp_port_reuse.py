@@ -389,12 +389,16 @@ def successor(a, td, row, check, kill, beside=False):
         z = Zl4(a, td, conf)
         require('last uses are kept in' in z.text(), 'the run keeps a table: ' + z.text()[-600:])
     p = Peers()
-    olds = [p.client() for _ in range(40)]
+    # 24 of the 64 ports. A new flow draws at most 16. With 40 resting, all that
+    # one flow drew did in one run of some 465, and it was refused, as designed;
+    # so may be one that comes right after a long search in the next second
+    # (port_search.zig). With 24 it was none of 1.5 million simulated runs.
+    olds = [p.client() for _ in range(24)]
     for k in olds:
         p.ask(k, vip)
     require(all(p.answered(k, 1) for k in olds), 'the first run serves its clients')
     used = {p.port_of(k): p.last_use(p.port_of(k)) for k in olds}
-    require(len(used) == 40, 'on 40 ports')
+    require(len(used) == 24, 'on 24 ports')
     if not kill:
         until(lambda: scrape()['udp_sessions_active'] == 0, 2, 'its flows end')
     rc = z.stop(signal.SIGKILL if kill else signal.SIGTERM)[0]
@@ -403,7 +407,7 @@ def successor(a, td, row, check, kill, beside=False):
     until(lambda: not any(bound(port) for port in used), 2, 'its ports are nobody\'s')
     z = other if beside else Zl4(a, td, conf)
     up = now()
-    # 24 of the 64 ports were never used: the next flows' to have at once.
+    # 40 of the 64 ports were never used: the next flows' to have at once.
     news = [p.client() for _ in range(12)]
     first = None
     for k in news:
@@ -420,7 +424,7 @@ def successor(a, td, row, check, kill, beside=False):
     # Later every port serves again, each after its rest.
     time.sleep(max(0, (dead if kill else max(used.values())) + q + 0.3 - now()))
     more, end = 0, now() + 3 * q
-    while len({s[0] for s in p.seen if s[2] > up} & set(used)) < 20:
+    while len({s[0] for s in p.seen if s[2] > up} & set(used)) < 12:
         require(now() < end, f'the first run\'s ports serve again: {more} more flows asked for')
         k = p.client()
         p.ask(k)

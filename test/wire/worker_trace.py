@@ -33,7 +33,10 @@ Modes (`mode`), read at each entry stop:
 
 `hold('entry')` stops the worker before its next enter runs, `hold('exit')`
 after its next enter has run and before the worker sees the result;
-`release()` lets it go, and the end of its process does. `calls` keeps what the kernel really answered.
+`release()` lets it go, and the end of its process does. `offering=N` waits for
+one that offers N entries or more. `calls` keeps what the kernel really answered.
+`then` is the mode, and the `refuse_next`, that apply once an enter that
+offers entries and waits has run: the end of the lap the worker is in.
 
 aarch64 and x86_64. Only the aarch64 path has been run.
 """
@@ -110,10 +113,11 @@ class WorkerTracer(threading.Thread):
         self.calls = []      # (monotonic, asked, wait, offered, returned) per submitting enter
         self.refused = {'enter': 0, 'connect': 0}
         self.refuse_next = None
+        self.then = None
         self.enters = 0
         self.error = None
         self.held = threading.Event()
-        self._hold = None
+        self._hold, self._offering = None, 0
         self._go = threading.Event()
         self._interrupt = self._detach = False
         self._attached = threading.Event()
@@ -125,12 +129,13 @@ class WorkerTracer(threading.Thread):
             raise RuntimeError(f'cannot trace worker {self.tid}: {self.error}')
         return self
 
-    def hold(self, where, timeout=3):
+    def hold(self, where, timeout=3, offering=0):
         """Hold the worker at its next enter's `entry` or `exit`. A worker
         already held is released to reach it."""
         assert where in ('entry', 'exit')
         was = self.held.is_set()
         self.held.clear()
+        self._offering = offering
         self._hold = where
         if was:
             self._go.set()
@@ -233,8 +238,8 @@ class WorkerTracer(threading.Thread):
         iov = Iovec(ctypes.addressof(nr), 4)
         ptrace(PTRACE_SETREGSET, self.tid, NT_ARM_SYSTEM_CALL, ctypes.addressof(iov))
 
-    def _at_hold(self, where):
-        if self._hold != where:
+    def _at_hold(self, where, asked):
+        if self._hold != where or asked < self._offering:
             return
         self._hold = None
         self._go.clear()
@@ -264,9 +269,9 @@ class WorkerTracer(threading.Thread):
             return ('refused', 'connect', -errno.ENOMEM)
         if nr != NR_ENTER:
             return None
-        self._at_hold('entry')
-        self.enters += 1
         asked, wait, flags = (args[i] & 0xFFFFFFFF for i in (1, 2, 3))
+        self._at_hold('entry', asked)
+        self.enters += 1
         take = asked
         if asked and (self.mode == 'refuse_all' or self.mode == 'refuse_submit' and not wait):
             if self.refuse_next is not None:
@@ -275,6 +280,9 @@ class WorkerTracer(threading.Thread):
                     self.mode, self.refuse_next = 'pass', None
             self._skip()
             return ('refused', 'enter', -errno.EAGAIN)
+        if asked and wait and self.then:
+            (self.mode, self.refuse_next), self.then = self.then, None
+            return ('ran', asked, wait, take)
         if self.mode == 'short' and asked >= 2:
             take = 1
         elif self.mode == 'starve' and asked:
@@ -296,4 +304,4 @@ class WorkerTracer(threading.Thread):
         _, asked, wait, take = pending
         if asked and len(self.calls) < self.KEEP:
             self.calls.append((time.monotonic(), asked, wait, take, rval))
-        self._at_hold('exit')
+        self._at_hold('exit', asked)

@@ -79,3 +79,9 @@ workload is shown to need UDP that waits, or services on one congested device
 need shares of it. The counter's own cost, with several workers and many new
 flows a second, is still to be measured; if it matters, the form of the counter
 is open, its exactness and what it counts are not.
+
+**Corrected 2026-12-26 (#182).** That cost had been measured, on an earlier
+build on 6.18.68: arm64, five runs an arm, 15,000 new flows a second, CPU for a
+flow without a limit and with one that never binds. One worker: 24.3 and 24.9
+us. Two: 23.4 and 24.4. Four: 29.6 and 26.3. No difference beyond the runs' own
+spread, so the counter stays as it is.
