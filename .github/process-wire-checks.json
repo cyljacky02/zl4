@@ -1,14 +1,14 @@
 {
  "made_by": "process_wire.py checks EVIDENCE...; not by hand",
  "made_from": [
-  "ba4c452e9bc99264fd826f31acb25aaf5044a903 7.3 aarch64",
-  "d30465d32c4f04b96bd3261fb22e6e9bcb723e26 7.3 x86_64",
-  "ed788fe210e67f5d59511119ee6a5e56793dc36e 7.3 aarch64"
+  "4dc81b139c3d56fee208e9bb0d3d0e09933157cc 7.3 aarch64",
+  "9e5720e98e54a775fcf5d86751ccf5fca3def468 7.3 aarch64",
+  "b69aa7db5b65feb03fd424861d5ebe8679adfc7f 7.3 x86_64"
  ],
  "suites": {
   "negative_driver_outputs": [
    {
-    "cases": "plan_wire staged_start listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_blocked udp_isolation udp_port_limit",
+    "cases": "plan_wire staged_start listener_withdrawal aux_startup stats_endpoint stop_deadline lifecycle_receipts config_range selector_state udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_blocked udp_isolation udp_port_limit partial_shortage",
     "checks": [
      "also_ok",
      "also_status",
@@ -3687,6 +3687,62 @@
      "the established TCP relay keeps its share",
      "the established UDP flow keeps its share",
      "with ports free nothing is refused",
+     "zl4 stops cleanly"
+    ]
+   }
+  ],
+  "partial_shortage": [
+   {
+    "cases": "slots_udp",
+    "checks": [
+     "a refusal takes nothing",
+     "and then the client it refused is served at once",
+     "every open flow goes on, from its own source port",
+     "no slot is lost",
+     "nothing else is counted",
+     "the full worker refuses its client each time, and counts it",
+     "the other workers take clients until every slot is taken",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "slots_tcp",
+    "checks": [
+     "a refusal takes nothing",
+     "and then the client it refused is served at once",
+     "every open connection goes on",
+     "no slot is lost",
+     "nothing else is counted",
+     "the full worker refuses its client each time, and counts it",
+     "the other workers take clients until every slot is taken",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "outage_inside",
+    "checks": [
+     "a flow of the backend that is gone finds the other, once its port has rested",
+     "a flow whose client was silent through the outage goes on, from its own source port",
+     "both backends serve new clients, all of them",
+     "health sees the backend go, without a port to spare",
+     "health sees the backend return",
+     "its flows go on",
+     "no backend is blamed, and nothing else is counted",
+     "the want of ports is not held against the backend that works",
+     "zl4 stops cleanly"
+    ]
+   },
+   {
+    "cases": "outage_outlasts",
+    "checks": [
+     "a flow whose client was silent through the outage goes on, from its own source port",
+     "both backends serve new clients, all of them",
+     "health sees the backend go, without a port to spare",
+     "health sees the backend return",
+     "its flows go on",
+     "no backend is blamed, and nothing else is counted",
+     "the ports are back: the backend that works serves every new client",
+     "the want of ports is not held against the backend that works",
      "zl4 stops cleanly"
     ]
    }
