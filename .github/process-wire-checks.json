@@ -450,7 +450,7 @@
   ],
   "negative_udp_port_limit": [
    {
-    "cases": "one_more no_flood stranger swallow late alter uncounted linger killed no_route wide_range one_less rested leak other_reason none_too_young fewer valid",
+    "cases": "one_more no_flood stranger swallow late alter uncounted linger killed no_route wide_range one_less rested leak other_reason none_too_young fewer valid net_only_counts net_the_same net_uncounted net_room",
     "checks": [
      "its_checks_red_and_no_others",
      "one_row",
@@ -5672,6 +5672,28 @@
      "refused_while_they_rest",
      "the_limit_is_let_in_once_they_have_rested",
      "too_young_ports_count"
+    ]
+   },
+   {
+    "cases": "net_refused",
+    "checks": [
+     "another_network_gets_in",
+     "exit_0",
+     "io_errors_0",
+     "its_burst_and_its_rate_get_in",
+     "its_open_flow_goes_on",
+     "the_others_are_refused_for_their_network"
+    ]
+   },
+   {
+    "cases": "net_counted",
+    "checks": [
+     "counted_beyond_the_rate",
+     "exit_0",
+     "io_errors_0",
+     "its_open_flow_goes_on",
+     "none_refused_for_its_network",
+     "only_counted_it_starves_another_network"
     ]
    },
    {

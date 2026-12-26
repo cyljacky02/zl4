@@ -21,6 +21,7 @@ const udp = @import("udp.zig");
 const pktinfo = @import("pktinfo.zig");
 const port_search = @import("port_search.zig");
 const reuse = @import("reuse.zig");
+const NetLimit = @import("net_limit.zig").NetLimit;
 const evidence = @import("evidence.zig");
 const evidence_linux = @import("evidence_linux.zig");
 pub const evidence_capacity = @import("build_options").evidence_events;
@@ -165,6 +166,9 @@ pub const Shared = struct {
     /// Each listener's `max_source_ports`, for all workers together; empty
     /// when none has one.
     port_limits: []reuse.PortLimit = &.{},
+    /// Each UDP listener's rate of new flows for one client network, for all
+    /// workers together; null for a listener without, empty without any.
+    net_limits: []const ?*NetLimit = &.{},
     /// The ports the kernel may choose for a UDP flow, read at the start:
     /// where a worker may guess one (`port_search.Neighbour`).
     automatic_ports: sys.AutomaticPorts = .{},

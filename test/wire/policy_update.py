@@ -1342,7 +1342,7 @@ def _each(name, label, values, directions=('down', 'up')):
 # naming any difference) and what the proxy publishes (`counter_deltas`
 # refuses a snapshot with one missing, which is no account, not a zero, or
 # with one more that this set does not name).
-FLOW_REASONS = ('connect', 'descriptors', 'draining', 'memory', 'no_backend', 'reuse_distance', 'sessions', 'socket', 'source',
+FLOW_REASONS = ('connect', 'descriptors', 'draining', 'memory', 'net_limit', 'no_backend', 'reuse_distance', 'sessions', 'socket', 'source',
                 'source_port_limit')
 OUTAGE_SERIES = (('zl4_connect_failed', 'zl4_conns_rejected', 'zl4_io_errors', 'zl4_peer_resets', 'zl4_udp_dropped')
                  + _each('zl4_udp_failed', 'reason', ('interrupted', 'local_resource', 'message_size', 'send_buffer_full', 'short', 'socket'))

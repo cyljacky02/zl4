@@ -231,7 +231,8 @@ ISOLATION_FAULTS = dict(
     both_mixed='alter misdeliver twice forget half_rate', stuck_tcp='cut_stuck', burst='kernel_buffer roomy_control uncounted')
 PORT_LIMIT_FAULTS = dict(
     flood_2w='one_more no_flood stranger swallow late alter uncounted linger killed no_route', flood_unlimited='wide_range',
-    cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young fewer', refused_config='valid')
+    cycles='one_less rested', refused_connect='leak other_reason', earlier_run='none_too_young fewer', refused_config='valid',
+    net_refused='net_only_counts net_the_same net_uncounted', net_counted='net_room')
 # Rows the adapters below make themselves, and those of drivers that have no
 # judging runner to declare theirs.
 CHECKS_ONLY = wv.Shape()
@@ -360,7 +361,7 @@ SUITES = {
     # #167: what keeps services of one process apart without cells.
     'udp_isolation': appended('udp_isolation.sh', [('all', ['@BIN@', ROWS])], rows='replies requests_deep requests_small two_listeners both_mixed stuck_tcp burst',
                               lists='udp_isolation.py', minutes=5),
-    'udp_port_limit': appended('udp_port_limit.sh', [('all', ['@BIN@', ROWS])], rows='flood_1w flood_2w flood_4w flood_unlimited cycles refused_connect earlier_run refused_config',
+    'udp_port_limit': appended('udp_port_limit.sh', [('all', ['@BIN@', ROWS])], rows='flood_1w flood_2w flood_4w flood_unlimited cycles refused_connect earlier_run net_refused net_counted refused_config',
                                lists='udp_port_limit.py', minutes=4),
     'udp_pktinfo_required': Suite('udp_pktinfo_required.py', ' '.join(
         f'{a}/{o}/{c}' for a, opts in (('0.0.0.0', ('IP_PKTINFO',)),

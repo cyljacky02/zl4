@@ -65,6 +65,12 @@ pub const Listener = struct {
     /// UDP only: source ports the listener may use or keep, over all workers
     /// (`reuse.PortLimit`); null for no limit.
     max_source_ports: ?u32 = null,
+    /// UDP only: new flows a second that one client network may open
+    /// (`net_limit.zig`); null for a share of what the ports sustain, 0 for
+    /// no limit and no count.
+    net_new_flows: ?u32 = null,
+    /// Whether a new flow beyond that is refused, or only counted.
+    net_new_flows_refuse: bool = false,
 
     balance: Balance = .p2c,
     proxy_protocol: ProxyProtocol = .none,
@@ -599,6 +605,10 @@ fn parseListenerBlock(
             l.recv_high = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "max_source_ports")) {
             l.max_source_ports = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "net_new_flows")) {
+            l.net_new_flows = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "net_new_flows_refuse")) {
+            l.net_new_flows_refuse = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {
@@ -728,6 +738,15 @@ test "max_source_ports is its listener's, and there is no limit unless it is set
     try std.testing.expectEqual(@as(?u32, 4096), cfg.listeners[0].max_source_ports);
     try std.testing.expectEqual(@as(?u32, null), cfg.listeners[1].max_source_ports);
     try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { max_source_ports 4294967296 server 10.0.0.1:1 }"));
+}
+
+test "net_new_flows counts unless its block says refuse" {
+    var cfg = try parse(std.testing.allocator, "listen udp :53 { server 10.0.0.1:1 }\nlisten udp :54 { net_new_flows 200 net_new_flows_refuse on server 10.0.0.1:1 }\nlisten udp :55 { net_new_flows 0 server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    for (cfg.listeners, [_]?u32{ null, 200, 0 }, [_]bool{ false, true, false }) |*l, n, refuse| {
+        try std.testing.expectEqual(n, l.net_new_flows);
+        try std.testing.expectEqual(refuse, l.net_new_flows_refuse);
+    }
 }
 
 test "scalar parsers" {

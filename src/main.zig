@@ -368,6 +368,7 @@ fn run(gpa: std.mem.Allocator, run_plan: plan.Plan, evidence_dir: ?[]const u8, i
         .groups = shared.groups,
         .slots = &slots,
         .port_limits = shared.port_limits,
+        .net_limits = shared.net_limits,
         .worker_counts = &shared.worker_counts,
     };
     if (wrk.evidence_enabled)
@@ -968,6 +969,7 @@ comptime {
     _ = @import("pktinfo.zig");
     _ = @import("port_search.zig");
     _ = @import("reuse.zig");
+    _ = @import("net_limit.zig");
     _ = @import("sys.zig");
     _ = @import("test_worker.zig");
     _ = @import("kernel.zig");
