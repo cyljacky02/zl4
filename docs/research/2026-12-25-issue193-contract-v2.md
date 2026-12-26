@@ -104,7 +104,7 @@ row must carry, no fewer and no others.
 | --- | --- |
 | 1 no phantom sessions | `udp_source_exhaustion` `udp_admission_pressure` `udp_local_refusals` |
 | 2 health under contention | `control_capacity` `control_ownership` `health_turns` `health_evidence` |
-| 3 admission and overload | `udp_port_limit` `udp_retiring` |
+| 3 admission and overload | `udp_port_limit` `udp_retiring` `partial_shortage` |
 | 4 failed startup is harmless | `plan_wire` `endpoint_claim` `staged_start` `aux_startup` `stats_endpoint` `listener_withdrawal` `udp_pktinfo_required` |
 | 5 cohort-aware updates | `policy_update` `policy_send_refusal` `config_range` `selector_state` |
 | 6 isolation without cells | `udp_isolation` `credit` |
@@ -114,6 +114,12 @@ row must carry, no fewer and no others.
 
 `together` runs all of it in one process and must pass, and so must
 `runner_check`. The unit suites count as in version 1.
+
+Added 2026-12-26, after the verdict on `ff8a4a1d`, which did not have it:
+`partial_shortage`, for two gaps the audit of #167 found. One worker has no slot
+left while others do, and a UDP backend goes and comes back while no source port
+is to be had. Nothing else of this contract changes, and that verdict stands as
+it was given.
 
 ## The comparison
 

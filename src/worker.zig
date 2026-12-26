@@ -3853,13 +3853,13 @@ test "a new UDP flow is refused as source, once, while its own family's port sea
 fn udpSearchRested(fx: *Fixture) !void {
     const w = &fx.w;
     const now = sys.nowNs();
-    w.port_searches[1].asked(now, now + 8 * std.time.ns_per_ms, false);
+    w.port_searches[1].asked(now, now, now + 8 * std.time.ns_per_ms, false);
     const n = datagram(w, 0, try sys.Addr.parse("127.0.0.1:4000"), "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(n), F_MORE | F_BUFFER));
     try std.testing.expectEqual(@as(u64, 1), fx.stats.udp_sessions_opened.get());
     try std.testing.expectEqual(@as(u64, 0), fx.stats.udp_dropped.get());
 
-    w.port_searches[0].asked(now, now + 8 * std.time.ns_per_ms, false);
+    w.port_searches[0].asked(now, now, now + 8 * std.time.ns_per_ms, false);
     const sqes = fx.stats.sqes.get();
     const refused = datagram(w, 1, try sys.Addr.parse("127.0.0.1:4001"), "ping");
     w.dispatch(posted(.{ .op = .udp_recv_listen }, @intCast(refused), F_MORE | F_BUFFER | (1 << linux.IORING_CQE_BUFFER_SHIFT)));

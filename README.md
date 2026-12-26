@@ -795,8 +795,8 @@ once per refused datagram, 400 new flows a second were enough to stop every
 flow the worker had. So after a search that found no port the worker refuses
 new UDP flows of that address family itself for eight times as long as the
 search took (at most 64 ms), then asks again; for a second after that, searches
-that do find a port but take over 20 us are held to a quarter of the worker's
-time in the same way. A
+that do find a port but take over 20 us, two or more in a row, are held to a
+quarter of the worker's time in the same way. A
 port freed by anyone goes to the first flow that comes after the rest. Such a
 refusal is counted like the kernel's own, once, under `source`, or under
 `reuse_distance` while ports of ended flows rest. A new flow can

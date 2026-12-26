@@ -62,7 +62,7 @@ TRIPLE = r' -Dtarget=aarch64-linux\S* -Dcpu=generic\+lse'
 GROUPS = {
     '1 no phantom sessions': 'udp_source_exhaustion udp_admission_pressure udp_local_refusals',
     '2 health under contention': 'control_capacity control_ownership health_turns health_evidence',
-    '3 admission and overload': 'udp_port_limit udp_retiring',
+    '3 admission and overload': 'udp_port_limit udp_retiring partial_shortage',
     '4 failed startup': 'plan_wire endpoint_claim staged_start aux_startup stats_endpoint listener_withdrawal udp_pktinfo_required',
     '5 updates': 'policy_update policy_send_refusal config_range selector_state',
     '6 isolation without cells': 'udp_isolation credit',

@@ -140,6 +140,7 @@ def specs(case_of):
         'udp_port_stranger': rows_runner('udp_port_stranger.sh', 'udp_port_stranger.py',
                                          case_of('udp_port_stranger.py'), okmap(taken=0)),
         'udp_port_reuse': rows_runner('udp_port_reuse.sh', 'udp_port_reuse.py', case_of('udp_port_reuse.py'), okmap(held=1)),
+        'partial_shortage': rows_runner('partial_shortage.sh', 'partial_shortage.py', case_of('partial_shortage.py'), okmap(active=1)),
         'relay_end': rows_runner('relay_end.sh', 'relay_end.py', case_of('relay_end.py'), okmap(sent=1)),
         'udp_retiring': dict(script='udp_retiring.sh', driver='udp_retiring.py', kept='file',
                              argv=lambda b, o: [b, f'{o}/rows.jsonl', 'in_hand'], env={},

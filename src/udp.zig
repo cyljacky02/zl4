@@ -558,7 +558,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
             // not the backend's, so no passive-health penalty. The flow's
             // next datagram asks again, once the search has been rested for.
             error.PortsUnavailable => {
-                searches.asked(charged_from, sys.nowNs(), false);
+                searches.asked(charged_from, search_at, sys.nowNs(), false);
                 return refuseSource(w);
             },
             error.SourceUnavailable => return refuseSource(w),
@@ -577,7 +577,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // The search this took is rested for like the kernel's own.
     claimed = false;
     const port = w.ports.settle(&fd, lid, server.addr, opts) catch |e| {
-        searches.asked(charged_from, sys.nowNs(), true); // the ports were there
+        searches.asked(charged_from, search_at, sys.nowNs(), true); // the ports were there
         return refuse(w, noSocket(e));
     };
     const ended = sys.nowNs();
@@ -586,7 +586,7 @@ fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source
     // and `settle` has asked the kernel.
     const held = guessed and (port == guess or port == 0);
     if (held) neighbour.hit(guess.?) else {
-        searches.asked(charged_from, ended, port != null);
+        searches.asked(charged_from, search_at, ended, port != null);
         const long = ended -| search_at > port_search.FREE_NS;
         if (port) |p| neighbour.found(if (p != 0 or !long) p else (sys.localAddr(fd) catch sys.Addr{}).port, long);
     }
