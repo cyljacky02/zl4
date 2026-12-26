@@ -222,7 +222,7 @@ JUDGED_RUNNERS = '''plan_wire endpoint_claim staged_start listener_withdrawal au
     policy_update policy_send_refusal lifecycle_receipts config_range selector_state runner_check health_evidence health_turns
     control_capacity control_retirement udp_accounting udp_local_refusals udp_source_exhaustion
     udp_admission_pressure udp_early_datagram udp_port_stranger udp_port_reuse relay_end udp_retiring
-    udp_reply_identity udp_blocked udp_isolation udp_port_limit credit'''
+    udp_reply_identity udp_blocked udp_isolation udp_port_limit partial_shortage credit'''
 # The two UDP drivers' own faults, by case. Which checks each turns red, and
 # that it turns no other, is the driver's to say (--faults); that there is
 # such a fault, this table's.
@@ -335,6 +335,7 @@ SUITES = {
     'udp_admission_pressure': runner('udp_admission_pressure.sh', '''held_small held_actual own_actual split_actual
         workers2_actual churn_small churn_actual churn_block_actual tcp_half_actual tcp_held_actual tcp_conns_actual
         control contended''', minutes=15),
+    'partial_shortage': runner('partial_shortage.sh', 'slots_udp slots_tcp outage_inside outage_outlasts', minutes=4),
     'udp_early_datagram': runner('udp_early_datagram.sh', 'stranger connected submitted empty_first many dry bound at_once'),
     'udp_port_stranger': runner('udp_port_stranger.sh', 'bound wildcard six'),
     'udp_port_reuse': runner('udp_port_reuse.sh', 'late silent distance restart killed beside heard-stop heard-cut heard-kill untrusted untrusted_wait limit stop'),

@@ -16,10 +16,13 @@
 //!   also says when to ask again: a port another program or another worker
 //!   frees goes to the first flow that comes after it, `CAP_NS` times that
 //!   (64 ms) at the longest.
-//! - A search that found one, but took over `FREE_NS`, is rested for
-//!   `REST_FOUND` times its length, a quarter of the worker's time at most,
-//!   if the kernel found none within the last `SHORT_NS`. Ports that come
-//!   back one by one would otherwise each cost nearly a whole search.
+//! - A search that found one, but took over `FREE_NS`, as the one before it
+//!   did or that found none, is rested for `REST_FOUND` times its length, a
+//!   quarter of the worker's time at most, if the kernel found none within
+//!   the last `SHORT_NS`. Ports that come back one by one would otherwise
+//!   each cost nearly a whole search. One long search between short ones is
+//!   no want of ports: one in a hundred took 140 us with 24 of 32 ports free
+//!   (a virtual machine, Linux 7.3), and the next client was refused for it.
 //!
 //! Until the kernel itself has found no port, no flow is refused here: the
 //! last free ports are searched for at whatever they cost, as each is had.
@@ -98,21 +101,30 @@ pub const Searches = struct {
     ask_at: u64 = 0,
     /// Until when ports count as short.
     short_until: u64 = 0,
+    /// The last search was long, or found none.
+    long: bool = false,
 
     /// Whether the kernel may be asked for a port now.
     pub fn mayAsk(self: *const Searches, now: u64) bool {
         return self.ask_at <= now;
     }
 
-    /// The kernel was asked from `began` to `ended`, and `found` a port.
-    pub fn asked(self: *Searches, began: u64, ended: u64, found: bool) void {
+    /// The worker was at it from `began` to `ended`, with the kernel's search
+    /// from `search_at` on, and `found` a port. A rest is charged for all of
+    /// it; whether the search was long is its own length's to say. Making the
+    /// socket before it takes longer than most searches do.
+    pub fn asked(self: *Searches, began: u64, search_at: u64, ended: u64, found: bool) void {
         const took: u64 = @min(ended -| began, CAP_NS); // u64: @min's own type is CAP_NS's
         if (!found) {
             self.short_until = ended +| SHORT_NS;
             self.ask_at = ended +| took * REST_REFUSED;
-        } else if (took > FREE_NS and ended < self.short_until) {
-            self.ask_at = @min(ended +| took * REST_FOUND, self.short_until);
+            self.long = true;
+            return;
         }
+        const before = self.long;
+        self.long = ended -| search_at > FREE_NS;
+        if (self.long and before and ended < self.short_until)
+            self.ask_at = @min(ended +| took * REST_FOUND, self.short_until);
     }
 };
 
@@ -217,20 +229,20 @@ test "a refused search rests eight times as long as it took, and no longer" {
     var s: Searches = .{};
     const t = 1000 * ms;
     try std.testing.expect(s.mayAsk(t));
-    s.asked(t, t + 3 * ms, false);
+    s.asked(t, t, t + 3 * ms, false);
     try std.testing.expect(!s.mayAsk(t + 3 * ms));
     try std.testing.expect(!s.mayAsk(t + 27 * ms - 1));
     try std.testing.expect(s.mayAsk(t + 27 * ms));
     // A short one, as in a small range, rests as briefly.
     s = .{};
-    s.asked(t, t + 50 * us, false);
+    s.asked(t, t, t + 50 * us, false);
     try std.testing.expect(!s.mayAsk(t + 449 * us));
     try std.testing.expect(s.mayAsk(t + 450 * us));
 }
 
 test "a worker stopped inside a search rests 64 ms, not eight times the stop" {
     var s: Searches = .{};
-    s.asked(1000 * ms, 9000 * ms, false);
+    s.asked(1000 * ms, 1000 * ms, 9000 * ms, false);
     try std.testing.expect(!s.mayAsk(9063 * ms));
     try std.testing.expect(s.mayAsk(9064 * ms));
 }
@@ -240,23 +252,37 @@ test "until the kernel has found no port no flow is refused, however long the se
     var t: u64 = 1000 * ms;
     for (0..1000) |_| {
         try std.testing.expect(s.mayAsk(t));
-        s.asked(t, t + 3 * ms, true);
+        s.asked(t, t, t + 3 * ms, true);
         t += 3 * ms;
     }
     // And again once it has found some for a while.
-    s.asked(t, t + 3 * ms, false);
+    s.asked(t, t, t + 3 * ms, false);
     t += 3 * ms + std.time.ns_per_s;
     try std.testing.expect(s.mayAsk(t));
-    s.asked(t, t + 3 * ms, true);
+    s.asked(t, t, t + 3 * ms, true);
     try std.testing.expect(s.mayAsk(t + 3 * ms));
 }
 
 test "a rest after a found port ends with the second after the last refusal" {
     var s: Searches = .{};
-    s.asked(1000 * ms, 1001 * ms, false);
-    s.asked(1999 * ms, 2000 * ms, true);
+    s.asked(1000 * ms, 1000 * ms, 1001 * ms, false);
+    s.asked(1999 * ms, 1999 * ms, 2000 * ms, true);
     try std.testing.expect(!s.mayAsk(2001 * ms - 1));
     try std.testing.expect(s.mayAsk(2001 * ms));
+}
+
+test "one long search between short ones refuses nobody, a second in a row does" {
+    var s: Searches = .{};
+    const t = 1000 * ms;
+    s.asked(t, t, t + 100 * us, false);
+    // Ports are back. What came before the search does not make it long.
+    s.asked(t + 10 * ms, t + 10 * ms + 40 * us, t + 10 * ms + 45 * us, true);
+    try std.testing.expect(s.mayAsk(t + 10 * ms + 45 * us));
+    s.asked(t + 20 * ms, t + 20 * ms, t + 20 * ms + 140 * us, true);
+    try std.testing.expect(s.mayAsk(t + 20 * ms + 140 * us));
+    s.asked(t + 21 * ms, t + 21 * ms, t + 21 * ms + 140 * us, true);
+    try std.testing.expect(!s.mayAsk(t + 21 * ms + 560 * us - 1));
+    try std.testing.expect(s.mayAsk(t + 21 * ms + 560 * us));
 }
 
 test "while ports are short, finding one takes at most a quarter of the time, and ports found at once are free" {
@@ -270,7 +296,7 @@ test "while ports are short, finding one takes at most a quarter of the time, an
     while (t < began + 10_000 * ms) {
         if (s.mayAsk(t)) {
             n += 1;
-            s.asked(t, t + ms, n % 50 != 1);
+            s.asked(t, t, t + ms, n % 50 != 1);
             searched += ms;
             t += ms;
         } else t += 100 * us;
@@ -280,7 +306,7 @@ test "while ports are short, finding one takes at most a quarter of the time, an
     t = s.ask_at;
     for (0..1000) |_| {
         try std.testing.expect(s.mayAsk(t));
-        s.asked(t, t + 20 * us, true);
+        s.asked(t, t, t + 20 * us, true);
         t += 20 * us;
     }
 }
