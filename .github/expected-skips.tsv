@@ -99,7 +99,3 @@ test-zc-slots-8-slot-mask	worker.test.setup seam matches std constructor and rec
 test-zc-slots-8-slot-mask	worker.test.setup seam modern and basic queues are mapped usable and equivalent to std
 test-zc-slots-8-slot-mask	worker.test.stale notification completion is classified without dereferencing the freed connection
 test-zc-slots-8-slot-mask	worker.test.stale receive buffer cleanup retains the old generation and signed error result
-# The kernel floor's line predates static NAPI tracking (6.13), the one
-# optional kernel feature above the floor. src/sys.zig probes it, and only All
-# suites runs that file, so test.yml's Required steps need no allowance.
-*	sys.test.NAPI static tracking (6.13): mode switch, add/del semantics, read-back	6.12

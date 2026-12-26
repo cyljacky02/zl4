@@ -28,6 +28,10 @@ pub const ProxyProtocol = enum { none, v1, v2 };
 pub const Server = struct {
     addr: Addr,
     weight: u16 = 1,
+    /// `assign=off`: the server takes no new assignments (#179). Its existing
+    /// flows and its health checks are unaffected. Part of the routing policy
+    /// a live update may change.
+    assign: bool = true,
     /// Address probed by the health checker (defaults to `addr`).
     check_addr: Addr = .{},
     /// Index into the flat global server table.
@@ -42,11 +46,25 @@ pub const Health = struct {
     fall: u8 = 3,
 };
 
+/// A UDP socket's send buffer when `sndbuf` is not set. UDP does not wait for
+/// room (`udp.SEND_FLAGS`), so this is what absorbs a burst that the link takes
+/// up more slowly than it comes. The kernel doubles it, up to twice
+/// `net.core.wmem_max`, and charges a datagram of 1,200 bytes 2,304: room for
+/// 455, where its own default has room for 92. Bursts of 512 at 1 Gbit/s were
+/// then lost no more, where half had been. Under lasting overload a buffer is
+/// only delay, here 45 ms at 100 Mbit/s; twice as much, twice that.
+pub const udp_sndbuf = 512 * 1024;
+
 pub const Listener = struct {
     id: u16 = 0,
+    /// The line of its `listen` directive, for messages; 0 when not parsed.
+    line: u32 = 0,
     proto: Proto = .tcp,
     addr: Addr = .{},
     servers: []Server = &.{},
+    /// UDP only: source ports the listener may use or keep, over all workers
+    /// (`reuse.PortLimit`); null for no limit.
+    max_source_ports: ?u32 = null,
 
     balance: Balance = .p2c,
     proxy_protocol: ProxyProtocol = .none,
@@ -70,13 +88,30 @@ pub const Listener = struct {
     /// 0 disables zero-copy transmit.
     zerocopy_min: u32 = 0,
     rcvbuf: u32 = 0,
-    sndbuf: u32 = 0,
+    /// Null when the block does not say: `sendBuffer`.
+    sndbuf: ?u32 = null,
     /// TCP_NOTSENT_LOWAT: cap unsent bytes queued in the socket, so a bulk
     /// stream cannot build a deep buffer ahead of interactive traffic.
     notsent_lowat: u32 = 0,
     transparent: bool = false,
 
     health: Health = .{},
+
+    /// What SO_SNDBUF is asked on the listener's sockets and its flows'
+    /// upstream sockets; 0 leaves the kernel's default.
+    pub fn sendBuffer(self: *const Listener) u32 {
+        return self.sndbuf orelse if (self.proto == .udp) udp_sndbuf else 0;
+    }
+
+    /// Identity shared by the plan and health reports. Port zero
+    /// requests a separate ephemeral port per bind, so identify that
+    /// directive by its one-based position, not a made-up bound port.
+    pub fn label(self: *const Listener, buf: *[64]u8) []const u8 {
+        const addr = self.addr.str(buf);
+        if (self.addr.port != 0) return addr;
+        const suffix = std.mem.print(buf[addr.len..], "#{d}", .{self.id + 1}) catch unreachable;
+        return buf[0 .. addr.len + suffix.len];
+    }
 
     pub fn totalWeight(self: *const Listener) u32 {
         var t: u32 = 0;
@@ -152,7 +187,26 @@ pub const Config = struct {
     recv_bundle: bool = false,
     /// How long established connections may keep running after SIGTERM.
     drain_timeout_ms: u32 = 10_000,
+    /// `stop_timeout` (#191): the longest the process lives past the first
+    /// stop request, whatever its threads do (stop_deadline.zig).
+    stop_timeout_ms: u64 = defaultStopTimeout(10_000),
+    /// `start_wait` (#191): how long a start waits, holding its claims, for a
+    /// socket still bound to one of its endpoints to leave (claim.zig).
+    start_wait_ms: u32 = 1_000,
+    /// `udp_reuse_after` (#187): how long a UDP source port is silent before
+    /// it carries another flow; null for the default (`reuse.afterMs`).
+    udp_reuse_after_ms: ?u32 = null,
+    /// `udp_reuse_dir`: where the last use of each port is kept for the next
+    /// run, a directory on tmpfs (reuse.zig).
+    udp_reuse_dir: []const u8 = "/dev/shm",
     stats: ?Addr = null,
+    /// `policy_socket <absolute path>` (#179): opt-in. A Unix datagram socket
+    /// through which `zl4 --update` submits a routing-policy update. Empty:
+    /// no update path, as before.
+    policy_socket: []const u8 = "",
+    /// The level the file's `log` directive asks for; null without one.
+    /// Applied by the start only, never by parsing.
+    log_level: ?sys.Level = null,
     listeners: []Listener = &.{},
     /// Flat view of every server across every listener (health checker input).
     servers: []Server = &.{},
@@ -161,6 +215,14 @@ pub const Config = struct {
         self.arena.deinit();
     }
 };
+
+/// `stop_timeout` when the file does not set it: the drain as documented, the
+/// workers' 2 s to settle after it, and 3 s for everything else, so that the
+/// deadline cuts only what is past both. The owner confirmed the value on
+/// 2026-12-22 (#191). Nothing else knows it.
+pub fn defaultStopTimeout(drain_timeout_ms: u32) u64 {
+    return @as(u64, drain_timeout_ms) + 5_000;
+}
 
 // ---------------------------------------------------------------------------
 // scalar parsers
@@ -179,7 +241,15 @@ fn eqAny(txt: []const u8, set: []const []const u8) bool {
     return false;
 }
 
-/// `4096`, `64k`, `2M`, `1g`
+/// A value its field cannot hold is refused with this (#174, #179): the
+/// unit's product past 2^64 - 1, or a number too large for the field.
+/// Unchecked, either is illegal behaviour, whose result no build defines.
+fn outOfRange(txt: []const u8, comptime limit: []const u8) error{BadValue} {
+    sys.err("value '{s}' is out of range" ++ limit, .{txt});
+    return error.BadValue;
+}
+
+/// `4096`, `64k`, `2M`, `1g`; a product past 2^64 - 1 is refused.
 pub fn parseSize(txt: []const u8) ParseError!u64 {
     if (txt.len == 0) return error.BadValue;
     var mul: u64 = 1;
@@ -200,10 +270,11 @@ pub fn parseSize(txt: []const u8) ParseError!u64 {
         else => {},
     }
     const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
-    return n * mul;
+    return std.math.mul(u64, n, mul) catch return outOfRange(txt, ": more than 18446744073709551615");
 }
 
-/// `500ms`, `30s`, `5m`, `1h`, bare number = seconds
+/// `500ms`, `30s`, `5m`, `1h`, bare number = seconds; milliseconds past
+/// 2^64 - 1 are refused.
 pub fn parseDuration(txt: []const u8) ParseError!u64 {
     if (txt.len == 0) return error.BadValue;
     var mul: u64 = 1000;
@@ -227,11 +298,32 @@ pub fn parseDuration(txt: []const u8) ParseError!u64 {
         else => {},
     }
     const n = std.fmt.parseInt(u64, txt[0..end], 10) catch return error.BadValue;
-    return n * mul;
+    return std.math.mul(u64, n, mul) catch return outOfRange(txt, ": more than 18446744073709551615 ms");
 }
 
 fn parseU32(txt: []const u8) ParseError!u32 {
-    return std.math.cast(u32, try parseSize(txt)) orelse error.BadValue;
+    return std.math.cast(u32, try parseSize(txt)) orelse return outOfRange(txt, ": at most 4294967295");
+}
+
+/// A size for a u16 or u8 field.
+fn parseSmall(comptime T: type, txt: []const u8) ParseError!T {
+    const limit = switch (T) {
+        u16 => ": at most 65535",
+        u8 => ": at most 255",
+        else => @compileError("parseSmall: u16 or u8"),
+    };
+    return std.math.cast(T, try parseSize(txt)) orelse return outOfRange(txt, limit);
+}
+
+/// A duration for a field holding milliseconds in a u32: at most 49.7 days.
+fn parseMillis(txt: []const u8) ParseError!u32 {
+    return std.math.cast(u32, try parseDuration(txt)) orelse return outOfRange(txt, ": at most 4294967295 ms");
+}
+
+/// A duration for a field holding whole seconds in a u32; a fraction of a
+/// second is dropped, as before.
+fn parseSeconds(txt: []const u8) ParseError!u32 {
+    return std.math.cast(u32, try parseDuration(txt) / 1000) orelse return outOfRange(txt, ": at most 4294967295 s");
 }
 
 /// `50us`, or a bare number of microseconds: the kernel's own unit for
@@ -284,7 +376,8 @@ const Lexer = struct {
 
 pub const MAX_LISTENERS_HINT = 256;
 const MAX_LISTENERS = MAX_LISTENERS_HINT;
-const MAX_SERVERS = 4096;
+pub const MAX_SERVERS = 4096;
+pub const max_reuse_dir = 1024;
 
 // ---------------------------------------------------------------------------
 // parser
@@ -300,18 +393,20 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
     var servers = try alloc.alloc(Server, MAX_SERVERS);
     var nservers: usize = 0;
     var gid: u16 = 0;
+    var stop_timeout: ?u32 = null;
 
     var lx = Lexer{ .text = text };
 
     while (lx.next()) |tok| {
         if (std.mem.eql(u8, tok, "listen")) {
+            const listen_line = lx.line;
             if (nlisteners == MAX_LISTENERS) return error.TooMany;
             const proto_txt = lx.next() orelse return error.BadSyntax;
             const addr_txt = lx.next() orelse return error.BadSyntax;
             const open = lx.next() orelse return error.BadSyntax;
             if (!std.mem.eql(u8, open, "{")) return error.BadSyntax;
 
-            var l = Listener{ .id = @intCast(nlisteners) };
+            var l = Listener{ .id = @intCast(nlisteners), .line = listen_line };
             l.proto = if (std.mem.eql(u8, proto_txt, "tcp"))
                 .tcp
             else if (std.mem.eql(u8, proto_txt, "udp"))
@@ -357,9 +452,9 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         } else if (std.mem.eql(u8, tok, "buffer_size")) {
             cfg.buffer_size = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "sq_entries")) {
-            cfg.sq_entries = std.math.cast(u16, try parseSize(val)) orelse return error.BadValue;
+            cfg.sq_entries = try parseSmall(u16, val);
         } else if (std.mem.eql(u8, tok, "tick")) {
-            cfg.tick_ms = @intCast(try parseDuration(val));
+            cfg.tick_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "napi_busy_poll")) {
             cfg.napi_busy_poll_us = try parseMicros(val);
         } else if (std.mem.eql(u8, tok, "napi_prefer_busy_poll")) {
@@ -374,11 +469,26 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         } else if (std.mem.eql(u8, tok, "recv_bundle")) {
             cfg.recv_bundle = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "drain_timeout")) {
-            cfg.drain_timeout_ms = @intCast(try parseDuration(val));
+            cfg.drain_timeout_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "stop_timeout")) {
+            stop_timeout = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "start_wait")) {
+            cfg.start_wait_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "udp_reuse_after")) {
+            cfg.udp_reuse_after_ms = try parseMillis(val);
+        } else if (std.mem.eql(u8, tok, "udp_reuse_dir")) {
+            if (val.len > max_reuse_dir or val[0] != '/') return error.BadValue;
+            cfg.udp_reuse_dir = try alloc.dupe(u8, val);
         } else if (std.mem.eql(u8, tok, "stats")) {
             cfg.stats = Addr.parse(val) catch return error.BadAddress;
+        } else if (std.mem.eql(u8, tok, "policy_socket")) {
+            if (val.len == 0 or val.len >= 108 or val[0] != '/') return error.BadValue;
+            cfg.policy_socket = try alloc.dupe(u8, val);
         } else if (std.mem.eql(u8, tok, "log")) {
-            sys.level = if (std.mem.eql(u8, val, "debug"))
+            // Recorded, never applied here: a policy update parses a
+            // candidate on a serving process, whose workers read the level
+            // (#179). The start applies it (main.zig).
+            cfg.log_level = if (std.mem.eql(u8, val, "debug"))
                 .debug
             else if (std.mem.eql(u8, val, "info"))
                 .info
@@ -392,6 +502,7 @@ pub fn parse(gpa: std.mem.Allocator, text: []const u8) ParseError!Config {
         }
     }
 
+    cfg.stop_timeout_ms = stop_timeout orelse defaultStopTimeout(cfg.drain_timeout_ms);
     cfg.listeners = listeners[0..nlisteners];
     cfg.servers = servers[0..nservers];
     try validate(&cfg);
@@ -422,9 +533,10 @@ fn parseListenerBlock(
                     const key = attr[0..eq];
                     const value = attr[eq + 1 ..];
                     if (std.mem.eql(u8, key, "weight")) {
-                        s.weight = std.math.cast(u16, try parseSize(value)) orelse
-                            return error.BadValue;
+                        s.weight = try parseSmall(u16, value);
                         if (s.weight == 0) s.weight = 1;
+                    } else if (std.mem.eql(u8, key, "assign")) {
+                        s.assign = try parseBool(value);
                     } else if (std.mem.eql(u8, key, "check")) {
                         s.check_addr = Addr.parse(value) catch return error.BadAddress;
                     } else {
@@ -472,19 +584,21 @@ fn parseListenerBlock(
         } else if (std.mem.eql(u8, tok, "keepalive")) {
             l.keepalive = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "defer_accept")) {
-            l.defer_accept = @intCast(try parseDuration(val) / 1000);
+            l.defer_accept = try parseSeconds(val);
         } else if (std.mem.eql(u8, tok, "fastopen")) {
             l.fastopen = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "half_close")) {
             l.half_close = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "connect_timeout")) {
-            l.connect_timeout_ms = @intCast(try parseDuration(val));
+            l.connect_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "retries")) {
-            l.retries = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.retries = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "idle_timeout")) {
-            l.idle_timeout_ms = @intCast(try parseDuration(val));
+            l.idle_timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "recv_high")) {
             l.recv_high = try parseU32(val);
+        } else if (std.mem.eql(u8, tok, "max_source_ports")) {
+            l.max_source_ports = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "zerocopy_min")) {
             l.zerocopy_min = try parseU32(val);
         } else if (std.mem.eql(u8, tok, "rcvbuf")) {
@@ -498,14 +612,14 @@ fn parseListenerBlock(
         } else if (std.mem.eql(u8, tok, "health")) {
             l.health.enabled = try parseBool(val);
         } else if (std.mem.eql(u8, tok, "health_interval")) {
-            l.health.interval_ms = @intCast(try parseDuration(val));
+            l.health.interval_ms = try parseMillis(val);
             l.health.enabled = true;
         } else if (std.mem.eql(u8, tok, "health_timeout")) {
-            l.health.timeout_ms = @intCast(try parseDuration(val));
+            l.health.timeout_ms = try parseMillis(val);
         } else if (std.mem.eql(u8, tok, "health_rise")) {
-            l.health.rise = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.health.rise = try parseSmall(u8, val);
         } else if (std.mem.eql(u8, tok, "health_fall")) {
-            l.health.fall = std.math.cast(u8, try parseSize(val)) orelse return error.BadValue;
+            l.health.fall = try parseSmall(u8, val);
         } else {
             sys.err("unknown directive '{s}' in listen block near line {d}", .{ tok, lx.line });
             return error.BadSyntax;
@@ -558,6 +672,13 @@ fn validate(cfg: *Config) ParseError!void {
 // tests
 // ---------------------------------------------------------------------------
 
+test "sndbuf: a UDP listener asks for a buffer that takes up bursts, unless its block says otherwise" {
+    var cfg = try parse(std.testing.allocator, "listen udp :1 { server 127.0.0.1:2 }\nlisten udp :3 { sndbuf 0 server 127.0.0.1:2 }\n" ++
+        "listen udp :4 { sndbuf 64k server 127.0.0.1:2 }\nlisten tcp :5 { server 127.0.0.1:2 }\nlisten tcp :6 { sndbuf 64k server 127.0.0.1:2 }");
+    defer cfg.deinit();
+    for (cfg.listeners, [_]u32{ udp_sndbuf, 0, 65536, 0, 65536 }) |*l, want| try std.testing.expectEqual(want, l.sendBuffer());
+}
+
 test "parse a full config" {
     const text =
         \\workers 4
@@ -601,7 +722,16 @@ test "parse a full config" {
     try std.testing.expectEqual(@as(usize, 3), cfg.servers.len);
 }
 
+test "max_source_ports is its listener's, and there is no limit unless it is set" {
+    var cfg = try parse(std.testing.allocator, "listen udp :53 { max_source_ports 4k server 10.0.0.1:1 }\nlisten udp :54 { server 10.0.0.1:1 }");
+    defer cfg.deinit();
+    try std.testing.expectEqual(@as(?u32, 4096), cfg.listeners[0].max_source_ports);
+    try std.testing.expectEqual(@as(?u32, null), cfg.listeners[1].max_source_ports);
+    try std.testing.expectError(error.BadValue, parse(std.testing.allocator, "listen udp :53 { max_source_ports 4294967296 server 10.0.0.1:1 }"));
+}
+
 test "scalar parsers" {
+    try std.testing.expectEqual(@as(u64, 18446744073709550592), try parseSize("18014398509481983k"));
     try std.testing.expectEqual(@as(u64, 65536), try parseSize("64k"));
     try std.testing.expectEqual(@as(u64, 1500), try parseDuration("1500ms"));
     try std.testing.expectEqual(@as(u64, 90_000), try parseDuration("90s"));
@@ -611,6 +741,73 @@ test "scalar parsers" {
     try std.testing.expectEqual(@as(u32, 50), try parseMicros("50us"));
     try std.testing.expectEqual(@as(u32, 200), try parseMicros("200"));
     try std.testing.expectError(error.BadValue, parseMicros("50ms"));
+}
+
+// A value the field cannot hold is BadValue (#174, #179). Unchecked, the
+// multiplication or narrowing is illegal behaviour: a checked build stops,
+// and what an unchecked build reads is undefined. The largest values that
+// fit are kept exact, and an explicit `weight=0` is still read as 1.
+test "a duration or size out of its field's range is refused, and the largest that fits is kept exact" {
+    const t = std.testing;
+    for ([_][]const u8{
+        // 2^32 ms or more, for a u32 of milliseconds
+        "tick 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294967296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 4294968296ms\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen tcp :1 { connect_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen udp :1 { idle_timeout 4295027296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_interval 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { health_timeout 4294967296ms server 127.0.0.1:2 }",
+        "listen tcp :1 { defer_accept 4294967296s server 127.0.0.1:2 }",
+        // a number times its unit past 2^64 - 1
+        "drain_timeout 18446744073709551615h\nlisten udp :1 { server 127.0.0.1:2 }",
+        "drain_timeout 2305843009213693953s\nlisten udp :1 { server 127.0.0.1:2 }",
+        "max_conns 18014398509481984k\nlisten udp :1 { server 127.0.0.1:2 }",
+        "buffers 17179869184g\nlisten udp :1 { server 127.0.0.1:2 }",
+        "listen udp :1 { server 127.0.0.1:2 weight=18014398509481984k }",
+        "listen udp :1 { recv_high 18014398509481984k server 127.0.0.1:2 }",
+    }) |text| {
+        if (parse(t.allocator, text)) |parsed| {
+            var bad = parsed;
+            bad.deinit();
+            std.debug.print("accepted:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |e| try t.expectEqual(error.BadValue, e);
+    }
+    var top = try parse(t.allocator,
+        \\drain_timeout 4294967295ms
+        \\listen tcp :1 {
+        \\  connect_timeout 4294967295ms
+        \\  idle_timeout 4294967295ms
+        \\  defer_accept 4294967295s
+        \\  server 127.0.0.1:2 weight=65535
+        \\  server 127.0.0.1:3 weight=0
+        \\}
+    );
+    defer top.deinit();
+    try t.expectEqual(@as(u32, 4294967295), top.drain_timeout_ms);
+    const l = top.listeners[0];
+    try t.expectEqual(@as(u32, 4294967295), l.connect_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.idle_timeout_ms);
+    try t.expectEqual(@as(u32, 4294967295), l.defer_accept);
+    try t.expectEqual(@as(u16, 65535), l.servers[0].weight);
+    try t.expectEqual(@as(u16, 1), l.servers[1].weight);
+}
+
+test "stop_timeout follows drain_timeout unless the file sets it, wherever it does" {
+    const t = std.testing;
+    const listen = "listen udp :1 { server 127.0.0.1:2 }\n";
+    for ([_]struct { text: []const u8, stop: u64, wait: u32 }{
+        .{ .text = listen, .stop = defaultStopTimeout(10_000), .wait = 1_000 },
+        .{ .text = "drain_timeout 0\nstart_wait 0\n" ++ listen, .stop = defaultStopTimeout(0), .wait = 0 },
+        .{ .text = "stop_timeout 40s\ndrain_timeout 30s\nstart_wait 250ms\n" ++ listen, .stop = 40_000, .wait = 250 },
+        .{ .text = listen ++ "drain_timeout 4294967295ms\n", .stop = defaultStopTimeout(std.math.maxInt(u32)), .wait = 1_000 },
+    }) |want| {
+        var cfg = try parse(t.allocator, want.text);
+        defer cfg.deinit();
+        try t.expectEqual(want.stop, cfg.stop_timeout_ms);
+        try t.expectEqual(want.wait, cfg.start_wait_ms);
+    }
 }
 
 test "prefer without a poll is refused" {
@@ -655,4 +852,25 @@ test "static tracking without a poll is refused" {
     };
     cfg.deinit();
     return error.TestUnexpectedResult;
+}
+
+// What an earlier build knew is as unknown as any other word: a file that still
+// asks for it is refused, never served without what it asks for.
+test "an unknown directive is refused, in a listen block or outside one, and so is an unterminated block" {
+    const listen = "listen udp :53 { server 10.0.0.1:1 }";
+    for ([_][]const u8{
+        "colour red\n" ++ listen,
+        "listen udp :53 { colour red server 10.0.0.1:1 }",
+        "cell a { max_flows 8 }\n" ++ listen,
+        "listen udp :53 { cell a server 10.0.0.1:1 }",
+        "listen udp :53 { max_buffers 8 server 10.0.0.1:1 }",
+        "listen udp :53 { server 10.0.0.1:1",
+    }) |text| {
+        if (parse(std.testing.allocator, text)) |parsed| {
+            var bad = parsed;
+            bad.deinit();
+            std.debug.print("parsed:\n{s}\n", .{text});
+            return error.TestUnexpectedResult;
+        } else |e| try std.testing.expectEqual(error.BadSyntax, e);
+    }
 }

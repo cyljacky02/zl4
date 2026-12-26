@@ -95,15 +95,18 @@ is in
      runtime's default.
 
 7. **Two existing silent fallbacks stay for now.**
-   - They are the basic-ring retry (`src/worker.zig:460-471`) and the
-     `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:546-563`,
+   - They are the basic-ring retry (`src/worker.zig:588-599`) and the
+     `IORING_SEND_ZC_REPORT_USAGE` downgrade (`src/send_pipeline.zig:555-572`,
      `zl4_zc_unreported`). *(Line references corrected 2026-11-01: #99
      moved both after this ADR was written, with the `sqpoll` removal and
      the unreachable-at-the-floor comments. `src/worker.zig:442-452` had
      drifted to begin on the second line of the retry's new comment, inside
      its `catch`; `src/tcp.zig:1071-1089` had drifted to end on the
      `sys.debug` of `onSend`'s genuine-EINVAL branch. Re-verified at the new
-     lines.)*
+     lines.)* *(Line reference corrected 2026-12-21: `src/worker.zig:460-471`
+     had drifted onto a NAPI-registration comment in `Worker.init`; the
+     retry, from `initRing`'s modern-flags setup through its `catch`, is at
+     `549-560`. Re-verified at the new lines.)*
    - Both are unreachable at the floor, but both are tied to Issue 77
      evidence: ADR-0025's setup-attempt layout, and payoff-contract gate E3
      with the rig scripts that read it.
@@ -214,3 +217,16 @@ the worker threads had started, so every worker logged the same refusal.
   nothing falls back. The basic-ring retry stays, and so does its refusal of
   `recv_bundle` on the fallback ring: that refuses to run the knob on a ring
   the verdict was not for, and checks no capability. #100 removes both.
+
+**Amended 2026-12-26: one platform.** The owner decided on one operating system
+and one kernel line, Debian 13 with Linux 7.3.y, at 7.3.11
+([decisions](../agents/decisions.md)). For now this replaces points 1, 2 and 8
+above:
+
+- The kernel floor and the recommended kernel are both 7.3. It is the kernel
+  that is tested; 6.12 and 6.18 no longer are.
+- A multishot receive's limit (`optlen`, Linux 6.17) is a core kernel feature
+  (ADR-0004), probed at the start like the others. Below 6.17 zl4 refuses to
+  start. A kernel from 6.17 to 7.2 starts with the warning of point 3.
+- What is there only for older kernels may go, each piece in a change of its
+  own; what the Issue 77 process protects (point 7) by that process.

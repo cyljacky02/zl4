@@ -1,0 +1,21 @@
+# The release gate's manifest (#192): .github/release-gate.py reads it.
+# The release target and the kernel lanes are today's policy, restated, not
+# a new one: release.yml ships x86_64-linux for the baseline CPU with every
+# build option at its default, so `zl4 -V` prints the version and the commit
+# alone; test.yml's required kernel is 7.3.11 (ADR-0027).
+# This file cannot narrow a release: the gate fails unless the lanes are
+# exactly the kernels in test.yml's matrix and the cases exactly those in
+# wire_case.py, with the udp and tcp suites and the four planted controls.
+# Rows, tab-separated:
+#   target <arch> [<identity suffix after "zl4 <version> (<commit>)">]
+#   lane <kernel version>
+#   case <suite> <case> <PASS | FAIL <reason the planted control must report>>
+target	x86_64
+lane	7.3.11
+case	udp	exact-recipient	PASS
+case	tcp	bytes-and-eof	PASS
+case	udp	established-under-port-exhaustion	PASS
+case	control	planted-wrong-recipient	FAIL wrong-recipient
+case	control	planted-altered-payload	FAIL altered-payload
+case	control	planted-missing-pressure	FAIL missing-pressure
+case	control	planted-absent-workload	FAIL absent-workload

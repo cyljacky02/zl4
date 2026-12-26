@@ -6,6 +6,9 @@
 //! helpers.
 
 const std = @import("std");
+const pktinfo = @import("pktinfo.zig");
+/// Non-blocking stderr for a run (#178); `emitTo` writes through it.
+pub const Stderr = @import("stderr.zig");
 
 pub const linux = std.os.linux;
 pub const posix = std.posix;
@@ -37,11 +40,24 @@ fn emitTo(fd: fd_t, comptime tag: []const u8, comptime fmt: []const u8, args: an
         buf[n] = '\n';
         n += 1;
     }
+    if (fd == 2 and Stderr.active()) return Stderr.put(buf[0..n]);
     _ = linux.write(fd, &buf, n);
 }
 
 pub fn err(comptime fmt: []const u8, args: anytype) void {
     emitTo(2, "[error] ", fmt, args);
+}
+/// A lifecycle receipt the contract promises (#178): the serving receipt,
+/// a refusal or stop before serving, the stop and a listener withdrawal.
+/// Written at every `log` level, `log err` included; tagged as info.
+pub fn receipt(comptime fmt: []const u8, args: anytype) void {
+    emitTo(2, "[info ] ", fmt, args);
+}
+/// A permitted deviation the contract requires to be named: a partial
+/// start, best-effort tuning refused or adjusted. Written at every `log`
+/// level; tagged as a warning.
+pub fn deviation(comptime fmt: []const u8, args: anytype) void {
+    emitTo(2, "[warn ] ", fmt, args);
 }
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
     if (@backingInt(level) >= @backingInt(Level.warn)) emitTo(2, "[warn ] ", fmt, args);
@@ -105,6 +121,14 @@ pub fn nowMs() u64 {
     var ts: linux.timespec = undefined;
     _ = linux.clock_gettime(.MONOTONIC_COARSE, &ts);
     return @as(u64, @intCast(ts.sec)) * 1000 + @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
+
+/// Monotonic nanoseconds, the precise clock: a vDSO read too, but one that
+/// reads the counter. For timing one call, not for deadlines.
+pub fn nowNs() u64 {
+    var ts: linux.timespec = undefined;
+    _ = linux.clock_gettime(.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * std.time.ns_per_s + @as(u64, @intCast(ts.nsec));
 }
 
 pub fn sleepMs(ms: u64) void {
@@ -223,6 +247,121 @@ pub fn presizeFdTable(want: u64) u64 {
     return hi + 1;
 }
 
+/// How many descriptors this process has open, from /proc/self/fd, not
+/// counting the one used to list them; null when /proc cannot say.
+pub fn openDescriptorCount() ?u64 {
+    const rc = linux.openat(linux.AT.FDCWD, "/proc/self/fd", .{ .ACCMODE = .RDONLY, .DIRECTORY = true, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const dir: fd_t = @intCast(rc);
+    defer closeFd(dir);
+    var total: u64 = 0;
+    var buffer: [4096]u8 align(8) = undefined;
+    while (true) {
+        const n = linux.getdents64(dir, &buffer, buffer.len);
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) return null;
+        if (n == 0) return total;
+        var offset: usize = 0;
+        while (offset < n) {
+            const entry: *align(1) const linux.dirent64 = @ptrCast(&buffer[offset]);
+            const name: [*:0]const u8 = @ptrCast(&buffer[offset + @offsetOf(linux.dirent64, "name")]);
+            offset += entry.reclen;
+            // "." and ".." are not descriptors.
+            const fd = std.fmt.parseInt(u64, std.mem.span(name), 10) catch continue;
+            if (fd == @as(u64, @intCast(dir))) continue;
+            total += 1;
+        }
+    }
+}
+
+/// An inclusive range of ports.
+pub const PortRange = struct {
+    lo: u32,
+    hi: u32,
+
+    pub fn count(r: PortRange) u64 {
+        return if (r.hi < r.lo) 0 else @as(u64, r.hi - r.lo) + 1;
+    }
+};
+
+/// `net.ipv4.ip_local_port_range` in this network namespace: the ports the
+/// kernel picks a source port from for an unbound socket. Null when it
+/// cannot be read. IPv6 sockets draw from the same range.
+pub fn localPortRange() ?PortRange {
+    var buf: [64]u8 = undefined;
+    return parsePortRange(readSetting("/proc/sys/net/ipv4/ip_local_port_range", &buf) orelse return null);
+}
+
+/// The most SO_SNDBUF gives an unprivileged process, before the kernel doubles
+/// it. Null when it cannot be read.
+pub fn sendBufferLimit() ?u32 {
+    var buf: [64]u8 = undefined;
+    const text = readSetting("/proc/sys/net/core/wmem_max", &buf) orelse return null;
+    return std.fmt.parseInt(u32, std.mem.trim(u8, text, " \n"), 10) catch null;
+}
+
+fn readSetting(path: [*:0]const u8, buf: []u8) ?[]const u8 {
+    const rc = linux.openat(linux.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: fd_t = @intCast(rc);
+    defer closeFd(fd);
+    const got = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(got) != .SUCCESS) return null;
+    return buf[0..got];
+}
+
+/// The ports the kernel gives a socket that asks for none, in this network
+/// namespace: its automatic range less the reserved ones. A bind that names a
+/// port heeds neither. Empty unless both were read.
+pub const AutomaticPorts = struct {
+    range: PortRange = .{ .lo = 1, .hi = 0 },
+    /// `net.ipv4.ip_local_reserved_ports`, IPv6's too: a bit for each port.
+    reserved: [1024]u64 = @splat(0),
+
+    pub fn has(self: *const AutomaticPorts, port: u16) bool {
+        return port >= self.range.lo and port <= self.range.hi and
+            self.reserved[port >> 6] >> @truncate(port) & 1 == 0;
+    }
+
+    /// Null when one of the two cannot be read or understood.
+    pub fn read() ?AutomaticPorts {
+        const range = localPortRange() orelse return null;
+        // Read in one go: the kernel gives the list to the first read alone,
+        // cut to what the buffer takes.
+        var buf: [32 * 1024]u8 = undefined;
+        const rc = linux.openat(linux.AT.FDCWD, "/proc/sys/net/ipv4/ip_local_reserved_ports", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const fd: fd_t = @intCast(rc);
+        defer closeFd(fd);
+        const got = linux.read(fd, &buf, buf.len);
+        if (linux.errno(got) != .SUCCESS) return null;
+        return parse(range, buf[0..got]);
+    }
+
+    /// `reserved` as the kernel writes it: `8080,9148-9150` and a newline,
+    /// without which it is cut short.
+    fn parse(range: PortRange, reserved: []const u8) ?AutomaticPorts {
+        var self = AutomaticPorts{ .range = range };
+        if (!std.mem.endsWith(u8, reserved, "\n")) return null;
+        var it = std.mem.tokenizeAny(u8, reserved, ",\n");
+        while (it.next()) |part| {
+            const dash = std.mem.indexOfScalar(u8, part, '-') orelse part.len;
+            const first = std.fmt.parseInt(u16, part[0..dash], 10) catch return null;
+            const last = if (dash == part.len) first else std.fmt.parseInt(u16, part[dash + 1 ..], 10) catch return null;
+            if (last < first) return null;
+            for (first..@as(usize, last) + 1) |p| self.reserved[p >> 6] |= @as(u64, 1) << @truncate(p);
+        }
+        return self;
+    }
+};
+
+fn parsePortRange(text: []const u8) ?PortRange {
+    var it = std.mem.tokenizeAny(u8, text, " \t\n");
+    const lo = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    const hi = std.fmt.parseInt(u32, it.next() orelse return null, 10) catch return null;
+    return .{ .lo = lo, .hi = hi };
+}
+
 pub fn raiseMemlockLimit() void {
     var rl = posix.getrlimit(.MEMLOCK) catch return;
     if (rl.cur < rl.max) {
@@ -298,6 +437,13 @@ pub const Addr = extern struct {
     pub fn isUnspecified(self: Addr) bool {
         const n: usize = if (self.family == AF_INET) 4 else 16;
         return std.mem.allEqual(u8, self.ip[0..n], 0);
+    }
+
+    /// Mapped addresses cover only IPv4, even when the IPv4 part is zero.
+    pub fn mappedV4(self: Addr) ?[4]u8 {
+        const prefix = [12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+        if (self.family != AF_INET6 or !std.mem.eql(u8, self.ip[0..12], &prefix)) return null;
+        return self.ip[12..16].*;
     }
 
     pub fn sockLen(self: Addr) linux.socklen_t {
@@ -396,6 +542,15 @@ pub const Addr = extern struct {
     }
 
     /// Render as `1.2.3.4:80` / `[::1]:80` into caller storage.
+    /// Linux binds a scope only for link-local unicast (fe80::/10) and
+    /// interface- or link-local multicast. Use the same identity for
+    /// collision checks, listener logs and metrics.
+    pub fn scoped(self: Addr) bool {
+        if (self.family != AF_INET6) return false;
+        if (self.ip[0] == 0xfe and self.ip[1] & 0xc0 == 0x80) return true;
+        return self.ip[0] == 0xff and (self.ip[1] & 0x0f == 1 or self.ip[1] & 0x0f == 2);
+    }
+
     pub fn str(self: Addr, buf: *[64]u8) []const u8 {
         var n: usize = 0;
         if (self.family == AF_INET) {
@@ -418,6 +573,8 @@ pub const Addr = extern struct {
                 const grp = (@as(u16, self.ip[i * 2]) << 8) | self.ip[i * 2 + 1];
                 n += (std.mem.print(buf[n..], "{x}", .{grp}) catch return buf[0..n]).len;
             }
+            if (self.scope != 0 and self.scoped())
+                n += (std.mem.print(buf[n..], "%{d}", .{self.scope}) catch unreachable).len;
             buf[n] = ']';
             n += 1;
         } else {
@@ -648,24 +805,77 @@ pub fn setOptSoft(fd: fd_t, levelv: i32, opt: u32, value: i32) void {
     setOpt(fd, levelv, opt, value) catch {};
 }
 
+/// `struct linger` (include/linux/socket.h).
+pub const Linger = extern struct { onoff: i32 = 0, seconds: i32 = 0 };
+
+/// Closed from now on, TCP socket `fd` is reset: its peer reads an error
+/// after what it already has, not an end of stream.
+pub fn resetOnClose(fd: fd_t) void {
+    const now = Linger{ .onoff = 1, .seconds = 0 };
+    check("setsockopt SO_LINGER", linux.setsockopt(fd, SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), @sizeOf(Linger))) catch {};
+}
+
 pub fn bind(fd: fd_t, addr: Addr) Error!void {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
     return check("bind", linux.bind(fd, @ptrCast(&ss), len));
 }
 
+/// Bind `fd` to `port` on every address of its family, as the kernel does
+/// when it chooses the port itself (ADDR_ANY). False when it may not: the port
+/// is taken, mostly. The socket is then as it was, and nothing is logged.
+pub fn bindPort(fd: fd_t, family: u16, port: u16) bool {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = (Addr{ .family = family, .port = port }).toSockaddr(&ss);
+    return linux.errno(linux.bind(fd, @ptrCast(&ss), len)) == .SUCCESS;
+}
+
 pub fn listenFd(fd: fd_t, backlog: u32) Error!void {
     return check("listen", linux.listen(fd, backlog));
 }
 
-/// Non-blocking connect; `false` means the connect is still in flight.
-pub fn connectNow(fd: fd_t, addr: Addr) Error!bool {
+/// Non-blocking connect of a stream socket; `false` means the connect is
+/// still in flight, and its outcome comes later (POLLOUT, SO_ERROR).
+/// Datagram sockets use `connectDatagram`: they have no connect in flight.
+pub fn connectStream(fd: fd_t, addr: Addr) Error!bool {
     var ss: posix.sockaddr.storage = undefined;
     const len = addr.toSockaddr(&ss);
     const rc = linux.connect(fd, @ptrCast(&ss), len);
     return switch (linux.errno(rc)) {
         .SUCCESS => true,
         .INPROGRESS, .AGAIN => false,
+        else => fail("connect", rc),
+    };
+}
+
+pub const DatagramConnectError = error{
+    /// The kernel had no local source for the socket. A local shortage, not
+    /// the peer's failure. No free port in the automatic range: EAGAIN from
+    /// the implicit bind, which looks at no address, so it holds for every
+    /// destination and only after a search of the whole range (port_search.zig).
+    PortsUnavailable,
+    /// No usable source address for this destination (EADDRNOTAVAIL).
+    SourceUnavailable,
+    MemoryUnavailable,
+    DescriptorsUnavailable,
+} || Error;
+
+/// Connect a datagram socket. It completes in the call or not at all: a
+/// datagram socket has no connect in flight, so the EAGAIN that a stream
+/// connect could read as pending is a refusal here. The socket is usable for
+/// `send` and filters its receives to `addr` only when this returns.
+/// Local resource failures are counted by the caller, not logged once per
+/// datagram while the shortage lasts.
+pub fn connectDatagram(fd: fd_t, addr: Addr) DatagramConnectError!void {
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const rc = linux.connect(fd, @ptrCast(&ss), len);
+    return switch (linux.errno(rc)) {
+        .SUCCESS => {},
+        .AGAIN => error.PortsUnavailable,
+        .ADDRNOTAVAIL, .ADDRINUSE => error.SourceUnavailable,
+        .NOMEM, .NOBUFS => error.MemoryUnavailable,
+        .MFILE, .NFILE => error.DescriptorsUnavailable,
         else => fail("connect", rc),
     };
 }
@@ -684,15 +894,38 @@ pub fn localAddr(fd: fd_t) Error!Addr {
     return Addr.fromSockaddr(&ss);
 }
 
-pub fn sockError(fd: fd_t) i32 {
+/// The socket's pending error (SO_ERROR), 0 for none; null if it could not
+/// be read, which says nothing about the peer.
+pub fn sockError(fd: fd_t) ?i32 {
     var v: i32 = 0;
     var len: linux.socklen_t = @sizeOf(i32);
     const bytes: [*]u8 = @ptrCast(&v);
-    _ = linux.getsockopt(fd, SOL_SOCKET, linux.SO.ERROR, bytes, &len);
+    if (linux.errno(linux.getsockopt(fd, SOL_SOCKET, linux.SO.ERROR, bytes, &len)) != .SUCCESS) return null;
+    if (len != @sizeOf(i32)) return null;
     return v;
 }
 
+/// What a receive on TCP socket `fd` would find now. It takes nothing and does
+/// not wait. SO_ERROR would not do: a stream that ended and was then reset is
+/// whole, and a receive says so, while SO_ERROR says EPIPE.
+pub fn peek(fd: fd_t) union(enum) { nothing, bytes, end, failed: linux.E } {
+    var one: [1]u8 = undefined;
+    while (true) {
+        const rc = linux.recvfrom(fd, &one, one.len, linux.MSG.PEEK | linux.MSG.DONTWAIT, null, null);
+        switch (linux.errno(rc)) {
+            .SUCCESS => return if (rc == 0) .end else .bytes,
+            .INTR => {}, // a worker takes stop signals (stop_deadline.zig)
+            .AGAIN => return .nothing,
+            else => |e| return .{ .failed = e },
+        }
+    }
+}
+
 pub const ListenOpts = struct {
+    /// What the socket is for, as the log names it ("listen tcp", "stats
+    /// endpoint"); every refusal and deviation below starts with it and the
+    /// address.
+    name: []const u8 = "listener",
     stream: bool = true,
     backlog: u32 = 4096,
     reuseport: bool = true,
@@ -710,35 +943,206 @@ pub const ListenOpts = struct {
 /// kernel hashes incoming connections (and UDP 4-tuples) across the group, so
 /// there is no shared accept queue, no thundering herd, and UDP flows keep
 /// worker affinity for free.
+///
+/// Two kinds of option (#177; ADR-0027 §5, #166). A required one decides
+/// which traffic the socket takes or whether it can share its port: the reuse
+/// options (SO_REUSEADDR on TCP only), dual-stack on IPv6 (the run plan's
+/// endpoint checks rely on it), `freebind`, `transparent` and wildcard UDP's
+/// packet info (#186). The
+/// kernel refusing one refuses the socket, with a line naming the socket, the
+/// option and the errno. The rest are named best-effort tuning: buffer sizes,
+/// `nodelay`, `defer_accept`, `fastopen` and `notsent_lowat`. A refused one is
+/// a deviation the log names once, and the socket serves without it.
 pub fn makeListener(addr: Addr, opts: ListenOpts) Error!fd_t {
+    const reach = pktinfo.Reach.of(if (opts.stream) .tcp else .udp, addr);
     const base: u32 = if (opts.stream) linux.SOCK.STREAM else linux.SOCK.DGRAM;
     const stype: u32 = base | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC;
-    const fd = try socket(addr.family, stype, 0);
+    const at = Opening{ .name = opts.name, .addr = addr };
+    const rc = linux.socket(addr.family, stype, 0);
+    if (linux.errno(rc) != .SUCCESS) return at.refused("socket", linux.errno(rc), "");
+    const fd: fd_t = @intCast(rc);
     errdefer closeFd(fd);
 
-    try setOpt(fd, SOL_SOCKET, SO_REUSEADDR, 1);
-    if (opts.reuseport) try setOpt(fd, SOL_SOCKET, SO_REUSEPORT, 1);
-    if (addr.family == Addr.AF_INET6) setOptSoft(fd, IPPROTO_IPV6, IPV6_V6ONLY, 0);
-    if (opts.freebind) setOptSoft(fd, IPPROTO_IP, IP_FREEBIND, 1);
-    if (opts.transparent) setOptSoft(fd, IPPROTO_IP, IP_TRANSPARENT, 1);
-    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
-    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
+    // TCP alone, so that a start does not wait out connections in TIME_WAIT;
+    // no other socket can bind a port that is listened on. On a UDP port it
+    // would let any local user bind beside us with the same option, and the
+    // kernel then gives the newcomer every datagram. SO_REUSEPORT is what the
+    // workers' sockets share a port by, and only with their own user.
+    if (opts.stream) try at.require(fd, SOL_SOCKET, SO_REUSEADDR, "SO_REUSEADDR", "");
+    if (opts.reuseport) try at.require(fd, SOL_SOCKET, SO_REUSEPORT, "SO_REUSEPORT", ": each worker's socket joins one group on this port");
+    if (addr.family == Addr.AF_INET6) {
+        var v6only: i32 = 0;
+        const r6 = linux.setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, @ptrCast(&v6only), @sizeOf(i32));
+        if (linux.errno(r6) != .SUCCESS) return at.refused("setsockopt IPV6_V6ONLY=0", linux.errno(r6), ": an IPv6 listener takes IPv4 as well, and the run plan's endpoint checks rely on it");
+    }
+    if (opts.freebind) try at.require(fd, IPPROTO_IP, IP_FREEBIND, "IP_FREEBIND", "");
+    if (opts.transparent) try at.require(fd, IPPROTO_IP, IP_TRANSPARENT, "IP_TRANSPARENT", ": `transparent on` needs CAP_NET_ADMIN or CAP_NET_RAW in the socket's network namespace");
+    if (opts.rcvbuf > 0) at.tune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, "rcvbuf", "SO_RCVBUF");
+    if (opts.sndbuf > 0) at.tune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, "sndbuf", "SO_SNDBUF");
 
     if (opts.stream) {
         // TCP_NODELAY and the keepalive settings are inherited by accepted
         // sockets, which saves two setsockopt calls per connection.
-        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
-        if (opts.defer_accept > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, @intCast(opts.defer_accept));
-        if (opts.fastopen > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_FASTOPEN, @intCast(opts.fastopen));
-        if (opts.notsent_lowat > 0)
-            setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+        if (opts.nodelay) at.tune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, "nodelay", "TCP_NODELAY");
+        if (opts.defer_accept > 0) at.tune(fd, IPPROTO_TCP, TCP_DEFER_ACCEPT, opts.defer_accept, "defer_accept", "TCP_DEFER_ACCEPT");
+        if (opts.fastopen > 0) at.tune(fd, IPPROTO_TCP, TCP_FASTOPEN, opts.fastopen, "fastopen", "TCP_FASTOPEN");
+        if (opts.notsent_lowat > 0) at.tune(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, opts.notsent_lowat, "notsent_lowat", "TCP_NOTSENT_LOWAT");
     }
 
-    try bind(fd, addr);
-    if (opts.stream) try listenFd(fd, opts.backlog);
+    // Required before bind: no queued datagram may lack its destination.
+    reach.ask(fd) catch |e| {
+        var b: [64]u8 = undefined;
+        err("{s} {s}: packet info was refused (above): wildcard UDP needs it to reply from the address a datagram reached; not opened", .{ opts.name, addr.str(&b) });
+        return e;
+    };
+    var ss: posix.sockaddr.storage = undefined;
+    const len = addr.toSockaddr(&ss);
+    const bound = linux.bind(fd, @ptrCast(&ss), len);
+    if (linux.errno(bound) != .SUCCESS) return at.refused("bind", linux.errno(bound), "");
+    if (opts.stream) {
+        const listening = linux.listen(fd, opts.backlog);
+        if (linux.errno(listening) != .SUCCESS) return at.refused("listen", linux.errno(listening), "");
+    }
     return fd;
+}
+
+/// The socket `makeListener` is opening, for its messages.
+const Opening = struct {
+    name: []const u8,
+    addr: Addr,
+
+    fn refused(self: Opening, comptime what: []const u8, e: E, comptime why: []const u8) Error {
+        var b: [64]u8 = undefined;
+        err("{s} {s}: " ++ what ++ " refused with {s} (errno {d})" ++ why ++ "; not opened", .{
+            self.name, self.addr.str(&b), errnoName(e), @backingInt(e),
+        });
+        return error.Sys;
+    }
+
+    fn require(self: Opening, fd: fd_t, lvl: i32, opt: u32, comptime opt_name: []const u8, comptime why: []const u8) Error!void {
+        var v: i32 = 1;
+        const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+        if (linux.errno(rc) != .SUCCESS) return self.refused("setsockopt " ++ opt_name, linux.errno(rc), why);
+    }
+
+    fn tune(self: Opening, fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: []const u8, comptime opt_name: []const u8) void {
+        // setsockopt takes an int: a larger request is asked as the
+        // largest int, and said so, never silently (#178).
+        var v: i32 = tuningInt(value);
+        const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+        const e = linux.errno(rc);
+        var b: [64]u8 = undefined;
+        if (e == .SUCCESS) {
+            if (value > std.math.maxInt(i32))
+                deviation("{s} {s}: `" ++ knob ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked; the kernel may limit it further (best-effort tuning)", .{
+                    self.name, self.addr.str(&b), value, v,
+                });
+            return;
+        }
+        if (value > std.math.maxInt(i32))
+            deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked, and it was refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+                self.name, self.addr.str(&b), value, v, errnoName(e), @backingInt(e),
+            })
+        else
+            deviation("{s} {s}: `" ++ knob ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); serving without it (best-effort tuning)", .{
+                self.name, self.addr.str(&b), value, errnoName(e), @backingInt(e),
+            });
+    }
+};
+
+/// An errno's name, or words saying it has none.
+pub fn errnoName(e: E) []const u8 {
+    return std.enums.tagName(E, e) orelse "an unnamed errno";
+}
+
+/// A tuning value as setsockopt's int: a larger request is the largest int,
+/// never a wrapped one.
+fn tuningInt(value: u32) i32 {
+    return @intCast(@min(value, std.math.maxInt(i32)));
+}
+
+/// The best-effort options upstream sockets take from their listener (#178),
+/// one per kernel option: `nodelay on` asks TCP_NODELAY, `keepalive on` asks
+/// SO_KEEPALIVE and the three keepalive timers. `port_range` is no setting:
+/// every TCP upstream socket asks it (`searchEveryPort`).
+const UpstreamKnob = enum { sndbuf, rcvbuf, notsent_lowat, nodelay, keepalive, keepidle, keepintvl, keepcnt, port_range };
+
+/// Whether this run has named an upstream knob's adjustment or refusal.
+const UpstreamSaid = struct {
+    adjusted: std.atomic.Value(bool) = .init(false),
+    refused: std.atomic.Value(bool) = .init(false),
+};
+var upstream_said: [std.enums.values(UpstreamKnob).len]UpstreamSaid = @splat(.{});
+
+/// True the first time in the run only. Once set, a flag is only read: flow
+/// after flow refused does not write the shared cache line again.
+fn firstTime(flag: *std.atomic.Value(bool)) bool {
+    return !flag.load(.monotonic) and !flag.swap(true, .monotonic);
+}
+
+/// One best-effort option on an upstream socket. The value is asked as a
+/// listener's is (`Opening.tune`). Upstream sockets are made per flow, so an
+/// adjustment or a refusal is a deviation named the first time it happens in
+/// the run, at every log level, not once per flow (#178).
+fn upstreamTune(fd: fd_t, lvl: i32, opt: u32, value: u32, comptime knob: UpstreamKnob, comptime opt_name: []const u8) void {
+    var v: i32 = tuningInt(value);
+    const rc = linux.setsockopt(fd, lvl, opt, @ptrCast(&v), @sizeOf(i32));
+    const e = linux.errno(rc);
+    const said = &upstream_said[@backingInt(knob)];
+    if (e != .SUCCESS) {
+        if (firstTime(&said.refused)) switch (knob) {
+            .sndbuf, .rcvbuf, .notsent_lowat => if (value > std.math.maxInt(i32))
+                deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " takes an int, so {d} was asked, and it was refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                    value, v, errnoName(e), @backingInt(e),
+                })
+            else
+                deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                    value, errnoName(e), @backingInt(e),
+                }),
+            .nodelay, .keepalive => deviation("upstream sockets: `" ++ @tagName(knob) ++ " on` not applied: setsockopt " ++ opt_name ++ " refused with {s} (errno {d}); flows go on without it (best-effort tuning; named once per run)", .{
+                errnoName(e), @backingInt(e),
+            }),
+            // About this timer alone: SO_KEEPALIVE has its own line if refused.
+            // The value asked, which is the configured one unless it was
+            // more than an int holds.
+            .keepidle, .keepintvl, .keepcnt => deviation("upstream sockets: `keepalive on` timer not applied: setsockopt " ++ opt_name ++ " {d} refused with {s} (errno {d}); flows go on without this timer setting (best-effort tuning; named once per run)", .{
+                v, errnoName(e), @backingInt(e),
+            }),
+            .port_range => comptime unreachable, // searchEveryPort
+        };
+        return;
+    }
+    if (value > std.math.maxInt(i32) and firstTime(&said.adjusted))
+        deviation("upstream sockets: `" ++ @tagName(knob) ++ " {d}` adjusted: setsockopt " ++ opt_name ++ " takes an int, so {d} is asked; the kernel may limit it further (best-effort tuning; named once per run)", .{
+            value, v,
+        });
+}
+
+/// IP_LOCAL_PORT_RANGE, uapi/linux/in.h (Linux 6.3): the low port in the low
+/// half, the high port in the high half. An IPv6 socket takes it too, at
+/// IPPROTO_IP.
+const IP_LOCAL_PORT_RANGE: u32 = 51;
+const EVERY_PORT: u32 = 65535 << 16 | 1;
+
+/// Have a TCP socket's connect look for its source port among all of them at
+/// once. By default the kernel tries every port of one parity before the
+/// first of the other, so once more than half the range has a connection to
+/// one backend, each further connect to it first walks the full half: 0.3 to
+/// 0.6 ms at 14,500 connections on a range of 28,232, against 5 us, inside
+/// the worker's own io_uring_enter, and every flow the worker has waits.
+/// A socket with a range of its own is searched port by port from a random
+/// start instead, whatever that range is. The kernel ignores an end outside
+/// the namespace's `ip_local_port_range`, so 1 to 65535 leaves that range in
+/// force, as it is at each connect. Best-effort: a refusal is named once and
+/// costs time only. What is lost is the parity itself, which the kernel keeps
+/// free for programs that bind port 0.
+fn searchEveryPort(fd: fd_t) void {
+    var v = EVERY_PORT;
+    const e = linux.errno(linux.setsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&v), @sizeOf(u32)));
+    if (e != .SUCCESS and firstTime(&upstream_said[@backingInt(UpstreamKnob.port_range)].refused))
+        deviation("upstream sockets: the search of every source port at once not applied: setsockopt IP_LOCAL_PORT_RANGE refused with {s} (errno {d}); a connect takes longer once half the port range is in use towards its backend (best-effort tuning; named once per run)", .{
+            errnoName(e), @backingInt(e),
+        });
 }
 
 pub const UpstreamOpts = struct {
@@ -758,18 +1162,42 @@ pub fn makeUpstreamSocket(family: u16, stream: bool, opts: UpstreamOpts) Error!f
     const fd = try socket(family, stype, 0);
     errdefer closeFd(fd);
     if (stream) {
-        if (opts.nodelay) setOptSoft(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1);
+        searchEveryPort(fd);
+        if (opts.nodelay) upstreamTune(fd, IPPROTO_TCP, linux.TCP.NODELAY, 1, .nodelay, "TCP_NODELAY");
         if (opts.keepalive) {
-            setOptSoft(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1);
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPIDLE, @intCast(opts.keepidle));
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPINTVL, @intCast(opts.keepintvl));
-            setOptSoft(fd, IPPROTO_TCP, TCP_KEEPCNT, @intCast(opts.keepcnt));
+            upstreamTune(fd, SOL_SOCKET, linux.SO.KEEPALIVE, 1, .keepalive, "SO_KEEPALIVE");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPIDLE, opts.keepidle, .keepidle, "TCP_KEEPIDLE");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPINTVL, opts.keepintvl, .keepintvl, "TCP_KEEPINTVL");
+            upstreamTune(fd, IPPROTO_TCP, TCP_KEEPCNT, opts.keepcnt, .keepcnt, "TCP_KEEPCNT");
         }
     }
-    if (opts.sndbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.SNDBUF, @intCast(opts.sndbuf));
-    if (opts.rcvbuf > 0) setOptSoft(fd, SOL_SOCKET, linux.SO.RCVBUF, @intCast(opts.rcvbuf));
+    if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");
+    if (opts.rcvbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, .rcvbuf, "SO_RCVBUF");
     if (stream and opts.notsent_lowat > 0)
-        setOptSoft(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, @intCast(opts.notsent_lowat));
+        upstreamTune(fd, IPPROTO_TCP, TCP_NOTSENT_LOWAT, opts.notsent_lowat, .notsent_lowat, "TCP_NOTSENT_LOWAT");
+    return fd;
+}
+
+pub const FlowSocketError = error{
+    /// No descriptor: the process's limit (EMFILE) or the system's (ENFILE).
+    DescriptorsUnavailable,
+    /// No kernel memory for the socket (ENOBUFS, ENOMEM).
+    MemoryUnavailable,
+} || Error;
+
+/// A UDP flow's upstream socket. The local shortages are returned, not
+/// logged: the caller counts them, and they can recur once per datagram for
+/// as long as the shortage lasts (#188). Any other failure is logged.
+pub fn makeDatagramUpstream(family: u16, opts: UpstreamOpts) FlowSocketError!fd_t {
+    const rc = linux.socket(family, linux.SOCK.DGRAM | linux.SOCK.NONBLOCK | linux.SOCK.CLOEXEC, 0);
+    const fd: fd_t = switch (linux.errno(rc)) {
+        .SUCCESS => @intCast(rc),
+        .MFILE, .NFILE => return error.DescriptorsUnavailable,
+        .NOBUFS, .NOMEM => return error.MemoryUnavailable,
+        else => return fail("socket", rc),
+    };
+    if (opts.sndbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.SNDBUF, opts.sndbuf, .sndbuf, "SO_SNDBUF");
+    if (opts.rcvbuf > 0) upstreamTune(fd, SOL_SOCKET, linux.SO.RCVBUF, opts.rcvbuf, .rcvbuf, "SO_RCVBUF");
     return fd;
 }
 
@@ -793,6 +1221,17 @@ pub fn eventFdPost(fd: fd_t) void {
 /// bit 13 is `IORING_FEAT_REG_REG_RING`, this is bit 14
 /// (include/uapi/linux/io_uring.h, v6.10).
 pub const IORING_FEAT_RECVSEND_BUNDLE: u32 = 1 << 14;
+
+/// Whether a receive on `fd` would find something now: bytes or a datagram,
+/// an end of stream, or a reset. Does not wait.
+pub fn readable(fd: fd_t) bool {
+    var pfd = [_]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN, .revents = 0 }};
+    while (true) switch (linux.errno(linux.poll(&pfd, pfd.len, 0))) {
+        .SUCCESS => return pfd[0].revents & linux.POLL.IN != 0,
+        .INTR => {}, // a worker takes stop signals (stop_deadline.zig)
+        else => return false,
+    };
+}
 
 // ---------------------------------------------------------------------------
 // io_uring NAPI busy polling
@@ -884,6 +1323,75 @@ pub fn incomingNapiId(fd: fd_t) ?u32 {
     const rc = linux.getsockopt(fd, SOL_SOCKET, linux.SO.INCOMING_NAPI_ID, @ptrCast(&id), &len);
     if (linux.errno(rc) != .SUCCESS or id == 0) return null;
     return id;
+}
+
+test "a TCP upstream socket has its source port searched among all of them, a UDP one as the kernel likes" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    for ([_]u16{ Addr.AF_INET, Addr.AF_INET6 }) |family| for ([_]bool{ true, false }) |stream| {
+        const fd = try makeUpstreamSocket(family, stream, .{});
+        defer closeFd(fd);
+        var range: u32 = undefined;
+        var len: linux.socklen_t = @sizeOf(u32);
+        try std.testing.expectEqual(E.SUCCESS, linux.errno(linux.getsockopt(fd, IPPROTO_IP, IP_LOCAL_PORT_RANGE, @ptrCast(&range), &len)));
+        try std.testing.expectEqual(@as(u32, if (stream) 0xffff0001 else 0), range);
+    };
+}
+
+// poll(2) can end with EINTR although it was not to wait, and SA_RESTART does
+// not change that.
+test "whether a socket is readable is answered right while signals keep arriving" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const Storm = struct {
+        var taken: std.atomic.Value(u32) = .init(0);
+        fn handler(_: linux.SIG) callconv(.c) void {
+            _ = taken.fetchAdd(1, .monotonic);
+        }
+        fn run(tid: linux.pid_t, done: *std.atomic.Value(bool)) void {
+            while (!done.load(.acquire)) _ = linux.tgkill(linux.getpid(), tid, .USR1);
+        }
+    };
+    var before: linux.Sigaction = undefined;
+    const during = linux.Sigaction{ .handler = .{ .handler = Storm.handler }, .mask = linux.sigemptyset(), .flags = linux.SA.RESTART };
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.sigaction(.USR1, &during, &before)));
+    defer _ = linux.sigaction(.USR1, &before, null);
+    var pair: [2]fd_t = undefined;
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &pair)));
+    defer for (pair) |fd| closeFd(fd);
+    try std.testing.expectEqual(@as(usize, 1), linux.write(pair[0], "x", 1));
+    var done: std.atomic.Value(bool) = .init(false);
+    const storm = try std.Thread.spawn(.{}, Storm.run, .{ linux.gettid(), &done });
+    defer storm.join();
+    defer done.store(true, .release);
+    const end = nowMs() + 5_000;
+    while (Storm.taken.load(.monotonic) < 1_000 and nowMs() < end) {
+        try std.testing.expect(!readable(pair[0]));
+        try std.testing.expect(readable(pair[1]));
+    }
+    try std.testing.expect(Storm.taken.load(.monotonic) >= 1_000);
+}
+
+test "the reserved ports are read as the kernel lists them, and a list cut short is none" {
+    const range = PortRange{ .lo = 100, .hi = 65535 };
+    const none = AutomaticPorts.parse(range, "\n").?;
+    try std.testing.expect(!none.has(99) and none.has(100) and none.has(65535));
+    const some = AutomaticPorts.parse(range, "99,127-129,65535\n").?;
+    for ([_]u16{ 100, 126, 130, 65534 }) |p| try std.testing.expect(some.has(p));
+    for ([_]u16{ 0, 99, 127, 128, 129, 65535 }) |p| try std.testing.expect(!some.has(p));
+    for ([_][]const u8{ "", "127-1", "127,", "9-7\n", "a\n", "65536\n" }) |text|
+        try std.testing.expectEqual(@as(?AutomaticPorts, null), AutomaticPorts.parse(range, text));
+    try std.testing.expect(!(AutomaticPorts{}).has(1) and !(AutomaticPorts{}).has(0));
+}
+
+test "no socket can bind a UDP listener's port by asking for SO_REUSEADDR" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    const listener = try makeListener(try Addr.parse("127.0.0.1:0"), .{ .stream = false });
+    defer closeFd(listener);
+    const other = try socket(Addr.AF_INET, linux.SOCK.DGRAM | linux.SOCK.CLOEXEC, 0);
+    defer closeFd(other);
+    try setOpt(other, SOL_SOCKET, SO_REUSEADDR, 1);
+    var ss: posix.sockaddr.storage = undefined;
+    const len = (try localAddr(listener)).toSockaddr(&ss);
+    try std.testing.expectEqual(E.ADDRINUSE, linux.errno(linux.bind(other, @ptrCast(&ss), len)));
 }
 
 test "an address is read from kernel form at any offset, aligned or not" {

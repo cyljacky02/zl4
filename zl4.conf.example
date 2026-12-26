@@ -29,12 +29,14 @@ affinity       on            # pin each worker to its CPU (NUMA-local memory)
 # -28.8%, and the README's "Tuning" section says what to check instead.
 # reuseport_steer cpu
 
-max_conns      262144        # global cap, divided evenly across workers
+max_conns      262144        # TCP connections, and as many UDP flows; divided
+                             # over the workers, each at least 16, rounded up
 buffers        8192          # relay buffers per worker (power of two, <= 32768)
 buffer_size    32k           # bytes per relay buffer; also the longest UDP
-                             # datagram relayed (less 44 bytes from clients):
-                             # a longer one is dropped whole and counted in
-                             # zl4_udp_oversized. 65k has room for any.
+                             # reply; requests reserve 44 bytes on bound
+                             # listeners, 72 on 0.0.0.0 and 112 on IPv6
+                             # wildcards. A longer one is dropped whole,
+                             # counted in zl4_udp_oversized. 65k fits any.
 sq_entries     4096          # io_uring submission queue depth per worker
 # io_uring NAPI busy polling (IORING_REGISTER_NAPI, Linux 6.9+): a worker with
 # nothing to complete polls its sockets' NIC queues for this long before it
@@ -51,13 +53,34 @@ sq_entries     4096          # io_uring submission queue depth per worker
 # polled set. Fails at startup on older kernels rather than falling back.
 # Measured equal to dynamic on tail and CPU (2026-09-03, issue #47); the
 # recommended mode when the kernel allows it.
-# The default stays dynamic: static needs 6.13, above the 6.12 floor.
+# The default stays dynamic.
 # napi_busy_poll         50us
 # napi_prefer_busy_poll  off
 # napi_tracking          dynamic
 tick           250ms         # timer granularity
 drain_timeout  10s           # how long established connections survive SIGTERM
+# The longest the process lives past the first stop request, whatever its
+# threads do: main cuts a stop that has not settled 250 ms before it (exit
+# status 3), the kernel kills the process at it (signal 9). Unset, it is
+# drain_timeout + 5s; at least drain_timeout + 500ms. Keep the service
+# manager's own stop limit above it.
+# stop_timeout   15s
+# How long a start waits for a previous run's sockets, which the kernel can
+# release some milliseconds after that run has exited. Never for a run that is
+# alive. At most 10s; 0 refuses at once.
+start_wait     1s
+# How long a UDP source port must be silent, in both directions, before it
+# carries another flow: a backend's late reply would reach that flow's client.
+# Unset, the longest idle_timeout of a UDP listener, at least 5s (60s if none
+# has one). 1s to 24h. New UDP flows a second are at most the automatic ports
+# divided by the longer of this and idle_timeout. The last uses are kept for
+# the next run in udp_reuse_dir, which must be on tmpfs.
+# udp_reuse_after  60s
+# udp_reuse_dir    /dev/shm
 stats          127.0.0.1:9600
+# Opt-in live routing-policy updates (server weight and assign only):
+#   zl4 -c zl4.conf --update /run/zl4/policy.sock
+# policy_socket  /run/zl4/policy.sock
 log            info          # err | warn | info | debug
 
 # ---------------------------------------------------------------------------
@@ -72,7 +95,9 @@ listen tcp 0.0.0.0:8080 {
     connect_timeout  2s
     retries          2         # try another backend this many times
     idle_timeout     10m
-    half_close       on        # relay FIN in one direction independently
+    half_close       on        # relay FIN in one direction independently; off
+                               # ends the relay at the first FIN, and resets
+                               # it if the other direction still has bytes
     recv_high        512k      # per-direction backlog before we stop reading
     zerocopy_min     0         # >0 enables SENDMSG_ZC for writes this large
 
@@ -88,6 +113,7 @@ listen tcp 0.0.0.0:8080 {
     health_fall      3
 
     server 10.0.0.1:80 weight=3
+    # assign=off: no new assignments; existing flows and checks go on
     server 10.0.0.2:80
     server 10.0.0.3:80 check=10.0.0.3:8080
 }
@@ -96,14 +122,20 @@ listen tcp 0.0.0.0:8080 {
 # UDP service
 # ---------------------------------------------------------------------------
 
-# Bound to the wildcard, replies leave from the address the route to the
-# client selects. On a host with more than one address (a secondary address, a
-# VIP) give each address its own block instead: see "UDP" in the README.
+# Wildcard UDP requires packet info to answer eligible unicast from the
+# address reached. Each VIP uses its own session. See "UDP" in the README
+# for routing requirements, group traffic and VIP withdrawal.
 listen udp 0.0.0.0:5300 {
     balance       hash        # source-IP affinity via a consistent-hash table
     # proxy_protocol is refused here: zl4 does not yet send the header in
     # every datagram, as the specification requires for UDP.
     idle_timeout  60s         # session lifetime after the last packet
+    # The most source ports this service may use or keep, in total over all
+    # workers: for flows being opened, open or ending, and ports that still
+    # rest (udp_reuse_after). At the limit new clients are refused and the
+    # others served, so a flood here leaves the other services theirs. No limit
+    # unless set. See "UDP" in the README.
+    # max_source_ports 8000
     server 10.0.0.9:53
     server 10.0.0.10:53
 }

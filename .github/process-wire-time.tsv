@@ -1,0 +1,262 @@
+# What a busy host alone can turn red (#193, "The host's load"). In a set that
+# is void for the host's load, a red check listed here is printed and no more.
+# Every other red check, one that nobody has thought of included, is a failure
+# although the set is void: a busy host may slow zl4, it may not make it wrong.
+# In a set that counts this list has no say.
+#
+# suite TAB why TAB what. No check is listed by a pattern, only by its own
+# name as process-wire-checks.json has it, and `process_wire.py plan` fails
+# for a line that names none, or a reason that its suite's drivers do not give.
+#   time     a deadline, a cadence, a share or a rate, and nothing else that is
+#            not also a check of its own in the same row, which is not listed:
+#            what it asks beside the time (qualify_test.py, MORE_THAN_TIME)
+#   setup    the case did not get what it needs from the machine or from its
+#            driver: a pressure, a planted fault, a moment. What zl4 owes
+#            meanwhile has checks of its own
+#   gave up  the reason a driver gives for a row without an account; a * is a
+#            number or what was read. A timeout is one too, in any suite
+plan_wire	time	deadline_window
+plan_wire	setup	precondition_silent
+staged_start	setup	signalled_while_staged
+aux_startup	time	stop_within_4_5s
+aux_startup	time	stop_within_1_5s
+aux_startup	time	median_within_bound
+aux_startup	time	probes_each_6_to_14
+aux_startup	time	retry_probes_each_6_to_14
+aux_startup	setup	traffic_was_offered
+aux_startup	setup	clone1_traffic_was_offered
+aux_startup	setup	clone2_traffic_was_offered
+aux_startup	setup	clone3_traffic_was_offered
+aux_startup	setup	injected_at_calibrated_ordinal
+aux_startup	setup	signalled_while_staged
+aux_startup	setup	supervisor_alive_throughout
+aux_startup	setup	supervisor_faulted_during
+aux_startup	setup	supervisor_passed_after
+aux_startup	setup	supervisor_passed_before
+stats_endpoint	time	control_stop_within_1s
+stats_endpoint	time	stop_within_1s
+stats_endpoint	time	refused_within_bound
+stats_endpoint	setup	silent_client_accepted
+stats_endpoint	setup	silent_client_accepted_at_stop
+stats_endpoint	setup	early_client_connected
+stats_endpoint	setup	traffic_was_offered
+stats_endpoint	setup	supervisor_joined_alive_throughout
+stop_deadline	time	settled before main would have cut it
+stop_deadline	time	both peers see the relay end at drain_timeout, not before
+stop_deadline	time	ended at its deadline
+stop_deadline	time	the median restart answers within 100 ms of its launch
+stop_deadline	time	after start_wait and not much later
+stop_deadline	time	at once
+stop_deadline	time	it ends at once
+stop_deadline	setup	a probe was unanswered when the stop came
+stop_deadline	setup	health probes reached the responsive peer before the stop
+stop_deadline	setup	submissions were refused
+stop_deadline	setup	completions were delayed
+stop_deadline	setup	a relay holds buffers when the stop comes
+stop_deadline	setup	the path was blocked to the end
+stop_deadline	setup	the worker is stopped with a relay, sessions and 24 replies in hand
+lifecycle_receipts	setup	pipe_full_before
+lifecycle_receipts	setup	pipe_full
+lifecycle_receipts	setup	stalled
+lifecycle_receipts	setup	holds_witnessed
+policy_update	time	health_delay.old_check_settled_after_publication
+policy_update	time	late_check.settled_after_rollback
+policy_update	time	client_bounded.queue_full_exit_2_promptly
+policy_update	time	identical_traffic.no_gap
+policy_update	time	rejected_traffic.no_gap
+policy_update	setup	identical_traffic.exchanges_inside_every_update
+policy_update	setup	rejected_traffic.exchanges_inside_every_update
+policy_update	setup	held.borrow_witnessed
+policy_update	setup	held.worker_stayed_stopped
+together	time	admission.recovered_in_time
+together	time	health.outage_seen_in_time
+together	time	health.recovery_seen_in_time
+together	time	isolation.backlog_gone_in_time
+together	time	shutdown.exit_in_time
+together	time	isolation.protected_on_time
+together	time	shutdown.listeners_withdrawn
+together	time	shutdown.successor_serves_at_once
+together	setup	isolation.overloaded_meanwhile
+together	setup	isolation.overloaded_through_every_update
+together	setup	updates.traffic_inside_every_update
+policy_send_refusal	setup	refusal.rule_in_place
+policy_send_refusal	setup	refusal.rule_removed
+health_evidence	time	stale: A (still issued) is never stale in the same scrapes
+health_evidence	time	stale: C (not issued) is stale past 600 ms and not before, by the age and by C's last receipt
+health_evidence	time	stale: the log says A went stale once, just past the bound
+health_evidence	time	stale: the log says B went stale once, just past the bound
+health_evidence	time	stale: A (not issued) is stale past 600 ms and not before
+health_evidence	time	stale: B (not issued) is stale past 600 ms and not before
+health_evidence	setup	unissuable: every source port towards B and C stayed held through the window
+health_evidence	setup	descriptors: still exhausted at the end of the window
+health_evidence	setup	sendres: the supervisor refused the checker's connects
+health_evidence	setup	denied: the supervisor refused the checker's connects with EPERM, then EACCES
+health_evidence	setup	precondition: B is silent (an unanswered SYN)
+health_evidence	setup	precondition: C is silent (an unanswered SYN)
+health_evidence	setup	precondition: every source port towards B and C held by the harness, A still reachable
+health_evidence	setup	precondition: every descriptor of the proxy in use
+health_turns	time	metrics: the busy listener reports its longest turn wait, within the bound
+health_turns	time	metrics: the quiet listener waited at most one tick for a turn
+health_turns	time	quiet listener: probed on its 200 ms cadence while the busy one waits on 700 ms timeouts
+health_turns	time	release: a settled probe is closed at once (peer-observed hold <= 100 ms)
+health_turns	time	sweeps: no responsive busy backend waits more than interval + bound (2600 ms) for a probe
+health_turns	time	turns: every responsive backend past position 256 probed at least twice
+health_turns	time	turns: every responsive busy backend probed within the declared bound (1450 ms)
+health_turns	time	turns: every silent busy backend probed within the declared bound (1450 ms) and on every sweep (its own dropped SYNs)
+health_turns	time	turns: the 257th backend probed (peer witness), first probe ms after start
+health_turns	time	rotation: every responsive backend probed during scarcity (peer witness), whatever its position
+health_turns	time	rotation: no responsive backend waits more than 1.2 s for a probe
+health_turns	time	rotation: no silent backend waits more than 1.2 s for a probe (its own dropped SYNs)
+health_turns	time	stop acknowledged inside the last poll, before the timeout
+health_turns	time	stop: the sweep is interrupted, zl4 exits within 1 s of SIGTERM
+health_turns	time	stop: the quiet listener kept its cadence before the stop (>= 3 probes in 1 s)
+health_turns	setup	late handshake from that same probe before resume
+health_turns	setup	precondition: all 320 silent backends drop the SYN
+health_turns	setup	precondition: all 3 silent backends drop the SYN
+health_turns	setup	precondition: one descriptor free for probes (sampled table never above persistent + 1)
+health_turns	setup	precondition: all 20 silent backends drop the SYN
+health_turns	setup	precondition: the busy listener's silent probes are in flight (SYNs dropped) and R was probed
+health_turns	setup	precondition: all 1 silent backends drop the SYN
+health_turns	setup	precondition: probe still SYN_SENT after 400 ms
+health_turns	setup	precondition: probe SYN_SENT while paused
+health_turns	setup	precondition: proxy still paused past the deadline
+health_turns	setup	precondition: that same probe's handshake completed in time
+health_turns	setup	precondition: greeting sent after the deadline, proxy still paused
+control_capacity	time	saturated: each peer accepted at least 6 checks in 2 s (peer witness)
+control_capacity	time	saturated: no peer waited more than two intervals for a check (peer witness)
+control_capacity	time	outage: A kept its checks during it (peer witness)
+control_capacity	time	outage: B DOWN within fall x round + timeout, and two ticks
+control_capacity	time	recovery: B UP after 2 answered checks under the pressure (peer witness)
+control_capacity	time	partial: both peers received checks through the one slot (peer witness)
+control_capacity	time	stop: within 2 s
+control_capacity	setup	saturated: the pressure held through the window
+control_capacity	setup	recovery: pressure still held
+control_capacity	setup	precondition: B is silent (an unanswered SYN)
+control_capacity	setup	precondition: zl4 descriptor table full, a new data flow refused, every free automatic TCP port held
+control_capacity	setup	precondition: every automatic TCP port held before the start
+control_ownership	time	62101 has its turn within 800 ms
+control_ownership	time	62102 has its turn within 800 ms
+control_ownership	time	62103 has its turn within 800 ms
+control_ownership	time	62104 has its turn within 800 ms
+control_ownership	time	62101 has its turn within 1150 ms
+control_ownership	time	62102 has its turn within 1150 ms
+control_ownership	time	62103 has its turn within 1150 ms
+control_ownership	time	62104 has its turn within 1150 ms
+control_ownership	time	62106 has its turn within 160 ms
+control_ownership	time	queued scrape answered within 1 s of release
+control_retirement	time	failstop.within_bound
+control_retirement	gave up	setup overran the phase by * s
+control_retirement	gave up	no submission refused during the stop
+control_retirement	gave up	no enter refused during the stop
+control_retirement	gave up	no enter delayed during the stop
+control_retirement	gave up	the kernel's answers during the stop are not *
+udp_admission_pressure	time	a new flow costs the worker no long search where the ports left are neighbours
+udp_admission_pressure	time	the established UDP flow keeps its share
+udp_admission_pressure	time	the established TCP relay keeps its share
+udp_admission_pressure	time	no established flow is left behind
+udp_admission_pressure	time	admission goes on while ports return
+udp_admission_pressure	time	the first new flow opens within the bound once ports return
+udp_admission_pressure	time	the returned ports are used, and used again
+udp_admission_pressure	time	connections reach the backend again once ports return
+udp_admission_pressure	time	its drain ends within the bound, offers or not
+udp_admission_pressure	setup	the pressure is real: flows were refused
+udp_early_datagram	setup	the buffers were all held: a receive found none
+udp_port_reuse	time	and at once, not after drain_timeout
+udp_port_reuse	time	the ports carry most of what they can
+udp_port_reuse	time	the successor serves new clients at once
+udp_port_reuse	time	the other run serves new clients at once
+udp_port_reuse	time	and no later than the rule asks
+udp_port_reuse	gave up	all of that within the distance
+udp_port_reuse	gave up	the run ended before the port had rested without the late datagram
+relay_end	gave up	everything was sent in time: *
+relay_end	gave up	zl4 holds bytes*
+relay_end	gave up	zl4 has it all unread*
+relay_end	gave up	zl4 has read all the sender sent*
+relay_end	gave up	the bytes were sent before the drain deadline
+udp_local_refusals	time	active checks kept reaching both backends
+udp_blocked	time	stop_waits_for_nothing
+udp_isolation	time	quiet_udp_on_time.quiet
+udp_isolation	time	quiet_udp_on_time.overload
+udp_isolation	time	quiet_udp_on_time.blocked
+udp_isolation	time	quiet_udp_on_time.relief
+udp_isolation	time	quiet_udp_on_time.after
+udp_isolation	time	quiet_tcp_on_time.quiet
+udp_isolation	time	quiet_tcp_on_time.overload
+udp_isolation	time	quiet_tcp_on_time.blocked
+udp_isolation	time	quiet_tcp_on_time.relief
+udp_isolation	time	quiet_tcp_on_time.after
+udp_isolation	time	every_exchange_on_time
+udp_isolation	time	buffers_back_while_blocked
+udp_isolation	time	down_goodput
+udp_isolation	time	up_goodput
+udp_isolation	setup	tiny_buffer_loses
+udp_isolation	gave up	congested*
+udp_isolation	gave up	*_offered*
+udp_isolation	gave up	path_lost_nothing*
+udp_isolation	gave up	* said nothing in * s
+udp_isolation	gave up	every busy flow opens
+udp_port_limit	time	established_flows_on_time
+udp_port_limit	time	other_udp_listener_on_time
+udp_port_limit	time	tcp_listener_on_time
+udp_port_limit	setup	without_the_limit_the_other_is_starved
+udp_port_limit	gave up	flooded*
+udp_port_limit	gave up	asked_while_the_ports_rested
+udp_port_limit	gave up	asked_while_they_were_too_young
+udp_port_limit	gave up	the established flows open
+udp_port_limit	gave up	* said nothing in 5 s
+udp_accounting	setup	delayed completion precondition
+udp_accounting	setup	did not overflow socket
+udp_reply_identity	setup	precondition pressure bound.pressure pressure-engaged
+udp_reply_identity	setup	precondition pressure defaults.pressure pressure-engaged
+udp_reply_identity	setup	precondition pressure small.pressure pressure-engaged
+udp_reply_identity	setup	precondition pressure vip.pressure pressure-engaged
+credit	time	B_complete_before_relief
+credit	time	short0_complete_before_relief
+credit	time	short1_complete_before_relief
+credit	time	short2_complete_before_relief
+credit	time	short3_complete_before_relief
+credit	time	short4_complete_before_relief
+credit	time	short5_complete_before_relief
+credit	time	short6_complete_before_relief
+credit	time	short7_complete_before_relief
+credit	time	short10_complete_before_relief
+credit	time	short11_complete_before_relief
+credit	time	short12_complete_before_relief
+credit	time	short13_complete_before_relief
+credit	time	short14_complete_before_relief
+credit	time	short15_complete_before_relief
+credit	time	short16_complete_before_relief
+credit	time	short17_complete_before_relief
+credit	time	short18_complete_before_relief
+credit	time	short19_complete_before_relief
+credit	time	short20_complete_before_relief
+credit	time	short21_complete_before_relief
+credit	time	short22_complete_before_relief
+credit	time	short23_complete_before_relief
+credit	time	short24_complete_before_relief
+credit	time	short25_complete_before_relief
+credit	time	short26_complete_before_relief
+credit	time	short27_complete_before_relief
+credit	time	short28_complete_before_relief
+credit	time	short29_complete_before_relief
+credit	time	short30_complete_before_relief
+credit	time	short31_complete_before_relief
+credit	time	short8_complete_before_relief
+credit	time	short9_complete_before_relief
+credit	time	recovered_within_1s
+credit	time	strand.B0_served_within_bound
+credit	time	strand.B1_served_within_bound
+credit	time	strand.B2_served_within_bound
+credit	time	strand.connections_served_within_bound
+credit	time	outlast.idle_tcp_ends_on_time
+credit	time	outlast.idle_udp_ends_on_time
+credit	time	outlast.waiters_idle_out_on_time_afterwards
+credit	time	stuck.ends_on_time
+credit	gave up	held * overshot target *
+credit	gave up	pressure precondition: *
+credit	gave up	the head expired before the others had parked
+credit	gave up	the ring refused nothing: *
+credit	gave up	H's pressure changed: held *, not *
+credit	gave up	the pressure took * s: the sessions were idle before anything waited
+credit	gave up	the client wrote only * bytes
+credit	gave up	pressure changed during the window: held *

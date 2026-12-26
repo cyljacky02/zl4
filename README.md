@@ -18,12 +18,12 @@ cp zl4.conf.example zl4.conf     # then edit to taste
 ./zig-out/bin/zl4 -c zl4.conf
 ```
 
-Requires Zig 0.17 and Linux 6.12 or newer, with 6.18.60 or newer recommended
-(see *Kernel requirements*). No libc, no external packages.
+Requires Zig 0.17 and Linux 7.3; it is made for and tested on Debian 13 with
+7.3.11 (see *Kernel requirements*). No libc, no external packages.
 
 ```
   -c, --config <path>   configuration file (default: ./zl4.conf)
-  -t, --test            parse the configuration and exit
+  -t, --test            check the configuration's run plan and exit; binds nothing
   -w, --workers <n>     override the worker count
   -v, --verbose         debug logging (overrides the file's `log` directive)
   -V, --version
@@ -41,6 +41,62 @@ string. The commit comes from `git describe`, which makes each
 `zig build` re-run `build.zig` instead of reusing its cached configuration;
 `-Dcommit=<id>` names the commit instead and skips both, and outside a git
 checkout the binary says `unknown commit`.
+
+`-t` and a start compile the same run plan (`src/plan.zig`), so whatever one
+refuses, the other refuses with the same lines and exit status 2, before
+anything is bound. The plan refuses two endpoints of the same transport and
+port whose addresses overlap, because the kernel, not the file, would then
+decide which block's servers get the traffic: the same address twice, `0.0.0.0`
+with any IPv4 address, `[::]` with anything (zl4 listens dual-stack), and an
+IPv4-mapped IPv6 address with the IPv4 address it maps. A `%scope` separates
+two IPv6 endpoints only on a link-local address (`fe80::/10`) or `ff01::`/`ff02::`
+multicast; Linux ignores it on any other address, so `[::1%1]` and `[::1%2]`
+are the same endpoint. The `stats` endpoint
+counts as a TCP endpoint. Different addresses, different ports and TCP beside
+UDP on one port are fine, and port 0 never collides. It also refuses
+`reuseport_steer cpu` that cannot hold whatever the kernel says: with
+`affinity off`, with more workers than CPUs, or with no TCP listener.
+
+A plan is intent. `-t` binds no socket and checks no kernel feature, permission
+or capacity, so `configuration OK` does not mean the ports are free or the
+kernel is new enough. A start checks the kernel (*Kernel requirements*), binds,
+and reports what it got (`N/M workers running`, N of the M configured workers
+serving); a port another program holds
+fails there, with exit status 1.
+
+Before its first bind, a start claims every transport and port it will bind
+(`src/claim.zig`), all of them or none. Without that, a second zl4 run on a
+serving run's port would join its `SO_REUSEPORT` groups, as any socket of the
+same user may, and take part of its traffic the moment it bound. A claim is an
+abstract Unix socket named `zl4/endpoint/<tcp|udp>/<port>`, so it lives in the
+network namespace like the port and is freed when the run exits, crash
+included. One run owns a port across every address: a second run naming
+`0.0.0.0`, `[::]`, a mapped, `%scope` or merely different address of that port
+is refused too, with exit status 1, a line naming its endpoint, the port and
+the owner's pid, and nothing bound. Another port, or TCP beside UDP on one
+port, is another claim. A freed claim does not prove the old sockets have
+left the kernel, so a start also checks that a plain bind of each endpoint is
+not refused with `ADDRINUSE` (with `transparent`, where the listener has it). The kernel can release a run's sockets some
+milliseconds after the run has exited, because an io_uring is torn down
+asynchronously. A start that finds one still bound therefore holds its claims
+and asks again until `start_wait` is spent (1 s by default, at most 10 s, 0 for
+no wait), then refuses with exit status 1 (`EndpointStillBound`). It says once
+that it waited, for what and how long. It waits for sockets alone: a claim held
+by a run that is alive (`EndpointClaimed`), a policy socket path that exists
+and every other obstacle refuse the start at once. To replace a run, stop it,
+see it exit, and start the new one; there is no overlapping handover.
+
+The default comes from the lag as measured (ADR-0008): at most 12.4 ms with one
+accept pending and 44 ms with 8,000 relays open, growing with the operations in
+flight. What the wait costs is that a port held by a program that takes no
+claim is reported `start_wait` later. The wait cannot tell the two apart.
+
+The claim coordinates zl4 runs and nothing else. It does not stop another
+program binding the port: one of the same user can still join zl4's group
+after zl4 has bound, and any program can occupy a claim's name. It means
+nothing across hosts or network namespaces. Where the port must be exclusive,
+the deployment has to enforce it: a dedicated network namespace, a separate
+user, or a firewall.
 
 Tagged releases are x86_64-linux archives on the repository's GitHub releases;
 [`docs/releases/`](docs/releases/) has each version's notes and how a release
@@ -62,6 +118,96 @@ The portable evidence roots (recorder, request evidence, payload, manifest, anal
 are not in that step. `zig build test-evidence` builds and runs them on any host, and
 adding `--watch` repeats that on each save.
 
+### What listeners share
+
+Every worker serves every listener. The listeners therefore share each worker's
+connection and session slots, relay buffers and submission queue, the process's
+descriptors and the network namespace's automatic source ports. But for the
+socket that health checks hold, zl4 reserves none of it for anyone; `-t` and a
+start say so on a `contention:` line. A new flow that finds no slot, descriptor or source port is
+refused and counted, and established flows carry on.
+
+What keeps one service from stopping another:
+
+- **UDP never waits for room.** A datagram that does not fit the send buffer of
+  the socket it leaves on is dropped whole, in either direction, and counted in
+  `zl4_udp_failed{direction,reason="send_buffer_full"}`. So a slow or congested
+  path does not collect relay buffers that the other listeners need.
+- **`max_source_ports N`** on a `listen udp` block keeps a flood of new clients
+  at that service from taking every source port. There is no limit unless you
+  set one (see [UDP](#udp)).
+- **`recv_high`** bounds what each direction of a TCP relay holds (see
+  [Flow control](#flow-control)).
+- **Health checks hold a socket in reserve**, so that they go on when descriptors
+  or source ports have run out (see
+  [When descriptors or source ports run out](#when-descriptors-or-source-ports-run-out-171)).
+
+What is not isolated:
+
+- **A worker's connection and session slots.** Clients of one listener can fill
+  a worker's table for all of them. Each UDP session has a source port, so
+  `max_source_ports` below a worker's slots (`max_conns` over the workers, at
+  least 16) also leaves the other UDP listeners some; nothing does that for TCP.
+- **Relay buffers in general.** Stalled TCP relays hold up to `recv_high` in
+  each direction, and a burst can take what is left until the next turns of the
+  loop. Size `buffers` for the relays you expect to stall.
+- **Clients of one UDP listener.** They share its socket, and with it one send
+  buffer: replies to one client behind a slow path can cost the others theirs.
+  Give clients that must not affect each other listeners of their own.
+- **CPU time.** Listeners of one worker share its thread.
+
+Where that is not enough, run separate processes.
+
+The UDP send buffer is what absorbs a burst; what a burst brings beyond the
+free room is dropped. `sndbuf` sets it for a listener's own sockets and its
+flows' upstream sockets. A UDP listener that does not set it asks for 512 KiB,
+which the kernel doubles: room for about 455 datagrams of 1,200 bytes, where
+the kernel's own default has room for 92. `sndbuf 0` leaves that default.
+
+- **`net.core.wmem_max` must be 524288 or more.** It limits what a process may
+  ask. On 7.3 it is 4 MiB unless the host sets less, so there is nothing to do.
+  The start says so when it cuts the request short. zl4 changes no host setting.
+- **A buffer is time at the link's rate.** It takes up a burst, and under
+  lasting overload it is delay and nothing else: the same bytes arrive. At
+  100 Mbit/s 512 KiB is 45 ms, at 1 Gbit/s 5 ms. For a slow or shaped egress
+  set less, for bursts of more than about 500 datagrams more. A very small
+  `sndbuf` drops nearly every burst.
+- Its memory is used only while datagrams wait in the device's queue, whose own
+  limit bounds what all sockets together can have there.
+
+### Resource receipts
+
+A listener is named in the log and in the metrics as it is bound. The label
+retains the numeric `%scope` where Linux binds an IPv6
+address to an interface. Port zero asks for a fresh port per bind; `:0#2`
+identifies the second `listen` directive, not a port assigned by the kernel.
+In the metrics it is prefixed with `tcp/` or `udp/`.
+
+The resources are reported on three lines, kept separate:
+
+- `resources requested:` is what the file asks for. `max_conns` is a limit,
+  not an entitlement.
+- `resources estimated:` is what that means per worker: `max_conns` split
+  evenly, at least 16 slots per worker for each transport served. The
+  kernel's hash picks each flow's worker, so one worker can refuse a flow
+  while another has room. `descriptors_needed` counts full relay slots alone.
+  `stats_listener` and `probe_targets` describe configured auxiliary demand,
+  not open sockets or a reservation.
+- `resources acquired:` comes from a start only; `-t` says `none`. It reports
+  the staged workers, the slots and buffers they set up, `RLIMIT_NOFILE`,
+  the descriptors open and free, and the namespace's automatic port range.
+  The snapshot follows listener setup, the configured stats bind attempt
+  and acquisition of the check slots. It precedes ordinary probes and
+  worker activation. It is not a readiness signal.
+  If `/proc/self/fd` cannot be read, both counts are `unknown` and
+  `descriptor_ceiling=limit_only`: only `RLIMIT_NOFILE` constrains the
+  descriptor part of the calculation. The figures `tcp_relays_at_most`
+  (two descriptors each) and `udp_sessions_at_most` (one descriptor and one
+  source port each) are separate ceilings, not simultaneously available
+  capacity. A warning follows when one is below the number of slots.
+  Only the check slots hold ports in advance. Other programs can take every
+  other source port.
+
 ---
 
 ## Architecture
@@ -69,13 +215,33 @@ adding `--watch` repeats that on each save.
 ### Shared-nothing workers
 
 The worker lifecycle owner is `Workers` in `src/workers.zig`:
-`Workers.start` returns after readiness and configured steering. Each worker
+`Workers.stage` returns after readiness and configured steering with every
+initialized worker staged: its ring and its listening sockets exist, and it
+arms nothing, so nothing it is sent is relayed. Main then starts the
+auxiliary threads and makes the run's one activation decision (#178, see
+"Activation" below), from which the workers serve and the log's single
+serving receipt says `N/M workers running`, N serving of M configured. The
+stats endpoint says the same without the log: `zl4_workers_configured` (M,
+as `zl4_workers` always has), `zl4_workers_started` (threads the start
+created) and `zl4_workers_serving` (workers that initialized and were let
+serve; one leaves it when its listeners are withdrawn at the stop). A
+worker whose thread started but whose `init` failed counts as started, not
+serving. Each worker
 releases its ring, its memory and its listening sockets on its own thread
-only after a drained event-loop return or an `init` failure. A worker whose
-`init` fails closes its listening sockets before it reports the failure, so
-a partial start serves from running workers only. On error, `start` stops and
-joins everything it started; a rejection after readiness, such as an unmet
-steering precondition, drains usable workers as a shutdown does. Shutdown
+only after a drained event-loop return, an `init` failure, or an abandoned
+stage. A worker whose `init` fails closes its listening sockets before it
+reports the failure, so a partial start serves from staged workers only.
+A plan that relies on fixed capacity needs every configured worker: an
+evidence build or `reuseport_steer cpu` refuses a partial start with status 1,
+naming the reason (#178). Any other plan serves with fewer workers than
+configured, as long as one serves, and `activate` warns `partial start`
+with both counts. On error, `stage` abandons and joins
+everything it started; a rejection after readiness, such as an unmet steering
+precondition, releases the staged workers before any of them served, and
+the kernel resets a connection that waited on one of their sockets (#176).
+The kernel still completes TCP handshakes and queues datagrams on a staged
+socket: staging keeps a refused start from relaying, not from being
+reachable. Shutdown
 calls `stopAndJoin`, which returns once every worker has stopped, then main
 joins its auxiliary threads, then `finish` closes the owner's eventfds and
 releases the owner's arrays and handle. The fatal-ring exception is bounded
@@ -95,14 +261,57 @@ One thread per CPU, pinned, each owning:
 * its own connection table, UDP session table and timer wheel,
 * its own copy of the load-balancer's healthy-backend view.
 
-Nothing on the data path is shared. The only cross-core writes in the whole
-system are two atomics per backend (`active`, `consec_fail`) touched once when
-a connection opens and once when it closes, plus a version counter that
-workers poll to notice health changes.
+Flows stay worker-private: no connection or UDP session is shared and the
+data path takes no lock. What threads do share is a set of atomics, each
+listed here and in ADR-0002 with its exceptions:
 
-The one process-wide structure the data path touches is the kernel's fd
-table, and it is sized once, before the first thread exists: `presize_fds`
-(default on) grows it to `2 × max_conns + 128` entries at startup. Left to
+* Per backend (`upstream.ServerState`, one cache line each), written by
+  workers per flow: `active` and `conns` when a TCP connection or UDP
+  session is assigned to it, `active` again when that flow ends. Passive
+  health adds more: a failed upstream connect increments `fails` and
+  `consec_fail`, and a successful one (or a passing check, from the
+  health thread) clears a non-zero `consec_fail`. `up` is written by the
+  health thread and, when a run of failed connects reaches
+  `passive_fail`, by the worker whose connect failed.
+* Per listener (`upstream.Group`): the health `version` workers poll to
+  notice a change, and four fail-open atomics (`health_changing`,
+  bracketing a health transition so a look can tell it overlapped one;
+  `fail_open_busy` and `fail_open_dirty`, so one thread at a time looks
+  and another marks a change instead of waiting; and `fail_open`, what
+  the log last said). They are written at a health transition and when
+  fail-open is looked at: by the health thread, by the main thread after
+  a publication and on each wake while serving, and by a worker whose
+  failed connect ejected a backend. A connection writes them only then.
+* Plan-wide: the routing policy's two reader counts (#179). A worker
+  increments and decrements one around copying a newly published
+  generation; so does each look of a `/metrics` scrape (at most four per
+  health-checked listener) and each fail-open look above, including a
+  worker's after a passive ejection. Otherwise no connection writes
+  them.
+
+Two more structures are shared off the data path (#178; ADR-0002 records
+the exception). The started and serving worker counts
+(`metrics.WorkerCounts`) are written by the main thread at activation and
+by a worker when it withdraws its listeners, and read by `/metrics`. The
+store that keeps stderr lines a reader has no room for
+(`src/stderr.zig`) is written by whichever thread logs a line, worker
+threads included: a compare-and-swap claims room for the line, and the
+thread that finds the drain flag free writes kept lines out. Neither is
+touched per connection unless that connection logs a line. The upstream
+tuning flags (see [Required facilities at startup](#required-facilities-at-startup-177); two per
+upstream kernel option) are read when a worker opens an upstream socket
+and written the first time a deviation is met. The stop's deadline
+(`src/stop_deadline.zig`, #191) is one word, the time the stop was first
+asked for, written once by whichever thread sees the request first, and with
+it the signal a thread other than main has taken. The last
+use of each UDP source port (`src/reuse.zig`, #187) is one word a port, IPv4's
+and IPv6's apart, in shared memory, written by the worker that holds the port
+and by no other: the kernel gives it to one socket of a family at a time.
+
+Besides the shared state above, the process-wide structure the data path
+touches is the kernel's fd table, and it is sized once, before the first thread exists: `presize_fds`
+(default on) grows it to `2 × max_conns + 128` entries at startup, plus one
+for each source port that can rest when there is a UDP listener. Left to
 grow on demand, each doubling is a `synchronize_rcu()` once the process is
 multi-threaded — 12–17 ms during which no worker can accept or connect
 (issue #52, ADR-0022).
@@ -176,18 +385,128 @@ Two independent mechanisms, both necessary:
   half that. The backlog counts everything the connection pins: unsent
   buffers and, since 2026-08-31, bytes held by in-flight zero-copy sends
   awaiting their notification — excluding those was issue #20, and it let a
-  slow zero-copy receiver hold 5x what the bound admitted. One slow
-  destination cannot pin the worker's whole buffer pool.
+  slow zero-copy receiver hold 5x what the bound admitted. The bound holds in
+  buffers too, at four times the number `recv_high` bytes would fill (64 with
+  the defaults): each short message that arrives alone takes a buffer of its
+  own, and with bytes alone one relay to a server that had stopped reading
+  held all 8,192 buffers with 260 KB of 32-byte messages, and everything else
+  on its worker stood still (#185). One slow destination cannot pin the
+  worker's whole buffer pool.
 * **Per-worker.** When the buffer ring runs dry the kernel completes receives
   with `ENOBUFS`, and a receive submitted into the empty ring fails the same
   way at once. So a receive due while every buffer is held, a TCP
   connection's or a UDP session's or listener's, is parked on an intrusive
-  list instead. Buffers are published back to the ring once per event-loop
-  iteration rather than once per buffer, and the first publish that leaves
-  an eighth of the ring free re-arms everything parked (#28, #125).
+  queue instead. Buffers are published back to the ring once per event-loop
+  iteration rather than once per buffer. With at least an eighth free each
+  iteration tries a batch of up to 32 parked receives, no more than the
+  number of free buffers (#28, #125). Below that, each iteration with any
+  buffer free gives the oldest parked receive one turn. New arrivals queue
+  behind earlier waiters in both cases, so a few returned buffers are not
+  stranded behind held ones that may never come back (#143, #183). With no
+  buffer free, nothing is submitted. A turn is taken only once the ring has
+  room for it: while the ring refuses, every waiter keeps its place, and the
+  next iteration, at most a few milliseconds later, tries again.
 
 In testing, a bulk transfer triggered 1206 buffer-exhaustion events and 376
 backpressure pauses with zero data loss.
+
+### Idle timeouts
+
+`idle_timeout` ends a TCP relay or a UDP session whose peers have been silent
+for that long. Waiting for zl4 is not silence (#185). While every buffer is
+held, or the ring refuses submissions, zl4 reads nothing: a peer's bytes, its
+end of stream or its datagrams stay in the socket. So when the deadline
+passes, zl4 asks the kernel whether anything is there to read.
+
+- **Nothing is.** The peers are idle, and the relay ends on time, shortage or
+  not (`zl4_timeouts`).
+- **Something is.** The relay is kept (`zl4_local_waits`), and what waited is
+  relayed once a buffer is free. That starts the clock again, for one whole
+  `idle_timeout`. For UDP a datagram waiting on the listener counts for every
+  session of that listener, since nobody knows whose it is before it is read.
+- **Something is, but the relay also holds buffers** for a peer that took none
+  of its bytes for all of `idle_timeout`. It ends (`zl4_local_wait_closed`).
+  Otherwise relays like it could hold the whole arena against each other and
+  none would ever end.
+
+A relay that ends while it holds bytes for a peer cuts a stream short, whether
+or not anything else waits. Both its connections are then **reset**: each peer
+reads an error after what it already has, never an end of stream that would
+pass for the whole. A relay with nothing left to pass on ends with a normal
+close.
+
+A send that zl4 has prepared and the kernel has not taken yet is zl4's wait
+too. The kernel can stop short in a submission, for want of memory, and until
+it has the send no peer can have answered it. So the clock starts again each
+time an enter leaves a relay's or a session's send behind, and the peer has one
+whole `idle_timeout` from when the kernel took it. The kernel takes entries in
+order, and a ring that takes nothing ends the worker, so this keeps no relay
+for ever. No deadline passes meanwhile, so nothing is counted. For UDP a
+listener's receive left behind counts like one that waits for a buffer.
+
+A UDP datagram that zl4 sheds, for want of room say, starts the
+clock again like one it relays: its peer was not silent.
+
+The deadline is judged after everything that had arrived by then, however long
+zl4 itself was held up. From the tick that brings it, the worker goes on with
+its work, lap by lap and without sleeping, and judges at the end of the first
+lap that brings nothing. Under load without a pause no such lap comes, and it
+judges after 50 ms. Bytes of a TCP relay that are still unread then count as
+arrived all the same. For UDP a datagram may still wait on the listener: its
+session can end ahead of it, and the datagram then opens a new one.
+
+So a relay that is kept holds no buffer: it costs its slot and descriptors. It
+lasts until a buffer comes back, which the holders' own `idle_timeout` sees
+to. Where the holders have `idle_timeout 0`, only their peers or a stop end
+the wait. `drain_timeout` and `stop_timeout` apply to every relay as before.
+
+### How a relay ends
+
+A peer that reads an end of stream from zl4 has every byte that zl4 received
+for it (#185). It does not follow that the other peer had finished: a relay that
+is idle, or that a drain or `half_close off` ends, is closed normally if nothing
+is left to pass on, though a stream was still open. Where bytes are lost, or
+may be, the connections are **reset**, and a peer reads an error after what it
+has.
+
+| What ends the relay | The two connections |
+| --- | --- |
+| Both peers have ended their streams, and everything is passed on | closed normally |
+| A peer resets, or a receive or send fails | reset, whether zl4 held bytes or not: it cannot see what the kernel lost, nor whether the stream was whole |
+| `half_close off`, at the first end of stream | reset if bytes are left to pass on the other way, held or not yet read, else closed normally |
+| `drain_timeout` | reset if bytes are left to pass on, held or not yet read, else closed normally |
+| `idle_timeout` | the same (above) |
+
+A peer that has already been sent its end of stream is closed normally in every
+case: its stream was whole, and a reset would take back what it has not read
+yet.
+
+Four limits:
+
+- The kernel resets such a peer all the same if zl4 has not read all that the
+  peer itself sent: Linux does so when a socket is closed with bytes unread.
+  What the peer had not read of its whole stream is then lost to it. An
+  example is a backend that answers, ends its stream and resets because the
+  client goes on uploading: a slow client gets part of the answer and an
+  error. zl4 does not read those bytes before it closes.
+- A backend that answers in full and then resets, without ending its stream
+  first, gives a slow client a part of the answer and an error, as it does
+  without a proxy.
+- A stop that `stop_timeout` cuts (status 3), one that a worker gives up
+  (status 1, see "Graceful shutdown"), or a kill, promises nothing for what is
+  then still open: the kernel closes the sockets, and a peer may read an end of
+  stream after a part.
+- A client whose backend connection failed, on every try, is closed normally
+  with nothing in it.
+
+io_uring can keep a reset to itself. It queues a multishot receive to run again
+after every 33rd completion that says more is waiting, and if that run finds
+the last bytes, it waits for a wake-up that the reset has already spent (seen
+on 6.12.115 and 6.18.68). zl4 counts along and then asks the socket itself, at
+most once for 33 buffers. By their source, kernels whose `io_uring/poll.c` does
+not say `Multiple refs and HUP, ensure we loop once more`, such as 6.12.0 and
+6.18.0, can lose a reset behind fewer bytes too (not tested). There only
+`idle_timeout` ends the relay.
 
 ### Lifetime
 
@@ -223,7 +542,11 @@ had inherited the number. `shutdown(2)` never blocks, so it is now a direct
 syscall. The same reasoning applies at drain time: an armed multishot accept
 holds its own reference to the listening socket, so closing the descriptor is
 not enough to take the port out of service, and an async close can be lost
-entirely if the worker finishes draining before io_uring issues it.
+entirely if the worker finishes draining before io_uring issues it. The
+listener is shut down at once, and its descriptor is closed only once the
+kernel has taken every queued entry that names it, as a UDP reply does. The ring can refuse the drain's submit or take only part of it, and what
+it takes later must not find the number on another thread's socket. If the
+ring never takes them, the descriptor lasts until the process exits.
 
 One submission owner stamps the `user_data` and takes a reference only when
 an operation naming a connection or session is successfully queued. Dispatch
@@ -231,35 +554,304 @@ validates the object's generation/free state, invokes its handler while that
 reference still holds it, drops exactly once on the final completion, then
 checks whether it can be freed. Multishot `MORE` and an owed zero-copy
 notification keep the reference; handlers change state, not reference counts.
-**When the ring refuses object work, the next tick asks again** for whatever
-its state still needs: connect, receive, send, cancel or close. A refused
-connect keeps its chosen backend and socket, and its linked deadline is
-reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
+**When the ring refuses work the worker still needs, every event-loop
+iteration asks again** for whatever its state still asks for: accept, connect,
+receive, send, cancel or close. The tick has no part in it. While something
+refused is owed, a wait for completions lasts a millisecond at most, and 5 ms
+follow an enter that itself failed; an iteration that finds the ring still
+refusing stops at the first refusal. So a long refusal does not spin, and
+nothing waits for a tick once it ends. A ring that refuses 65 enters in a row,
+about a third of a second, is given up as unusable and the process stops.
+A refused connect keeps its chosen backend and socket, and its linked deadline
+is reserved with it, all or nothing. Ordinary UDP datagrams are still shed and
 counted, not retained for retry. A refused close leaves descriptor ownership
-with the object; a refused cancel leaves cancellation debt. Recovery can take
-multiple ticks while the ring still refuses, not a guaranteed one-tick stall.
-The worker re-arms tick/wake controls before entering the ring, does not block
-waiting for completions while a required control is missing, and checks stop
-on every run lap. Receive retirement retains in-flight cancellation state
-until the final CQE without re-arming; buffer headroom still wakes parked
-receives only through a flush (ADR-0006).
+with the object; a refused cancel leaves cancellation debt. The worker re-arms
+tick/wake controls before entering the ring and checks stop on every run lap.
+Receive retirement retains in-flight cancellation state until the final CQE
+without re-arming; parked receives are woken by the buffers each event-loop
+iteration publishes, in bulk at an eighth of the ring and one turn at a time
+below it, never by the tick (ADR-0006, #183).
 
 ### UDP
 
-Each flow gets a session keyed on the client address, in a worker-private
-chained hash table. The session owns a **connected** upstream socket, which
+Each flow gets a session keyed on the listener, client address and port, and
+eligible reply source, in a worker-private chained hash table. One client
+reaching two unicast VIPs uses two sessions and two upstream sockets. The
+`hash` balancer still uses only the client's IP. Each session owns a
+**connected** upstream socket, which
 means the return path is an ordinary multishot receive — no demultiplexing —
 and the kernel drops replies from anyone but the chosen backend. An ICMP port
-unreachable surfaces as `ECONNREFUSED` on that socket and is reported to the
-health machinery.
+unreachable surfaces as `ECONNREFUSED` on that socket, on whichever operation
+the kernel reports it to first. On the return receive it is reported to the
+health machinery and ends the flow
+(`zl4_udp_receive_errors{direction="down",reason="refused"}`). On a send to
+the backend it fails that one datagram
+(`zl4_udp_failed{direction="up",reason="socket"}`) and nothing else: the
+backend is not blamed and the flow keeps its binding until a later refusal
+reaches its receive or it idles out.
 
-Replies go back to the client with send-with-address on the shared listening
-socket, so no `msghdr` round trip is needed. Each session stores the client
-address once in kernel form, in the 28 bytes it actually needs rather than a
-128-byte `sockaddr_storage`.
+Replies leave on the listening socket, from the listener's port. A bound
+listener keeps send-with-address (`SEND`), with no `msghdr` round trip.
+A wildcard listener names the eligible unicast source with `SENDMSG`. The
+worker uses ring I/O only. The kernel tries each datagram once, in both
+directions (`MSG_DONTWAIT`): one that finds the send buffer full is dropped
+whole and counted (see [What listeners share](#what-listeners-share)). There is
+no kernel-version switch, retry
+queue or ordering guarantee. A successful local send is not proof of receipt;
+stopping the proxy can still cut off pending replies.
 
-UDP has no flow control, so the only honest response to a backlog is to drop:
-sessions shed datagrams beyond 64 in flight, and the drops are counted.
+**What arrives before a flow's first request is not a reply.** The kernel gives
+a new upstream socket its port before it connects it, and delivers to that port
+from then on: whatever anyone sends in between, and what the backend still
+sends to whoever had the port before. So the first request goes to the kernel
+with a look at the socket right in front of it. A datagram found there, or
+received before the request was sent, is dropped, counted in
+`zl4_udp_rejected{direction="down",reason="early"}`, and ends the flow, since
+more may be waiting that nothing could tell from a reply. A look the kernel
+could not make ends the flow too: what it would have found is unknown. That is
+an I/O error (`zl4_io_errors`, `zl4_udp_receive_errors{direction="down"}`), not
+an early datagram. The request may still
+reach the backend; it is not replayed, and its reply is lost as a UDP reply can
+be. The client's next datagram opens a flow on a new socket. The two steps are
+queued side by side and as a rule run in one system call; a kernel short of
+memory for the second can leave it to the worker's next one. What reaches the socket after the look is
+still taken for a reply: a datagram that lands between the two; one that the
+kernel was already delivering, on another CPU, when the socket was connected
+(seen only with a third program flooding the very port being opened); and a
+late one to the port's earlier user that arrives after the request, which
+nothing on the socket can tell apart.
+
+This is a limit, not a guarantee. The sender of the second kind needs no
+forged address: when the kernel took its datagram the socket had no peer yet.
+A third program that did nothing but send to the only free port got at most
+one datagram in 200 flows through to a client as a reply (Linux 6.12.115 and
+6.18.68, loopback); plain sockets that make the same calls met one in up to 5
+flows in 100, and the acceptance test allows zl4 1 in 40. Where a client must
+not act on such a datagram, its protocol has to recognise its own replies, as
+DNS does by transaction ID and QUIC by connection ID.
+
+**A source port carries another flow only once it has been silent for
+`udp_reuse_after`** (#187). A backend's datagram names two addresses and two
+ports, and nothing else: once the port of a flow that ended carries another
+flow to the same backend, a late reply to the first client is delivered to the
+second, and nothing zl4 sees could prevent it. So when a flow ends, its socket
+is kept: still bound and connected, so that nobody else is given the port, and
+with the smallest receive buffer. It is closed once no datagram has been seen
+on it, in either direction, for `udp_reuse_after`. One that arrives meanwhile
+is dropped and starts the rest again (`zl4_udp_ports_rested_again`). The time
+counts from the last datagram, not from the end of the flow, so a flow that
+ended because it was idle that long gives its port back at once.
+
+* Default: the longest `idle_timeout` of a UDP listener, the silence after
+  which zl4 already calls a flow over; at least 5 s, and 60 s if no listener
+  ends flows that way. It may be set from 1 s to 24 h. 0 is refused.
+* What it costs is new flows a second: automatic ports / the longer of
+  `udp_reuse_after` and `idle_timeout`, over all listeners and backends of a
+  local address, 470 a second for 28,232 ports and 60 s. The start prints the
+  figure. A resting port also costs a descriptor and 2 to 3 kB of kernel
+  memory, and until it is looked at what reached it: a datagram of any size is
+  still taken, so up to 61 kB more. A worker opens no flow while its resting
+  ports have its even share of half the descriptor limit; flows already open
+  can take them above that when they end.
+* When no port is left that has rested, a new flow is refused, counted under
+  `reuse_distance` and blamed on no backend. No port
+  is given out early. A flow turns down at most sixteen ports that an earlier
+  run used too recently, and is then refused although another may have rested;
+  those sixteen are not offered again, so the next flows get further.
+* A resting port is no session: it is not in `zl4_udp_sessions_*`, holds no
+  slot, and neither a drain nor a stop waits for it. It does count against its
+  listener's `max_source_ports` (below).
+* The next run keeps the rule. The last use of each port is kept in shared
+  memory, a file of 1 MB named after the user and the network namespace in
+  `udp_reuse_dir` (`/dev/shm`; any directory on tmpfs), which survives the
+  process however it ends. The next run serves new flows at once and turns
+  down only the ports still too young. An orderly end looks at each resting
+  port once more, so a datagram that came until then counts. After a kill, or
+  a stop cut at its deadline, nobody can say what came last: a port that was
+  in use, resting, or taken for a flow not yet open then rests anew, from the moment the next run finds it; if
+  that was every port, new flows wait as long. If the file cannot be had or
+  trusted (another owner or mode, not on tmpfs, not this version's, left empty
+  or half written), no new UDP flow is opened until `udp_reuse_after` past the
+  start, and the start says so. A run that has no file leaves no record either:
+  the next one, if it has a file again, does not know what that run used. Runs
+  side by side share the file.
+* Do not delete the file: the next run would take every port for one never
+  used. systemd-logind does that to an ordinary user's files in `/dev/shm` when
+  the user's last session ends, unless its `RemoveIPC` is `no`. Run zl4 as a
+  system user, or set `udp_reuse_dir` to a directory on tmpfs that nothing cleans.
+
+Why the sockets are held and no port is chosen: the kernel is the only one who
+knows which ports other programs, other workers and
+`net.ipv4.ip_local_reserved_ports` have taken. As long as it does the choosing,
+a port that is held is a port nobody gets, with no lock between the workers,
+and a flow is refused only when the kernel really has none. (Where the kernel
+is slow to find one a flow first tries a port by itself, below. It asks the
+kernel for that port, and gets it only if nobody has it.) Choosing the port
+unused the longest would need only a table, but would find a last free port by
+up to 28,232 binds, and a closed port cannot tell that a late reply came for
+it. Of two ways to keep a held socket from filling up, a filter that drops
+everything cost 20 to 60 us and 6.4 kB more per flow, the smallest receive
+buffer 1 us and nothing.
+
+What this does not cover:
+
+* **The moment between the last look at a resting socket and its close.** They
+  are two steps of one thread, which can be held up between them. A datagram
+  that lands there is dropped and starts no rest.
+* **A kill between the choice of a port, inside `connect` or by the bind right
+  before it, and the store right after it that marks the port in use; a `connect` that fails after
+  the kernel has chosen one, for want of a route say; and a datagram that lands
+  on a port nobody holds.** What reaches the port then is seen by no one, neither
+  zl4 nor the next run.
+* **A reply later than `udp_reuse_after`.** After that much silence the port
+  may be another client's, and a datagram the backend then sends for the first
+  one is delivered to the second. The rule makes that rarer the longer the
+  time; it cannot rule it out. Where it must not happen, the protocol has to
+  recognise its own replies, as DNS does by transaction ID and QUIC by
+  connection ID.
+* **Other programs.** A port another program used until a moment ago can be
+  given to a zl4 flow, and one that zl4 let go to another program. A zl4 run
+  of another user, with another `udp_reuse_dir` or `/dev/shm` (another
+  container on the host's network, say), or from before a reboot, is another
+  program in this sense. So is one in a time namespace with another boot clock:
+  the times in the file are by that clock.
+* **Address translation behind zl4.** A NAT between zl4 and the backend has
+  ports of its own and reuses them by its own rule (RFC 6888 asks 120 s of a
+  carrier's).
+
+**A listener's own limit: `max_source_ports N`.** Because a port rests long
+after its flow, a flood of new clients at one service, or a backend that is gone
+and ends its flows quickly, can come to have every port there is, and then no
+other UDP service gets a new flow. The directive keeps a listener to N ports:
+
+```
+listen udp 0.0.0.0:5301 { max_source_ports 8000  server 10.0.0.9:5301 }
+listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
+```
+
+* N is the listener's total over all workers, and is never exceeded. Everything
+  that uses or keeps a port counts: a flow being opened, from before its socket
+  exists; an open one; one that has ended with operations still out; and a port that rests. So does the port of an earlier run that a new flow
+  drew and turned down as too young.
+* At the limit a new flow is refused, under `source_port_limit`, before the kernel is asked for anything. The flows that
+  are open are served as before.
+* N ports carry at most N / the longer of `udp_reuse_after` and the listener's
+  `idle_timeout` new flows a second for good; the start prints the figure. Leave
+  room for the clients the service has at once plus the ports that rest.
+* No limit is the default. 0 and a limit on a TCP listener are refused. The
+  limits of several listeners may add up to more than there are ports; then they
+  no longer keep a port for each.
+* A port that has rested is free once its own worker has seen that: at once if a
+  new flow comes to that worker, else at its next tick (`tick`, 250 ms; at most
+  512 ports a tick). Until then another worker can refuse a flow for which there
+  is room.
+* It is one counter for all workers, written when a port is taken and when it is
+  given back, never for a datagram of an open flow.
+
+**New flows wait for ports; established ones do not wait for new flows.** The
+kernel picks a new upstream socket's port by searching its table of bound
+sockets inside the worker's own `connect`. With most of the automatic range
+free that takes under a microsecond, with one port in a hundred left tens of
+them, and to find that none is left 1 to 3 ms on a range of 28,232 ports. Asked
+once per refused datagram, 400 new flows a second were enough to stop every
+flow the worker had. So after a search that found no port the worker refuses
+new UDP flows of that address family itself for eight times as long as the
+search took (at most 64 ms), then asks again; for a second after that, searches
+that do find a port but take over 20 us are held to a quarter of the worker's
+time in the same way. A
+port freed by anyone goes to the first flow that comes after the rest. Such a
+refusal is counted like the kernel's own, once, under `source`, or under
+`reuse_distance` while ports of ended flows rest. A new flow can
+therefore be refused although a port is free, but only within a second of the
+kernel finding none; the ports still come into use, because searches get
+shorter as free ports collect. Until the kernel first finds none, every flow
+is asked for, whatever its search costs.
+
+A search that finds a port can be long too, where few are left and those are
+neighbours: the kernel walks the ports from a random place on, so it goes a long
+way to such a block. With 300 ports of 28,232 left in one block it takes 0.4 ms
+in the median and up to 4 ms (Linux 6.18.68, sockets alone), and new flows that
+all got a port stopped the established flows of a slow machine. So after such a
+search of over 20 us the next new UDP flow of that address family tries the port
+behind the one it found, by binding it, and the next flow the one behind that:
+a block is opened with a few searches. A guess that is wrong costs a failed
+system call, and then the kernel is asked as it would have been; no flow is
+refused for it. A port that zl4 knows to be too young is not guessed. After 32
+right ones the kernel is asked all the same. If it finds a port at once there
+are ports to spare and the guesses end; if its search is long again they go on
+where they were.
+
+* While the kernel's searches are long, that is while ports are scarce or the
+  machine stalls, whoever sees one new flow's source port can foresee those of
+  the flows after it, but for the one in 33 that the kernel is asked for, for as
+  long as that lasts. The 32 only bounds how long it goes on once there are ports
+  to spare. With every port free, 0.2 to 14% of 6,000 flows had the port behind
+  the last flow's (eight runs, 400 or 3,000 new flows a second that end after
+  100 ms, one worker, Linux 6.12.115 and 6.18.68, a host busy with other work).
+* A guessed port is open to anyone for one system call longer before it is
+  connected. What the worker finds on the socket right before the first request
+  ends the flow as early (above). A datagram that the kernel is still delivering
+  then, on another CPU, can pass for a reply, as it can without a guess (above).
+  Under a program that sent to all of 20 automatic ports all the time (Linux
+  6.12.115, loopback), 17, 31 and 51% of 193 to 275 new flows a run ended as
+  early, and 10 and 11% of 182 and 183 without guesses; no stray reached a
+  client there.
+* Guesses stay within `net.ipv4.ip_local_port_range` and off
+  `net.ipv4.ip_local_reserved_ports` as both were when zl4 started. After you
+  reserve a port or narrow the range, restart it: until then a guess can still
+  take such a port. Ports that you add are the kernel's to give. If either cannot
+  be read, the start says so and nothing is guessed.
+
+So a limit remains, but a lower one. With that block left a new flow takes 0.11
+to 0.12 ms of the worker's CPU time, and took 0.76 to 0.80 ms before; with 300
+free ports scattered over the range 0.09 to 0.11 ms, and with ports to spare 0.05
+to 0.06 ms, as before (250 flows alone at 400 a second, medians of ten runs on
+each of Linux 6.12.115 and 6.18.68, arm64, loopback).
+
+An established flow with one exchange outstanding, on a worker with a quarter of
+a core (a cgroup's quota), kept this share of its rate while new flows were
+offered for 2 s, four rounds on each of the two kernels. The flows end after
+100 ms, and 300 neighbouring ports are free at first, but for the last column:
+
+| `udp_reuse_after`, new flows a second | Before | Now | Now, every port free, at 60 s |
+|---|---|---|---|
+| 60 s; 400: of 760 flows 300 get a port and 460 are refused | 0.42 to 0.57 | 0.67 to 0.78 | 0.87 to 1.03 |
+| 1 s; 400, 1,600 and 6,400: about 600 get one, and 400 to 520 did before | 0.28 to 0.59 | 0.56 to 0.87 | 0.60 to 1.03 |
+
+On a host busy with other work the same was 0.04 to 0.62 and 0.15 to 0.55
+before. With guesses it was 0.54 to 0.99 and 0.31 to 1.33, two steps of 24 under
+half, both with 1,600 new flows a second at 1 s; that was a build whose rests
+were charged for the search alone, where they now count the flow's socket as
+well. At 1 s the 300 ports come back all the time, and what the worker spends on
+searches that fail, or that find one after a failure, is bounded by the rests
+above: a ninth and a quarter of its time. New flows beyond what the ports carry are refused, as `reuse_distance`.
+What helps is room: widen `net.ipv4.ip_local_port_range`. A shorter
+`idle_timeout`, and with it `udp_reuse_after`, carries more new flows, at the
+price of more searches.
+
+TCP connects have the same search (1.3 to 1.7 ms to find no port on that
+range), but their ports are taken per destination, and it is slow long before
+the end: the kernel tries every port of one parity first, so with more than
+half the range connected to one backend each further connect took 0.3 to
+0.6 ms instead of 5 us. zl4 has the kernel search all ports at once
+(`IP_LOCAL_PORT_RANGE` 1 to 65535 on each TCP upstream socket, which leaves
+the namespace's `ip_local_port_range` in force); a connect then stays near
+5 us until the last few hundred ports. What that gives up is the parity the
+kernel keeps free for programs that bind port 0. A kernel that refuses the
+option is named once, and the search stays as it was. After a connect to a backend
+found no port (`EADDRNOTAVAIL`), the worker makes one connect every 25 ms to
+the backends in that state, all of them together and each in its turn, until
+one finds a port. The time the searches take is not counted in the 25 ms: a
+machine slow at them gives them a larger share of its time, but never all. A backend keeps its turn until a client comes for it, so a
+busy one that stays without ports does not hold off a quiet one whose ports
+are back; quiet ones may then each ask once at the same moment. Connects in between go to another backend or fail as the kernel's refusal
+would have made them (`zl4_connect_retried`, `zl4_connect_failed`), and no
+backend is penalised. A connect the ring has not taken has not asked, so it
+keeps its turn. A backend with ports left is never held for another's.
+
+UDP has no flow control, so the only honest response to a backlog is to drop: a
+datagram the socket's send buffer has no room for is dropped whole and counted,
+in either direction. The buffer absorbs bursts (see `sndbuf`).
 
 A datagram is relayed whole or not at all, in both directions, and an empty
 datagram is relayed as an empty datagram. UDP keeps message boundaries, so the
@@ -268,7 +860,9 @@ peer cannot tell. One relay buffer holds one datagram:
 
 | Direction | Longest datagram relayed | At the default `buffer_size 32k` |
 |---|---|---|
-| client to server | `buffer_size` − 44 (the receive header and the client's address share the buffer) | 32,724 bytes |
+| client to server, bound | `buffer_size` − 44 (receive header and client address) | 32,724 bytes |
+| client to server, `0.0.0.0` | `buffer_size` − 72 (also packet info) | 32,696 bytes |
+| client to server, `[::]` or `[::ffff:0.0.0.0]` | `buffer_size` − 112 | 32,656 bytes |
 | server to client | `buffer_size` | 32,768 bytes |
 
 A longer one is dropped and counted in `zl4_udp_oversized`. zl4 says the two
@@ -287,14 +881,26 @@ shared a datagram. So zl4 does not start with the setting until it sends the
 specified form (#150). For TCP the header names the address the client reached,
 wildcard or not, and dnsdist accepts it.
 
-**A listener bound to the wildcard answers from the route's address.** Replies
-are sent on the listening socket, and for `0.0.0.0` or `[::]` the kernel picks
-their source address from the route back to the client. On a host with one
-address that is the address the client used. On a host with several (a
-secondary address, a keepalived VIP) it need not be, and a client that
-connected its socket, or a stateful firewall on the path, drops such a reply.
-Until zl4 learns the datagram's destination address (`IP_PKTINFO`, #149),
-give each address its own `listen udp` block. TCP listeners are not affected.
+**Wildcard UDP replies use the eligible unicast address reached** (#149,
+#186). `0.0.0.0` requires `IP_PKTINFO`. `[::]` (dual-stack) and
+`[::ffff:0.0.0.0]` (IPv4 only) also require `IPV6_RECVPKTINFO` and
+`IP_FREEBIND`. `-t` reports intent, not acquisition. A refusal fails that
+worker's startup, not a silent fallback. With no serving worker startup
+fails; an ordinary build can keep already serving workers after a later
+failure. Evidence builds require all workers. A datagram missing the required
+metadata is dropped and counted. The route selects the outgoing interface,
+except that a link-local IPv6 address keeps its scope. Broadcast and multicast
+are not unicast sources: where received, replies keep route-selected sources,
+and multiple workers may forward the same group traffic (#165).
+
+For routed prefixes, arrange a local route and a usable return route. An IPv4
+VIP in a custom routing table alone can fail to send even with freebind;
+effective transparent routing is a separate deployment prerequisite where
+needed. There is no substitute source. Removing a VIP is not fencing: IPv6
+freebind and effective transparent IPv4 can still allow replies from the old
+host, and queued replies refresh idle time. Fence old egress or verify
+withdrawal before exclusive takeover. This does not establish VRF support
+or preserve a translated destination port.
 
 ### Load balancing
 
@@ -316,18 +922,352 @@ backend only remaps that backend's slots. With uniform weights it degenerates
 to picking the largest hash, needing no floating point at all. The table is
 fixed size and rebuilt only when the healthy set changes, so lookups are O(1).
 
+### Routing-policy updates (#179)
+
+Opt-in. With `policy_socket <absolute path>` in the configuration, a running
+zl4 accepts a routing-policy update for **new assignments** without a restart:
+
+```sh
+zl4 -c zl4.conf --update /run/zl4/policy.sock
+```
+
+`--update` sends the whole file named by `-c` as one datagram to the running
+process and prints its answer: `applied generation=N` (exit 0), `unchanged
+generation=N` (exit 0, nothing published), or `rejected generation=N
+reason=...` (exit 1, nothing published). Exit 2 says the outcome is not
+known to have happened: nothing was submitted (no such socket, its queue is
+full: the send never waits), or no answer came within 10 s, which does not
+say whether the update was applied. The client
+connects to the socket, so only that socket can answer it. `--update`
+cannot be combined with `-t`, `-w` or `--evidence-dir` (exit 2, nothing
+submitted). `-t` alone checks a file's static validity, the plan; it does
+not ask a running zl4 and does not say whether the file differs from the
+running plan only in what may change live.
+
+What may change live, the supported subset, is a server's `weight` and
+`assign` (`assign=off`: the server takes no new assignments; its existing
+flows and its health checks go on). Everything else is the serving group's
+shape and is rejected, naming the first difference: listeners and their
+addresses, the server list (addresses, `check=` addresses, count and
+order), `balance`, workers, timers, health settings, `max_source_ports`, socket options,
+`stats`, `log` and `policy_socket` itself. Those need a restart, and a
+restart is not hitless: established TCP connections end and UDP clients get
+new upstream sockets. Comments and blank lines are not differences.
+
+Four things are apart, and none implies the next (#178):
+
+* **Application**: the generation is published; new assignments use it
+  from that store on. It happens before anything is said about it.
+* **Acknowledgement**: the answer `--update` prints. It is sent right
+  after the publication and before the log line, and neither waits for a
+  reader of zl4's stderr. A lost or late answer (exit 2) is not a failed
+  update: the generation may already serve.
+* **Current observable state**: what this process serves now, read
+  independently of the answer: `zl4_policy_generation` and
+  `zl4_policy_updates` on the stats endpoint, and the backends new
+  connections reach. After exit 2, read these before deciding anything;
+  do not resubmit blindly, and do not take the log as proof, since its
+  lines are written only as far as a reader takes them (see Activation).
+  A generation is a count of this process's publications, not the policy's
+  identity: it never proves, by itself, that the policy you want is the
+  one serving, nor which request published it. Compare the routes new
+  connections take with the ones the desired file asks for.
+* **Restart**: a generation is this process's counter, starting at 1. It
+  is not stored, and a restarted zl4 serves the file it was started with
+  at generation 1, whatever the previous run had applied. Generation 2 of
+  one run and generation 2 of the next need not route alike. Keeping the
+  desired file, and re-applying it after a restart, is the deployer's.
+
+What an update does and does not do:
+
+* It is staged in full first: the file is parsed and compiled with the same
+  plan constructor a start uses (`-t` refuses what an update refuses), then
+  compared with the running plan. A file that does not parse, a plan that
+  is refused, an unsupported difference anywhere or an update larger than
+  64 KiB publishes nothing; no listener gets part of a rejected update.
+* An applied update is one generation for the whole plan. The policy has
+  two slots allocated at the start: the update is written into the inactive
+  one in full, then published by a single store, so every listener moves at
+  the same instant, before the answer is sent. A worker copies the active
+  slot when it next assigns and never waits for the writer. The writer never
+  writes a slot a worker is still counted in: if one is (a worker paused
+  mid-copy), the update is retried within a 20 ms retry budget (a budget,
+  not a promised end-to-end time) and then rejected (`generation N still
+  has K borrowers ... submit again once it is released`, K being the count
+  the refusal saw; exit 1, counted as `busy`), nothing published. Once the
+  last borrower settles the slot is reclaimed and the same update applies.
+* Selection state is per worker: each keeps its own round-robin credits
+  and hash table, and the other balance modes keep no sequence. A worker
+  rebuilds its state for a listener only when the listener's effective
+  assignment input changes: the candidates (the assignable servers that
+  are UP or, while it fails open, every assignable server at its weight,
+  DOWN ones included), their weights and whether it fails open. A health
+  transition or an update that leaves that input as it was leaves the
+  state as it was: a listener the update does not change, a new weight
+  for a server that is DOWN and not a candidate, an `assign=off`
+  server's weight or health. A weight published for such a server is
+  kept and is used once it is a candidate. When the input changes, the
+  worker zeroes its credits and computes its table from the new input
+  (hash keys and weights as before); a change of ratio, or 2:1 to 4:2,
+  carries no position across. None of this says which backend the next
+  connection reaches: with several workers each has its own position,
+  and a ratio holds only over whole cycles of one worker's sequence.
+* Existing flows keep their backend. An established TCP connection stays on
+  its backend in both directions, and a UDP flow keeps its upstream binding
+  and tuple until it idles out (pinned, as for health). An identical update
+  changes nothing. An update is not a drain, a termination, a migration or
+  a rollback of admitted cohorts: excluding a backend with `assign=off` only
+  stops new assignments to it, and the flows it already has need it to stay
+  up.
+* Rollback (#180) is an update back to the earlier policy, a new
+  generation: A (1) -> B (2) -> A (3). It changes new assignments only.
+  Three cohorts then coexist: flows admitted under A and under the
+  rollback use A's backends, and flows admitted under B keep B's backends
+  in both directions, so B's backends must stay up until those flows end.
+  If a B backend goes away after the rollback, its flows are not
+  recovered or moved: a TCP connection ends as the backend ends it, and a
+  UDP datagram to it is lost. The flow ends once the backend's
+  port-unreachable reaches the flow's receive; a refusal the kernel reports
+  to a send instead only fails that datagram and the flow stays (see
+  [UDP](#udp)), so it can take more than one datagram, or the idle
+  timeout, to end it. Once it has ended, the client's next datagram is a
+  new flow: a new assignment by the current policy, opened as any new flow is. Its
+  upstream socket is new; its source port is whatever the kernel assigns
+  and may or may not differ. The lost datagram is not replayed.
+* At most two generations exist: the active one and the one it replaced,
+  retained only while a borrower is still counted in it: a worker copying
+  its weights, or a `/metrics` scrape or fail-open look copying one
+  listener's weights. Flows hold their server, never a generation, so long-lived
+  flows and a full cohort neither retain a generation nor block a
+  rollback. `/metrics` states it: `zl4_policy_generation`,
+  `zl4_policy_borrowers{generation="active|retiring"}` (counted between two
+  equal reads of the generation, or left out with a comment saying it
+  could not be attributed) and
+  `zl4_policy_updates{outcome="applied|unchanged|rejected|busy"}`, where
+  applied is the generation's own (generation - 1).
+* The listening sockets, the workers, the claim, the signals and the stop
+  are untouched; SIGHUP keeps its default action (it ends the process).
+* Health and policy are separate. A check result moves only its own
+  server's UP/DOWN state, and the server list cannot change live, so a
+  check issued before an update and settled after it is still about the
+  server it was sent to. It cannot make a server the policy excludes
+  eligible or change another server's eligibility. When every assignable
+  server is DOWN, selection fails open to the assignable servers only.
+  Fail-open is decided by the published policy and health together, so an
+  update alone can start or end it (excluding the only UP server, or
+  assigning one). A worker applies a generation when it next assigns.
+  The log says when fail-open starts and ends as seen by a look: one
+  coherent reading of one generation and every server's health, taken by
+  whichever thread changed an input, which does not wait for another
+  thread already looking, so a line can follow the update's answer. It is
+  not a record of every state: a change undone before any look is not
+  logged. The looks are bounded; a change still unsettled after them is
+  left marked and looked at again each time the main thread wakes, with
+  or without a later input. The main thread wakes at least every 200 ms
+  (its poll's timeout), more often on a signal or an update. That is how
+  often it looks, not a bound on when the change settles: a look that
+  overlaps another health transition leaves it marked for the next wake.
+* Memory is fixed: one 64 KiB receive buffer, two policy slots (two bytes
+  per server each) and one copy per worker. No earlier generation is
+  retained. A candidate is parsed on its own pages, returned when it is
+  applied or rejected. Parsing a candidate never changes the process's log
+  level; `log` is applied at the start only.
+
+The socket is created with mode 0600 (set before it is bound, so the path
+is never more open) when the run is staged; its directory must belong to
+the user zl4 runs as, or root, and be writable by nobody else, or the start
+is refused before serving, as it is when the socket cannot be bound. A file already at the path
+refuses the start: zl4 never removes a file it did not create, so remove a
+socket left by a killed run before starting. The run removes its own socket
+when it exits. Anyone who can write to the socket can change routing, so
+that directory is the access control. The main thread reads at
+most four updates between its 200 ms stop-signal polls, signals first.
+There is no network management endpoint; the answer, the log line
+(`policy update: ...`) and `/metrics` (when `stats` is configured) state
+the generation. `-Dpolicy-hold-test` builds a labelled test adapter (named
+by `-V`, never a release) in which a worker keeps its borrow while
+`<policy_socket>.hold` exists, so a test can hold a generation.
+
 ### Health checking
 
-One thread probes every backend concurrently — all connects issued, then a
-single poll set — so a group of dead backends costs one timeout, not N. Rise
-and fall thresholds are configurable. Workers notice through one atomic
-version counter and rebuild their local view lazily.
+One thread probes every backend, many at once over a single poll set, so a
+group of dead backends costs one timeout, not N. Rise and fall thresholds are
+configurable. Workers notice through one atomic version counter and rebuild
+their local view lazily.
+
+Every checked backend has its own turn, due `health_interval` after its
+previous one began. Due backends go oldest first, by when a check last left
+this host for them, so neither their position in the configuration nor a
+slow listener decides who is checked. At most 256 checks are in flight across
+all listeners, and each listener keeps one of them for itself. With N checked
+backends on H listeners a due check starts within
+ceil(N / (256 - H + 1)) x the longest `health_timeout`, plus the checker's
+50 ms tick. That bound is conditional, not a guarantee: it holds while this
+host can issue checks, the checker thread runs, and issuing and settling
+checks take next to no time. One pass of the checker starts checks for at
+most one tick and then looks at those in flight, so slow `socket` or
+`connect` calls, or a paused or starved checker, stretch it by that time.
+`zl4_health_turn_wait_max_ms` reports what was actually waited. A check that
+settles closes its socket at once; one that is not answered in time is
+closed at its deadline, so a late answer cannot count for it or for the next
+check. A stop interrupts the sweep within a tick: no check starts after
+`shutting down`, and checks in flight, even one the checker has just seen
+settle, are closed without a result.
+
+A check counts by when the backend answered, not by when the checker looked.
+Its deadline runs from when its connect was actually issued. A check the
+checker sees answered by its deadline is a pass. When a paused or starved
+checker looks only after the deadline, the kernel's `TCP_INFO` decides: a
+handshake it places by the deadline is a pass, and one it places after the
+deadline is a fail even if the checker sees it at once. The kernel's time is
+that of the last ACK the probe received, so it dates the handshake only
+while the SYN-ACK is the one segment received. If the backend sent something
+after the handshake (a banner, say), or the kernel gives no time, the late
+look cannot tell, and the check is an unknown (`local_other`), never a fail;
+the log names the deadline it missed. A check still pending at its deadline
+is looked at once more before it fails, so a poll that ran just before the
+deadline cannot fail a handshake that beat it. A pass is dated by the
+earliest its handshake can have been, so its age errs long rather than
+short, and a failed check by the deadline it missed. The kernel's time is taken to be
+within 22 ms of the checker's clock (two 10 ms jiffies and rounding;
+`CONFIG_HZ` of 100 or more). Measured: within 1 ms on Linux 6.18 at
+`HZ=1000`, and within 4 ms on 6.12 at `HZ=250`.
 
 Passive health runs alongside: a run of connect failures ejects a backend
-without waiting for the active checker.
+without waiting for the active checker. A connect this host could not issue
+(no source port, no socket memory) is retried on another backend but is not
+counted against the one it was meant for.
 
-If every backend is down the selector fails open rather than blackholing, and
-lets the connect attempt decide. This matches haproxy and nginx.
+A check has three outcomes. It passes when the TCP handshake completes in
+time, and fails when the backend refuses, the network reports it unreachable,
+or nothing answers within `health_timeout`. When this host cannot issue the
+check at all (no descriptor, no automatic source port, no socket memory, or
+this host's own policy refuses its socket or connect) the
+outcome is unknown: it moves neither the rise nor the fall count, leaves the
+backend UP or DOWN as it was, and does not refresh the time of the last real
+result. The log says once per episode which check was not issued and why.
+An issued check whose answer this host could not read (its socket error
+could not be read, or a late look could not date it) is an unknown of the
+same kind, counted as `local_other` and logged every time.
+A connect refused at once with EPERM or EACCES comes only from this host:
+a seccomp filter, an LSM, a cgroup's connect hook, a netfilter rule that
+refuses the SYN or a `prohibit` route. It is an unknown, `denied`, and so is
+EPERM as a connect's completed error. Any other errno a connect returns at
+once that is not the network's answer (refused, network or host
+unreachable, timed out, reset, host or network down) is `local_other`. A
+connect that completes with EACCES stays a fail: that is also how an
+ICMPv6 "administratively prohibited" from any router on the way arrives,
+and the checker cannot tell the two apart.
+A check that finds no descriptor, source port or socket memory runs on the socket
+held for that (below), so such an unknown comes only while that one cannot be
+held either.
+
+A backend's last real result is **stale** once it is older than
+`2 x health_interval + health_timeout`, one missed round. Staleness is
+reported, in the log and on `/metrics`, and changes nothing else. The health
+series on `/metrics`, labelled by listener (`proto/address`) and the server's
+index in it:
+
+| Series | Meaning |
+|---|---|
+| `zl4_backend_up` | 1 while health says the backend is UP, whether or not the policy assigns it new work |
+| `zl4_backend_eligible` | 1 if the backend takes new assignments in this scrape's view of its listener: assignable under the view's policy generation and UP, or assignable while the listener fails open (#179). Not a record of which backend past connections reached |
+| `zl4_health_last_result` | `result` of the last real check (`pass`, `fail` or `none`), its `transport` and `target`. The check is a TCP connect, so `transport` is `tcp` on every listener: on a UDP listener it says nothing about a UDP response |
+| `zl4_health_last_result_age_ms` | age of that result; absent while there is none |
+| `zl4_health_stale` | 1 once that result is older than the bound |
+| `zl4_health_unavailable` | `reason` the latest check was not issued (`descriptor`, `source_port`, `send_resource`, `local_other`, `denied`), or `none` |
+| `zl4_health_checks` | counters by `outcome`: `pass`, `fail`, `unknown` |
+| `zl4_health_unissued` | the unknowns by `reason` |
+| `zl4_health_late_turns` | turns that began more than one `health_interval` after they fell due: a round missed while waiting for a slot or a resource |
+| `zl4_listener_fail_open` | 1 if every backend the view's generation assigns is DOWN in the same view, so new work falls back to those backends at their weights; an `assign=off` backend that is UP does not prevent it |
+| `zl4_health_in_flight` | per listener: checks in flight |
+| `zl4_health_waiting` | per listener: backends due and not yet started |
+| `zl4_health_oldest_wait_ms` | per listener: how long the oldest of those has waited |
+| `zl4_health_turn_wait_max_ms` | per listener: the longest any turn has waited since start |
+
+If every assignable backend is down the selector fails open to them rather
+than blackholing, and lets the connect attempt decide. This matches haproxy
+and nginx. Entering and leaving fail-open is logged, whether a health
+transition or a policy update caused it, as the bounded looks after a
+change see it (see [Routing-policy updates](#routing-policy-updates-179)): a
+change undone before any look is not logged. One scrape takes one view per
+listener (one policy generation, health read while no transition was in
+progress) for `zl4_backend_up`, `zl4_backend_eligible` and
+`zl4_listener_fail_open`; if health or the policy moved during every one of a few
+looks, health is rendered live and the other two are left out with a
+comment saying so.
+
+#### When descriptors or source ports run out (#171)
+
+Checks share the process's descriptors and the network namespace's automatic
+source ports with everything else. When UDP flows hold every descriptor zl4
+may open, or another program holds every free port, a check could not be issued,
+and an outage would go unseen for as long as that lasts. So zl4 holds one
+**check slot** for each address family it checks, for the whole process and
+without a setting: a TCP socket bound by number to a free automatic source port,
+from the start to the stop. Data that later fills the descriptor table cannot
+take its descriptor, and neither another program's `connect` nor its `bind` (with
+or without `SO_REUSEADDR`) can take its port.
+
+A check uses a socket of its own as long as there is one to be had, and the slot
+only when there is none. It returns the slot with `connect(AF_UNSPEC)`: the
+connection ends with a reset, which leaves no `TIME_WAIT` on the held port, and
+the socket, descriptor and port stay held for the next check. A late answer
+meets a socket that no longer expects it and is reset by the kernel. If the slot
+is busy, a check waits for it and keeps its place. Checks of the other address
+family do not wait with it.
+
+So however long the shortage lasts, every backend is still checked, one at a
+time for each address family in the worst case. Due checks go oldest first, so
+while one waits every other goes at most once, and a backend's turns are at most
+
+```
+round = the longer of its health_interval and health_timeout
+        + the health_timeout of every other checked backend of the family
+```
+
+apart, plus the checker's 50 ms tick for each. An outage is DOWN within
+`health_fall` x round + one `health_timeout`, a recovery UP within `health_rise`
+x round + one `health_timeout`. Only backends that do not answer use up their
+`health_timeout`; the others take a round trip. At the defaults (3 s, 1 s) up to
+three silent backends delay nothing. What is not checked in time is reported
+stale, never guessed: no check passes or fails without an answer or a deadline
+of its own.
+
+The slot is acquired once every listener and the stats endpoint are bound, and
+before any worker serves: the kernel hands it only a port no socket holds, so it
+never takes a port of theirs. If it cannot be had, the log says why (`no
+descriptor`, `no source port`, ...), and zl4 asks again every 50 ms. Until then a
+check that finds no socket spends its turn as an unknown with that reason. The
+log says which port it holds, and at the stop how many checks ran on it.
+
+| Series | Meaning |
+|---|---|
+| `zl4_health_slot_held{family}` | 1 while the slot is held. At 0, a shortage of descriptors or source ports leaves checks unissued |
+| `zl4_health_slot_checks{family}` | checks that ran on it because no other socket was to be had. Rising, the process is short of descriptors or source ports |
+
+A slot does not cover the network's own capacity, kernel memory for the
+connection (`ENOBUFS` still makes a check unknown), or a lost reset, which
+can cost the next check on that tuple a SYN retransmission. The `/metrics`
+endpoint has nothing in reserve: while data holds every descriptor it cannot accept a
+scrape. The scrape waits in the endpoint's listen queue; the endpoint asks
+again after pauses of 10 ms doubling to 500 ms rather than spinning, logs
+once that accepts are refused and once when they work again, and answers a
+queued scrape at most one pause after a descriptor is free. A stop is seen
+within 50 ms of a pause.
+
+The endpoint answers one client at a time. It waits up to 2 s for a
+client's request (one that sends nothing still gets the document), then
+gives the whole answer one 2 s budget, by the monotonic clock, however
+slowly the client reads; partial writes do not renew it. Waits use poll(2)
+on a nonblocking socket, which needs no socket option the kernel could
+refuse, in slices of at most 200 ms; the stop flag is checked between
+slices and before every write, and once the stats thread sees it, it drops
+the client. That bounds the stats thread's own wait after a stop, not how
+soon the thread is scheduled or the process exits. A
+client's silence or departure is not logged; a scrape zl4 itself fails to
+answer (a failed poll, read or write) is logged as an error once, and again
+when a scrape is answered.
 
 ### Timers
 
@@ -342,49 +1282,380 @@ points at it.
 
 ### Graceful shutdown
 
-On `SIGTERM`/`SIGINT`/`SIGQUIT` (delivered via `signalfd` to the main thread,
-with the signal blocked in every other thread so only one observes it):
+On `SIGTERM`/`SIGINT`/`SIGQUIT` (read through a `signalfd` by the main thread,
+the only one that acts on it; the others let the signal in only to start the
+stop's deadline, below, and pass it on):
 
-1. Listening sockets are shut down and closed. New connections are refused
+1. Listening sockets are shut down at once, and closed as soon as the ring has
+   taken what was queued on them. New connections are refused
    immediately; pending SYNs are handed to the rest of the reuseport group
    rather than reset.
 2. Established TCP connections keep running until they finish.
-3. Anything still alive after `drain_timeout` is closed.
+3. Anything still alive after `drain_timeout` is ended, reset if it still has
+   bytes to pass on (see "How a relay ends"). What peers had sent by then is
+   read, and passed on as far as its peer takes it, before that is judged,
+   however long zl4 itself was held up. The worker does this at the deadline
+   itself, under load up to 100 ms later (see "Idle timeouts"): a draining
+   worker's wait ends by its drain deadline and by the bound in step 4,
+   whatever `tick` is, so a `tick` longer than the grace does not push the
+   close onto the lap that gives up. A deadline that has
+   already passed when the worker waits (a zero `drain_timeout`, or a lap
+   that ran late) ends the wait at once.
+4. A worker releases its memory only once every operation it gave the kernel
+   has posted its final completion: connections and sessions, and also each
+   listener's accept or receive, the wake read, every cancel and connect
+   deadline, and last its own tick. A cancel's completion is not its
+   target's. A cancel the ring refused is asked for again on the drain's
+   next lap, which then comes within a millisecond, not at the next tick.
+   A worker still waiting 2 s after it closed what was left at the drain
+   deadline gives up, however late it came to that: it keeps its memory, and
+   the process exits 1 (`fatal: WorkerUnsettled`) instead of reporting a clean
+   stop (#189). If every enter of the ring fails, it gives up 2 s after the
+   deadline (`EBUSY`, `EINTR`), or after 65 of them (any other error, `fatal:
+   WorkerRingUnusable`).
+   This grace is worker-local: the worker checks it only when it observes
+   the stop and returns from its own system calls. A worker blocked inside
+   one never reaches it; what bounds the process then is `stop_timeout`,
+   below. The 2 s value is a candidate awaiting owner review, not a settled
+   policy.
+
+**`stop_timeout`** bounds the whole stop (#191): the time from the first stop
+request, a signal or a failure inside zl4 such as an unusable ring, to the end
+of the process, whatever zl4's own threads do. It covers the drain, the grace,
+the health and stats threads, and a stop that arrives while the start is still
+staging its workers. The default is `drain_timeout` + 5 s: it cuts only what is
+already past the drain and the 2 s grace. The plan refuses a `stop_timeout`
+that does not leave 500 ms past `drain_timeout`, for `-t` and a start alike.
+
+Two kernel timers hold it, armed together by whichever thread first sees the
+request, once: a later signal neither shortens nor extends the stop.
+
+- 250 ms before `stop_timeout`, main, wherever it waits, cuts the stop: it
+  removes the run's policy socket path, writes one `[error] stop cut at its
+  deadline` line and exits with status 3. The line names the thread main waited
+  for and the TCP connections, UDP sessions and datagrams still held by the
+  workers' last counts. They are lost: connections are closed by the kernel and
+  unsent data is dropped. What a peer received is not known to zl4, and a peer
+  may read an end of stream after only a part.
+- At `stop_timeout` the kernel kills the process (`SIGKILL`, so the wait status
+  is signal 9, or 137 from a shell). This is what is left when main itself is
+  stopped or asleep in a system call. Nothing is logged after `shutting down`,
+  if that, and the policy socket path stays: the next start refuses it until
+  someone removes it. The same status is what an operator's `kill -9` or the
+  OOM killer leaves.
+  As PID 1 of its PID namespace, a container's entry point, zl4 cannot be
+  killed from inside: the kernel drops the signal. The timer then sends one
+  that any zl4 thread can take, and that thread exits with status 137. This
+  covers less than `SIGKILL`: it needs one thread that can run, so with every
+  thread stopped or asleep in the kernel the process stays until the container
+  runtime kills it from outside. Under an init (`docker run --init`) zl4 is
+  not PID 1 and has the full bound.
+
+The end of the process is not proof of a delivery or of a free port (see
+`start_wait` in *Build*). Nor can anything inside a process bound every stop:
+if all of its threads were stopped or frozen (`SIGSTOP`, a frozen cgroup)
+before the request, none sees it; a thread in uninterruptible sleep dies only
+when it wakes; a core dump being written is not covered; and a debugger that
+does not reap a thread it traces keeps the process from being reaped. Keep the
+service manager's own limit (`TimeoutStopSec=`, 90 s by default) above
+`stop_timeout` for those. Where it is shorter, 10 s for `docker stop`, it is
+what ends the stop, with signal 9: raise it, or lower `drain_timeout`.
 
 UDP sessions end when the drain begins. Their replies leave on the listening
 socket, which step 1 closes, so a session kept open would relay nothing and
 only hold the stop until `drain_timeout`. A reply zl4 has already received is
 sent first. One the server sends afterwards is not delivered: see ADR-0008.
 
+Once a worker's listeners are withdrawn it logs `worker N: listeners
+withdrawn`: the worker has closed its listener descriptors and seen the final
+completion of every accept or receive armed on them. This does not say when
+the port is free. A submitted UDP reply can still hold the socket, as can
+another worker or the supervisor. Check availability with a real replacement
+bind (and listen for TCP), not the log line or the pool counts. The endpoint
+claim still keeps another zl4 run off that port until this one exits (#175):
+restarting zl4 on the same port interrupts the service between the old run's
+withdrawal and the new run's start.
+
+### Borrowed listeners
+
+A supervisor can bind and listen on a TCP socket itself and pass it to zl4
+with the `sd_listen_fds(3)` protocol: the socket at descriptor 3 (and on),
+`LISTEN_FDS` saying how many and `LISTEN_PID` set to zl4's own pid. zl4 then
+borrows the listener whose `listen tcp` block names that address: it binds
+nothing there, changes none of the socket's options, and its workers take
+their own references to it. At a stop each worker cancels its own accept and
+closes its own reference, but does not shut the socket down, so the socket
+keeps listening for the supervisor. Connections that arrive while no run
+accepts wait in its backlog, and the next run the supervisor passes the
+socket to accepts them. A connection the old run's accept takes before its
+cancel lands is relayed by the old run, as its drain allows. Listeners zl4
+binds itself are shut down as above, whoever else holds them.
+
+This is not a live takeover. The borrowing run still holds the port's
+endpoint claim, so the next run is refused until the old one has exited, and
+connections the old run accepted end with its drain. The start is refused
+(exit status 2) before serving any listener if a passed socket is not a
+listening TCP stream, matches no `listen tcp` block, or has `IPV6_V6ONLY`
+on for `[::]`. This wildcard must accept both IPv4 and IPv6; a specific
+IPv6 address such as `[::1]` need not.
+zl4 must be able to read the required options, including `SO_PROTOCOL` and
+`TCP_NODELAY`, and to mark each passed descriptor close-on-exec
+(`fcntl(F_SETFD)`). `nodelay` must agree with the socket's `TCP_NODELAY`.
+`defer_accept`, `fastopen`, `rcvbuf`, `sndbuf`, `notsent_lowat`,
+`transparent` and `reuseport_steer cpu` are refused. On a refusal zl4 leaves
+the inherited sockets untouched. A worker
+whose ring becomes unusable cannot cancel its accept: it lets go of
+its descriptor, unless an entry its ring never took names it, says so, and
+its ring's reference lasts until the process exits.
+
 The `signalfd` is the only way a signal reaches zl4, so zl4 refuses to start
 without one: with the signals blocked and nothing reading them, only `SIGKILL`
 could end the process, and that drains nothing. A seccomp profile written for
-zl4 must allow `signalfd4`.
+zl4 must allow `signalfd4`, and `poll` or `ppoll`: the start asks the very
+poll the wait makes (two descriptors, 200 ms), so a profile that refuses it
+refuses the start. That one poll answers at once, so it does not delay the
+start. If the poll fails later, while zl4 serves, no stop signal is read until
+it works again: the log says so once, with the errno, and once more when it
+works again. zl4 keeps serving meanwhile and asks again every 200 ms; it does
+not exit on its own for that. A stop asked meanwhile starts no drain, because
+main never reads it; another thread sees it, and the run serves on until
+`stop_timeout` cuts it (status 3).
 
 ### Exit status
 
 | Status | Meaning | A supervisor should |
 |---|---|---|
 | 0 | Stopped by `SIGTERM`, `SIGINT` or `SIGQUIT`, after the drain above. Also `-t`, `-h` and `-V`. | leave it stopped |
-| 1 | The start was refused (kernel, io_uring policy, bind, signals), or a worker's ring became unusable while running. The log's `fatal:` line names which. | restart it |
-| 2 | The command line or the configuration is wrong. | not restart it |
+| 1 | The start was refused (kernel, io_uring policy, endpoint claim, a socket still bound after `start_wait`, bind, signals), a worker's ring became unusable while running, or a stop could not show that every kernel operation had finished (`WorkerUnsettled`). The log's `fatal:` line names which. | restart it |
+| 2 | The command line or the configuration is wrong, or the inherited sockets (`LISTEN_FDS`) do not match it. | not restart it |
+| 3 | A stop had not settled 250 ms before `stop_timeout` and main cut it; the log's `stop cut at its deadline` line says what it waited for and what was held. | treat the stop as failed: work was cut. A new start needs nothing cleaned up |
+| signal 9 (137) | Not zl4's own exit, except 137 as PID 1 of a container. After a stop request it is `stop_timeout` ending a process whose main thread could not act; otherwise an operator or the OOM killer. | treat it as failed, and remove the `policy_socket` path, if one is configured, before the next start |
+
+Status 0 after a stop means everything settled: every connection finished or
+was closed at `drain_timeout`, which the log counts (`drain deadline reached,
+closing N connections`), and every kernel operation posted its completion. It
+does not mean every connection finished by itself.
 
 A worker whose ring becomes unusable stops the whole proxy: the other workers
 drain as for a signal, and the process then exits 1, not 0. Under systemd that
-is `Restart=on-failure` with `RestartPreventExitStatus=2`.
+is `Restart=on-failure` with `RestartPreventExitStatus=2`. If another thread
+never returns, `stop_timeout` ends that stop too, with status 3 or signal 9.
+
+### Required facilities at startup (#177)
+
+What the configuration asks for must work before zl4 serves, or the start is
+refused with status 1 and an `[error]` line that names the facility and the
+errno:
+
+- the stop signals (`signalfd`, and the poll that waits for them) and the
+  stop's deadline (`timer_create`, `timer_settime`, `rt_sigaction`,
+  `rt_sigpending`, `tgkill`);
+- `stats`: its socket and the memory for the largest document it can render,
+  had before any worker is staged. A taken, privileged or absent address
+  refuses the start; it is never "stats endpoint disabled". Then a test of
+  a scrape's client I/O, on two transient descriptors of a private AF_UNIX
+  socketpair (never the listener or its queue, and counted nowhere): the
+  same wait, request read and answer writes a scrape uses must read back
+  the whole test request and deliver the whole test answer within the
+  client bound, or the start is refused naming the call, its errno and the
+  bytes it moved. Then the listener itself: one poll of it and one
+  `accept4` with the flags a scrape's accept uses. Nothing queued (EAGAIN)
+  shows the accept works; a client already queued, one that connected
+  while the run was staged, is kept and answered once the run serves. An
+  accept refused (by a seccomp profile, say) refuses the start, and so
+  does one that meets a shortage (EMFILE, ENFILE, ENOBUFS, ENOMEM), said
+  as a shortage: an accept that did not work is not verified. These prove
+  the calls work when the start asks them, not on a TCP client's socket
+  and not later: a refusal first met by a real scrape after activation is
+  logged once and outlived, not a refusal;
+- `health`: the checker's memory and, for each address family the checks
+  use, a TCP socket, a connect on it and its socket error read back, had
+  before any worker is staged, and its thread. The connect is to
+  AF_UNSPEC: it reaches no address and sends nothing, so it needs no
+  backend, and a profile that refuses `socket` or `connect` refuses the
+  start, naming the call and errno. A policy that refuses only some
+  destinations (a netfilter rule, a cgroup connect hook, a `prohibit`
+  route) is not seen here; the checks meet it, each an unknown (`denied`),
+  never a fail;
+- the stats endpoint's thread;
+- the listening sockets' required options: `SO_REUSEADDR` (TCP only: on a UDP
+  port it would let any local user bind the port too and receive every
+  datagram), `SO_REUSEPORT`,
+  dual-stack on IPv6, `freebind`, `transparent` (`IP_TRANSPARENT` needs
+  `CAP_NET_ADMIN` or `CAP_NET_RAW` in the network namespace) and wildcard
+  UDP's packet info.
+
+A refusal after the workers are staged releases them unserved (see
+"Shared-nothing workers"), joins the auxiliary threads and closes what they
+had. The auxiliary threads start gated: no probe is sent and no scrape is
+answered before activation, which also logs `stats endpoint on`.
+
+Listener tuning is best-effort: `rcvbuf`, `sndbuf`, `nodelay`,
+`defer_accept`, `fastopen` and `notsent_lowat`. A refused one is one named
+warning, for example ``listen tcp 127.0.0.1:80: `fastopen 16` not applied:
+setsockopt TCP_FASTOPEN refused with NOPROTOOPT (errno 92); serving without it
+(best-effort tuning)``, and the socket serves without it. A listener's
+`rcvbuf`, `sndbuf` and (TCP) `notsent_lowat` are also asked on each flow's
+upstream socket, the same way; an adjustment or refusal there is named once
+per run, ``upstream sockets: `rcvbuf 3221225472` adjusted: ...``, not once
+per flow. So is a refusal of what `nodelay on` and `keepalive on` ask on each
+TCP flow's upstream socket, once per kernel option (`TCP_NODELAY`,
+`SO_KEEPALIVE`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`), and of the
+`IP_LOCAL_PORT_RANGE` every TCP upstream socket asks (see "UDP"), for example
+``upstream sockets: `nodelay on` not applied: setsockopt TCP_NODELAY refused
+with NOPROTOOPT (errno 92); ...``; the flow goes on without it.
+"Once per run" is two process-wide atomic flags per upstream kernel option
+in `src/sys.zig`, one for an adjustment and one for a refusal, set by
+whichever worker meets the deviation first; ADR-0002 records them.
+
+What #177 does not change: what staging hides. The kernel still completes
+TCP handshakes and queues datagrams on a staged listener and on the bound
+stats socket before activation; a refused start resets them.
+
+### Activation
+
+Once the workers, the stop signals, health and stats are all staged, one
+decision lets them serve (#178). The run ends in one of four ways, each
+said apart:
+
+- **Refused before serving**, status 1: a required facility failed, or a
+  plan relying on fixed capacity lost a worker. `fatal: <reason>` and
+  `start refused before serving`. Nothing was relayed, checked or answered;
+  staged workers and auxiliaries are joined and released, and inherited
+  listeners are closed by this process, never shut down, so their holder
+  keeps serving.
+- **Stopped before serving**, status 0: a stop signal arrived while the
+  run was staged and was seen by the decision. `stopped before serving: signal N ...`; the same release.
+- **Serving**: exactly one receipt, `serving: N/M workers running; health
+  checks of K server(s); stats endpoint on http://.../metrics (the address
+  bound: for port 0, the port the kernel chose; or no stats
+  endpoint); stop signals read through signalfd ...`, logged before any
+  worker, check or scrape is let go. A signal after it is a normal stop
+  (`shutting down`, drain, status 0).
+- **Failed after serving**, status 1: `fatal: <reason>` and `failed after
+  serving`, for example a worker's unusable ring.
+
+A stop at any of these points that has not settled in time ends at
+`stop_timeout` instead (status 3 or signal 9, above); one cut before serving
+says `Nothing was served`.
+
+These receipts are written at every `log` level, `log err` included, and so
+are `shutting down`, each worker's `draining`, `listeners withdrawn` and
+`drain deadline reached` lines, `stop cut at its deadline`, `start waited`,
+`partial start` and a tuning knob refused or adjusted (a `rcvbuf`, `sndbuf` or other request
+larger than setsockopt's int is asked as 2147483647 and said so; if the
+kernel then refuses it, the line names both the configured value and the
+2147483647 refused). Receipts
+keep their `[info ]` tag and deviations their `[warn ]` tag.
+
+Which writes can wait for stderr's reader depends on what stderr is,
+checked once at the start (`-t`, `-h`, `-V` and `--update` write as before):
+
+* **A pipe** (a FIFO), when `/proc/self/fd/2` can be opened: written
+  through a non-blocking description of its own, so no zl4 thread waits
+  for the reader.
+* **A socket** (for example journald's stream): written with
+  `MSG_DONTWAIT`, likewise.
+* **A regular file, a terminal, `/dev/null` or any other kind**: written as
+  before, blocking. A file has no reader to wait for, but a write can wait
+  on its storage; a terminal can stop output (`^S`) and so hold any zl4
+  thread, the stop included. Running with a terminal as stderr is not
+  covered.
+* **A pipe zl4 cannot reopen** (no `/proc`, the reader gone) or **stderr
+  whose kind cannot be read** (statx refused): written blocking, and zl4
+  says so with a `[warn ]` line at every log level. That case is not
+  covered either.
+
+In the covered cases the descriptor's status flags are never changed:
+whoever started zl4 shares them. No thread waits for another thread
+writing a line either. A thread copies its line, then claims room with a
+strong compare-and-swap, at most 1024 attempts (a strong swap fails only
+when another thread's claim moved the store's tail first; past that its
+line is dropped and counted), and marks it written. The same swap takes
+the count of lines dropped since the last claim, so that count is written
+in this line's record, ahead of it, even if a later line's writer
+finishes first. It then writes kept
+lines out only if no other thread is doing so, and otherwise leaves them
+to that thread and returns. The thread writing them out writes no further
+than the store's end as it was when it began, plus at most one record of
+its own for a count no line took, which it adds only where the store's
+end still is, and looks again at most eight times for lines marked
+meanwhile; it stops at a line another thread has claimed but not yet
+marked, and when the reader has no room. So a thread
+stopped while it holds a claim or writes lines out (descheduled, traced)
+holds back later lines, not threads: they are kept until it runs again
+and the main thread's next check, or past the store dropped and counted.
+A write interrupted by a signal is retried at most four times, then the
+line is kept. A line the reader has no room for is
+kept, in order, and goes out with the next line written or the main
+thread's next periodic check while the run serves. What is kept is
+bounded by a fixed store (currently 256 KiB, not a promised size); past
+it, lines are dropped and counted, and a `[warn ] N log line(s) were
+dropped here` record takes their place in the order, once per gap: ahead
+of the first line kept after them, or on its own once the reader has
+taken everything kept. Drops past 65535 in one gap, or of a line whose
+writer lost every attempt, are counted aside and go with the next count
+written, which can then come after a line kept later than they were
+dropped. At
+exit zl4 writes only what the reader has room for at that moment and
+does not wait. So a stalled reader cannot hold the activation, the stop
+or an update's answer, but it does not get the lines it did not read: a
+receipt says what happened when it arrives, and its absence proves
+nothing. The exit status, the listeners, the peers and the stats endpoint
+(`zl4_workers_configured`, `zl4_workers_started` and `zl4_workers_serving`
+among them) are the evidence that does not depend on a reader.
+
+The ingress guarantee is zl4's, not the kernel's. Activation gates what
+zl4 does: before it, no byte is relayed, no check is sent and no scrape is
+answered. It cannot stop the kernel from completing TCP handshakes and
+queueing datagrams on listeners bound while staged: the kernel may do so.
+After the receipt the workers take what waits; that is not a delivery to a
+backend. On a refusal or stop before serving, closing the listeners this
+run bound resets or drops what waits on them; an inherited listener is only
+closed by this process, never shut down, and what waits on it stays with
+its holder.
+
+The decision reads the stop signals once more. If that read cannot be
+verified (a failed poll, an error or hangup flag, ready without data, a
+failed or short read) the start is refused before serving, naming the
+failure (`the activation decision could not verify the stop signals`);
+an interrupted call is asked again. A promise that no client is even accepted before the receipt
+needs an exposure gate outside zl4 (a firewall rule or a load balancer
+that waits for the receipt). zl4 makes no such promise itself.
 
 ---
 
 ## Kernel requirements
 
-zl4 supports Linux **6.12** and newer, and recommends **6.18.60** or newer
-(ADR-0027). CI runs the full test suite on both, and performance is measured on
-the recommended kernel.
+zl4 is made for one platform: **Debian 13 with Linux 7.3.y, now 7.3.11**
+(ADR-0027). CI runs the full test suite on that kernel, and performance is
+measured on it. Below 6.17 zl4 refuses to start; from 6.17 to 7.2 it starts and
+says that it is not tested there.
+
+Debian 13 itself has 6.12. The kernel is Debian's own build of 7.3.11: four
+packages from sid (`linux-base-`, `linux-binary-`, `linux-modules-` and
+`linux-image-7.3.11+deb14-<arch>`), with `linux-base` from trixie-backports.
+Use the standard kernel, not the `cloud` one, which has no driver for most
+physical network cards. Once trixie-backports has 7.3.11 or later, that will
+do. An apt pin keeps it at 7.3; the file's name must end in `.pref`:
+
+```
+# /etc/apt/preferences.d/zl4-kernel.pref
+Package: linux-image-* linux-base-* linux-binary-* linux-modules-* linux-headers-* linux-kbuild-* linux-perf
+Pin: version 7.3.*
+Pin-Priority: 990
+
+Package: linux-base bpftool
+Pin: release n=trixie-backports
+Pin-Priority: 990
+```
 
 At startup, before any worker exists, zl4 checks what the kernel's io_uring can
 do; it does not read the version string. It sets up a ring with the flags every
-worker ring uses, lists the opcodes, and submits one NOP and waits for it, so a
-policy that refuses `io_uring_enter` or `io_uring_register` is caught there too.
+worker ring uses, requires the setup's `IORING_FEAT_EXT_ARG` bit, lists the
+opcodes, and submits one NOP and waits for it, so a policy that refuses
+`io_uring_enter` or `io_uring_register` is caught there too. It asks once
+whether a multishot receive can be given a limit.
 On the same ring it checks each optional kernel feature a knob turns on: the
 opcodes for `zerocopy_min`, the setup's feature bit for `recv_bundle`, and for
 `napi_busy_poll` a registration with the settings every worker will use. The
@@ -394,41 +1665,38 @@ workers rely on that check and do not repeat it.
   start and says which one, with the errno and the fix.
 - If an optional kernel feature a knob turns on is missing, zl4 refuses to
   start and names the knob.
-- If the kernel is older than 6.12 but has every core kernel feature (for
-  example a vendor kernel with backports), zl4 starts and logs that the kernel
-  is unsupported.
+- If the kernel is older than 7.3 but has every core kernel feature, zl4 starts
+  and logs that the kernel is unsupported.
 
 | Feature | Since | Kind |
 |---|---|---|
+| `IORING_ENTER_EXT_ARG`: a draining worker's wait bounded by its deadlines | 5.11 | core |
 | Provided buffer rings, multishot accept | 5.19 | core |
 | Multishot `recv` (TCP relay) and `recvmsg` (UDP listener), `SINGLE_ISSUER` | 6.0 | core |
 | `DEFER_TASKRUN`; UDP replies sent with their address on `IORING_OP_SEND` | 6.1 | core |
+| A limit on what a multishot receive takes in all (`optlen`): 16 full buffers of a TCP stream, then the others' turn (ADR-0004) | 6.17 | core |
 | `zerocopy_min`: `SEND_ZC` / `SENDMSG_ZC` | 6.0 / 6.1 | optional |
 | `zl4_zc_copied`: `IORING_SEND_ZC_REPORT_USAGE`, asked on every zero-copy send | 6.2, and 6.1.y from 6.1.2 | with `zerocopy_min` |
 | `napi_busy_poll`, `napi_prefer_busy_poll`: `IORING_REGISTER_NAPI` | 6.9 | optional |
 | `recv_bundle`: `IORING_RECVSEND_BUNDLE` | 6.10 | optional |
 | `napi_tracking static`: `IO_URING_NAPI_TRACKING_STATIC` | 6.13 | optional |
 
-Core kernel features are used unconditionally, so the code needs 6.1 at the
+Core kernel features are used unconditionally, so the code needs 6.17 at the
 very least. An optional kernel feature is used only when its knob is on. If
 the kernel cannot provide it, zl4 refuses the knob at startup; it never
 ignores it silently. Defaults do not depend on the kernel.
 
-Known issues by version. These are documented, not enforced, because vendor
-kernels backport fixes into older sublevels:
+Known issues by version. These are documented, not enforced:
 
-- **Before 6.12.115, 6.18.60 and 7.2.14**, a multishot poll can lose a retry
-  wakeup (`937d38dcacd6`). Every multishot receive and accept depends on that
-  wakeup.
-  - Upstream 7.0.y reached end of life without the fix.
-  - Ubuntu 26.04's 7.0.0-42.42 does not carry it either.
-- **`recv_bundle` on 6.12.y below 6.12.36**: bundles never form, because the
-  retry chain arrived in .36. The symptom is a bundle span of exactly 1.0
-  (ADR-0020).
-- **`napi_tracking dynamic` before 6.12.115, 6.18.60 and 7.2.14**: tracked
-  NAPI ids never expire (`9c151648780d`).
-- **6.1**: there is no inline multishot retry cap (`76b367a2d831`, in 6.6.y
-  from 6.6.17), so one flooding connection can monopolise a worker.
+- **Before 7.3.2**, a multishot poll can lose a retry wakeup (`937d38dcacd6`,
+  7.3.1), on which every multishot receive and accept depends, and the worker's
+  own wakeup can be lost (`8257f6ec45ee`).
+- **Before 7.3.9**, a ring can be freed too early as its worker ends
+  (`0e433c705aff`).
+- **`recv_bundle` before 7.3.10**: a bundle can end early (`493c20769696`).
+- **`napi_tracking dynamic` before 7.3.2**: tracked NAPI ids never expire
+  (`9c151648780d`).
+- **7.4** is not tested.
 
 ### Deployment: io_uring must be allowed
 
@@ -606,12 +1874,13 @@ stock does here — and on an RSS NIC it is the mechanism that would create that
 alignment.
 
 **Memory per worker** is roughly `buffers × buffer_size` for the relay arena,
-plus about 136 bytes per connection slot and 92 per UDP session slot. Default
+plus about 160 bytes per connection slot and 92 per UDP session slot. Default
 settings come to ~256 MiB of arena per worker at 8192 × 32k. Reduce `buffers`
 before reducing `buffer_size` if memory is tight; small buffers mean more
 completions per megabyte.
 
-**`recv_high`** bounds how much one connection can hold — unsent backlog and
+**`recv_high`** bounds how much one connection can hold in each direction, in
+bytes and in the buffers they take (see "Flow control") — unsent backlog and
 zero-copy-pinned bytes both, so the sizing rule is honest with `zerocopy_min`
 set. The product of `recv_high` and your expected number of
 simultaneously-backlogged connections should stay well under the arena size,
@@ -714,7 +1983,7 @@ every queue. **Static is
 the recommended mode wherever `napi_busy_poll` is on and the kernel allows
 it**: the numbers stay inside the spread and the polled set stops depending
 on traffic history. The default stays `dynamic`: `static` needs 6.13, above
-the 6.12 floor, and defaults do not depend on the kernel (ADR-0027).
+the floor of then, and defaults do not depend on the kernel (ADR-0027).
 
 **System limits** worth raising for large deployments:
 
@@ -745,15 +2014,23 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 |---|---|
 | `zl4_conns_active` | Should return to zero when idle. A drift means leaked state. Decremented when close *begins*, so it cannot see a connection stuck closing — that is `zl4_conns_live`'s job. |
 | `zl4_conns_live` | Connection objects not yet reclaimed by the pool, `.closing` ones included. Also zero when idle; if `conns_active` is zero and this is not, connections are stuck waiting on completions that never arrive (see issue #21). |
-| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for the ring to have headroom rather than failing again (#28, #125). |
+| `zl4_buf_exhausted` | Receives that ran short of a buffer, TCP and UDP alike: an `ENOBUFS` completion, or a receive due while every buffer was held, which parks; an `ENOBUFS` whose re-arm parks counts once. Check `zl4_zc_held_*` and `zl4_backpressure` before raising `buffers`: slow zero-copy receivers pinning the arena look identical from this counter alone, and a bigger arena feeds them instead of fixing them. Only with those quiet does sustained height mean the arena is undersized. A parked receive waits for a free buffer rather than failing again (#28, #125), and a receive that queues behind parked ones while buffers are free is not counted (#183). |
+| `zl4_timeouts` | TCP relays and UDP sessions ended by `idle_timeout`: their peers were silent for all of it. A TCP relay that still held bytes for a peer that took none is reset, not closed (see "Idle timeouts"). |
+| `zl4_local_waits` | Idle deadlines that passed while zl4 itself was what the relay or session waited for: something its peer had sent was still unread for want of a buffer, or received and not sent because the ring refused it. The peer is not idle, so the relay is kept (see "Idle timeouts"). A relay counts once per `idle_timeout` it is kept. Rising means zl4 is short, most often of `buffers`. |
+| `zl4_local_wait_closed` | TCP relays ended at such a deadline all the same, because they also held buffers for a peer that had taken none of the bytes for `idle_timeout`. What waited unread was not relayed, so both peers are reset. Not in `zl4_timeouts`. |
 | `zl4_backpressure` | Receives paused by `recv_high`. Normal under bulk load. |
 | `zl4_connect_failed` | Upstream connects that exhausted their retries. |
-| `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. Routine; rises with client churn. |
+| `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. The other peer is reset too (see "How a relay ends"). Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
-| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, backlogged, or lost to a signal on send. |
+| `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (this host had no local source port, the automatic range `net.ipv4.ip_local_port_range` being full, counting every other program's sockets, or no source address; while there is none the worker asks the kernel only now and then, see "UDP"; if it keeps growing, widen the range or move other port users off it; #168), `connect` (the backend's: also in `zl4_connect_failed`), `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, or the run waits after its start because it does not know what an earlier one used; #187) and `source_port_limit` (the listener has as many source ports as its `max_source_ports` allows; #167). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `reuse_distance` and `source_port_limit` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot until its last one; and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
+| `zl4_udp_ports_resting` | Source ports of ended UDP flows that no flow may have yet (`udp_reuse_after`, see "UDP"), each with its socket and descriptor. Added to `zl4_udp_sessions_active` and `_retiring` it is what zl4 holds of the automatic range (#187). |
+| `zl4_udp_source_ports{listener}` / `zl4_udp_source_ports_max{listener}` | Only for a listener with `max_source_ports`: the source ports it has now over all workers, for flows being opened, open or retiring and at rest, and its limit (see "UDP"). At the limit its new flows are refused as `zl4_udp_flows_refused{reason="source_port_limit"}` (#167). |
+| `zl4_udp_ports_rested_again` | Times a resting port turned out to have received a datagram and started its rest again: a backend answers later than its flows live, or keeps sending to one that is over. Each is a datagram that without the rest could have reached another client (#187). |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
-| `zl4_cq_overflow` | Completions the kernel had to stash. Non-zero means the ring is undersized: raise `sq_entries`. |
-| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused object work is retried on ticks; continued refusal can stall it across multiple ticks. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
+| `zl4_cq_overflow` | Completions the kernel **lost**: the queue was full and it had no memory to keep them aside, which it does otherwise without a count. Should always be zero. What a lost one belonged to (a buffer, a descriptor, a listener's receive) is not given back: restart, and raise `sq_entries`. |
+| `zl4_sq_full` | Submissions the ring refused even after the worker submitted. Should always be zero. Refused work is asked for again within milliseconds, until the ring takes it, and stalls for as long as the ring refuses; each such retry that is refused counts here too. Refused datagrams are dropped and counted in `zl4_udp_dropped`. |
 | `zl4_cqes` / `zl4_enters` | Completions per syscall. Higher is better; this is the batching ratio. |
 | `zl4_stale_gen` / `zl4_stale_free` | The lifetime machinery's second line of defence firing: a completion from an earlier life of a reused slot (`stale_gen`), or one naming an object back on the freelist (`stale_free`). **Both must be zero.** Non-zero means a submission escaped reference counting: report it as a bug with the log around it. |
 | `zl4_zc_held_up` / `zl4_zc_held_down` | Payload bytes pinned by in-flight zero-copy sends awaiting their notification, per relay direction. Only non-zero with `zerocopy_min` set. Counted inside the `recv_high` backlog bound (since the issue #20 fix), so this gauge shows how much of a direction's bound is pins rather than unsent backlog. |
@@ -768,22 +2045,75 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 worker, so a skewed deal from the reuseport hash shows up in the metrics
 rather than only under external CPU sampling.
 
+### Reconciling UDP work
+
+Use quiescent scrapes from the same process, or its final counters. A scrape
+reads independent worker counters, not an atomic snapshot. `direction="up"`
+is client to backend; `down` is backend to client. For each direction, take
+changes in the following `zl4_udp_` series, summing only the reasons within
+one series:
+
+```
+received = rejected + packets_up (or packets_down)
+packets_up (or packets_down) = local_completed + failed + cancelled + change in pending
+```
+
+* `received` counts datagrams taken off a socket, even empty and oversized
+  ones. `rejected{direction,reason}` partitions pre-queue losses into
+  `oversized`, `malformed`, `admission`, `closing`, `submission`,
+  `early` (`down` only: on the flow's upstream socket before
+  its first request was sent). `flows_refused` breaks down `admission`.
+  A refused send is shed, never retried. A parked receive hasn't taken
+  another datagram yet.
+* `packets_up` and `packets_down` keep their original **queue-time** meaning,
+  as do UDP contributions to `zl4_bytes_up` and `zl4_bytes_down`. `pending`
+  counts queued sends still awaiting their own completion, including empty
+  ones. `local_completed` means the kernel returned exactly the payload length;
+  **none of these series means the peer received anything**.
+* `failed{direction,reason}` partitions terminal send failures into
+  `message_size`, `send_buffer_full`, `local_resource`, `interrupted`,
+  `socket`, `short`. `send_buffer_full` is a datagram that found no room
+  in the send buffer of the socket it leaves on, the listener's or its flow's:
+  it does not wait there, and it is not in `io_errors`. What the kernel drops
+  after it took a datagram, in a device's queue for one, zl4 cannot see.
+  `cancelled` counts a send's own cancellation result. Legacy `dropped`
+  overlaps all rejections, `send_buffer_full` and interrupted sends; `oversized`, `io_errors`
+  and the refusal counters are not extra losses. `receive_cancelled` and
+  `receive_errors{direction,reason}` (`buffers`, `interrupted`, `refused`,
+  `socket`) describe operations, **not** datagrams. For instance, ICMP can
+  arrive after a locally completed send.
+* `kernel_drops_observed` counts sampled socket drops (`SO_MEMINFO`) outside
+  this ledger. Each worker visits one listener and one session slot per tick
+  in rotation and samples again before closing. The count is a lower bound:
+  unsampled sockets or intervals, multiple 32-bit wraps and losses after the
+  last sample are unknown. No series until the first successful sample in
+  that direction; never fill an absent value with zero. `kernel_drop_samples`
+  and `kernel_drop_sample_errors` count successful and failed reads. They
+  don't establish coverage of every socket or count end-to-end loss.
+
 ---
 
 ## Layout
 
 | File | Contents |
 |---|---|
-| `src/main.zig` | CLI, shared state, auxiliaries, signals |
+| `src/main.zig` | CLI, auxiliaries, signals, the shutdown order |
+| `src/plan.zig` | The run plan: endpoint coverage, workers, steering, and the shared state built from it |
+| `src/claim.zig` | Endpoint claims taken before any public bind, and what they do not protect |
+| `src/inherit.zig` | Listening sockets borrowed from the parent (`LISTEN_FDS`), and what borrowing is not |
+| `src/stop_deadline.zig` | `stop_timeout`: the kernel timers that end a stop, and main's receipt of a cut |
 | `src/workers.zig` | Worker startup, readiness barrier, steering, shutdown ownership |
 | `src/worker.zig` | Event loop, completion dispatch, `user_data` encoding |
 | `src/tcp.zig` | TCP relay state machine |
 | `src/send_pipeline.zig` | A relay direction's send side: backlog, zero-copy slots, releases |
 | `src/udp.zig` | UDP session relay and flow table |
+| `src/port_search.zig` | How often a worker asks the kernel for a source port once ports are short |
+| `src/reuse.zig` | When a UDP source port may carry another flow: resting ports, their last use for the next run, and a listener's limit of ports |
 | `src/bufring.zig` | Relay arena and provided-buffer ring |
 | `src/pool.zig` | Slab pool, timing wheel, PRNG |
 | `src/upstream.zig` | Backend state and load balancing |
 | `src/health.zig` | Active probing |
+| `src/control.zig` | The sockets that health checks hold in reserve |
 | `src/proxyproto.zig` | PROXY protocol v1/v2 |
 | `src/config.zig` | Configuration model and parser |
 | `src/metrics.zig` | Counters and stats endpoint |
@@ -1039,7 +2369,8 @@ byte-exact, and the v2 IPv6 header — family byte, 36-byte address block,
 both addresses, destination port — decoded by an independent receiver
 rather than zl4's own encoder. IPv6 UDP, v6 `hash` balancing and PROXY v1's
 v6 form remain unit-tested only. There is no epoll fallback and no runtime
-configuration reload.
+configuration reload beyond the opt-in routing-policy update (server
+`weight` and `assign`, see "Routing-policy updates").
 
 ## License
 

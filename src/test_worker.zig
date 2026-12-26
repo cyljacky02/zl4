@@ -43,18 +43,62 @@ const wrk = @import("worker.zig");
 
 const linux = sys.linux;
 
+/// From here on the kernel has every entry queued so far, as after an enter
+/// that took them all: the worker asks the ring (`Worker.noteUntaken`). Only
+/// for a ring that nothing submits; the entries stay where a test reads them.
+pub fn kernelHas(w: *wrk.Worker) void {
+    @atomicStore(u32, w.ring.sq.head, w.ring.sq.sqe_tail, .release);
+}
+
+/// Whether closing socket `fd` resets its peer.
+pub fn resetsOnClose(fd: sys.fd_t) !bool {
+    var now: sys.Linger = .{ .seconds = -1 };
+    var len: linux.socklen_t = @sizeOf(sys.Linger);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.getsockopt(fd, sys.SOL_SOCKET, linux.SO.LINGER, @ptrCast(&now), &len)));
+    return now.onoff != 0 and now.seconds == 0;
+}
+
+/// A TCP connection over loopback: the accepted end, which has room for
+/// `rcvbuf` bytes unread, and its peer.
+pub fn tcpPair(rcvbuf: i32) ![2]sys.fd_t {
+    const l = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    defer sys.closeFd(l);
+    try sys.setOpt(l, sys.SOL_SOCKET, linux.SO.RCVBUF, rcvbuf);
+    try sys.bind(l, try sys.Addr.parse("127.0.0.1:0"));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.listen(l, 1)));
+    var ss: std.posix.sockaddr.storage = undefined;
+    const len = (try sys.localAddr(l)).toSockaddr(&ss);
+    const peer = try sys.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(peer, @ptrCast(&ss), len)));
+    const rc = linux.accept4(l, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    return .{ @intCast(rc), peer };
+}
+
+/// How a peer ends its stream.
+pub const Ending = enum {
+    open,
+    /// An end of stream.
+    end,
+    /// An end of stream, and then a reset: it had bytes unread, or got more.
+    end_reset,
+    reset,
+
+    pub fn of(how: Ending, peer: sys.fd_t) void {
+        if (how == .end or how == .end_reset) _ = linux.shutdown(peer, linux.SHUT.WR);
+        if (how != .end_reset and how != .reset) return;
+        sys.resetOnClose(peer);
+        sys.closeFd(peer);
+    }
+};
+
 pub const TestWorker = struct {
     cfg: config.Config,
     stop: std.atomic.Value(bool) = .init(false),
     /// Two backends, so that a retry has one to move to.
     servers: [2]config.Server,
     listeners: [1]config.Listener,
-    states: [2]upstream.ServerState = .{ .{}, .{} },
-    groups: [1]upstream.Group,
-    addresses: [2]sys.posix.sockaddr.storage = undefined,
-    address_lengths: [2]linux.socklen_t = undefined,
-    deadlines: [1]linux.kernel_timespec = .{.{ .sec = 2, .nsec = 0 }},
-    stats: [1]metrics.Stats = .{.{}},
+    /// Built by the plan from `cfg`, as main builds it.
     shared: wrk.Shared,
     listener_fds: [1]sys.fd_t = .{-1},
     /// An evidence build's `init` writes its artifact here.
@@ -94,7 +138,6 @@ pub const TestWorker = struct {
                 .{ .addr = try sys.Addr.parse("127.0.0.1:10"), .gid = 1 },
             },
             .listeners = .{listener},
-            .groups = undefined,
             .shared = undefined,
             .w = undefined,
         };
@@ -103,17 +146,8 @@ pub const TestWorker = struct {
         self.listeners[0].servers = &self.servers;
         self.cfg.listeners = &self.listeners;
         self.cfg.servers = &self.servers;
-        self.groups[0] = .{ .servers = &self.servers, .state = &self.states, .balance = .p2c, .health = .{} };
-        for (self.servers, 0..) |server, i| self.address_lengths[i] = server.addr.toSockaddr(&self.addresses[i]);
-        self.shared = .{
-            .cfg = &self.cfg,
-            .groups = &self.groups,
-            .backend_sa = &self.addresses,
-            .backend_salen = &self.address_lengths,
-            .connect_ts = &self.deadlines,
-            .stop = &self.stop,
-            .stats = &self.stats,
-        };
+        const run_plan = try @import("plan.zig").compile(&self.cfg, .{ .cpus = 1 });
+        self.shared = try run_plan.share(self.cfg.arena.allocator(), &self.stop);
         if (wrk.evidence_enabled) {
             const path = try std.mem.printSentinel(&self.evidence_path, "/tmp/zl4-test-worker-{d}-{d}", .{ linux.getpid(), evidence_linux.nowNs().? }, 0);
             if (linux.errno(linux.mkdir(path, 0o700)) != .SUCCESS) return error.TestDirectoryFailed;
@@ -122,7 +156,7 @@ pub const TestWorker = struct {
         }
         errdefer self.removeEvidence();
 
-        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.stats[0] };
+        self.w = .{ .id = 0, .cpu = 0, .shared = &self.shared, .stats = &self.shared.stats[0] };
         try self.w.prepare(&self.listener_fds);
         self.w.init() catch |e| {
             // Match `workerMain`: release even a partial init on the ring's
@@ -195,9 +229,14 @@ pub const TestWorker = struct {
     /// would: written into the next provided buffer, which the completion
     /// names. `more` keeps the receive armed. Returns the buffer.
     pub fn arrive(self: *TestWorker, user_data: u64, payload: []const u8, more: bool) u16 {
+        return self.arriveWith(user_data, payload, more, 0);
+    }
+
+    /// The same, and the completion says `also` too.
+    pub fn arriveWith(self: *TestWorker, user_data: u64, payload: []const u8, more: bool, also: u32) u16 {
         const bid = self.nextFill();
         @memcpy(self.w.br.data(bid)[0..payload.len], payload);
-        var flags: u32 = linux.IORING_CQE_F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT);
+        var flags: u32 = also | linux.IORING_CQE_F_BUFFER | (@as(u32, bid) << linux.IORING_CQE_BUFFER_SHIFT);
         if (more) flags |= linux.IORING_CQE_F_MORE;
         self.complete(user_data, @intCast(payload.len), flags);
         return bid;

@@ -4,3 +4,4 @@ docs/research/data/** -text
 # Test output captured from a lane is a fixture: keep it byte-for-byte as the
 # lane wrote it, so a Windows checkout does not turn its lines into CRLF.
 .github/account-lane-test/** -text
+.github/release-gate-test/** -text

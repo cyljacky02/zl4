@@ -8,6 +8,10 @@ const std = @import("std");
 const sys = @import("sys.zig");
 const linux = sys.linux;
 const build_options = @import("build_options");
+const upstream = @import("upstream.zig");
+const config = @import("config.zig");
+const control = @import("control.zig");
+const reuse = @import("reuse.zig");
 
 /// Evidence-only slot-use mask (Issue 77 NIC payoff contract §3 part 4 and
 /// §5), compiled in by `-Dzc-slot-used-mask`. An option set that predates
@@ -31,11 +35,119 @@ pub const Counter = struct {
     }
 };
 
+/// Why a new UDP flow was refused before it had a session: one bounded label
+/// per cause, so the series never grows with traffic (#188). Every refusal is
+/// one datagram, also in `udp_dropped`; the reasons are disjoint, and a
+/// datagram shed for any other cause (malformed, oversized, backlogged) is
+/// not a refusal.
+pub const UdpRefusal = enum {
+    /// The worker is draining and admits no new flow.
+    draining,
+    /// No backend was eligible for a new assignment.
+    no_backend,
+    /// The worker's session table was full; also in `conns_rejected`.
+    sessions,
+    /// No descriptor for the upstream socket: the process's limit (EMFILE)
+    /// or the system's (ENFILE).
+    descriptors,
+    /// The kernel had no memory for the upstream socket (ENOBUFS, ENOMEM).
+    memory,
+    /// The upstream socket could not be created for another reason.
+    socket,
+    /// This host had no local source for the upstream socket: its connect found
+    /// no free port in the automatic range, or no usable source address. The
+    /// proxy's shortage, so neither `connect_failed` nor the backend's passive
+    /// health moves (#168).
+    source,
+    /// The upstream connect failed for another reason: the one refusal that
+    /// is the backend's, also in `connect_failed` and its passive health.
+    connect,
+    /// No source port that has been silent for `udp_reuse_after` was to be
+    /// had (reuse.zig): the ports not in use still rest, this worker holds as
+    /// many resting ones as it may, or the run waits because an earlier one's
+    /// uses are unknown (#187).
+    reuse_distance,
+    /// The listener has as many source ports as its `max_source_ports` allows,
+    /// over all workers: in use, retiring and resting together.
+    source_port_limit,
+};
+
+pub const UdpRefusals = struct {
+    counts: [@typeInfo(UdpRefusal).@"enum".field_names.len]Counter = @splat(.{}),
+
+    pub inline fn inc(self: *UdpRefusals, reason: UdpRefusal) void {
+        self.counts[@backingInt(reason)].inc();
+    }
+    pub inline fn get(self: *const UdpRefusals, reason: UdpRefusal) u64 {
+        return self.counts[@backingInt(reason)].get();
+    }
+};
+
+/// Per-direction datagrams. Only a received datagram can be rejected; a
+/// parked receive has not taken a datagram yet. Admission is broken down
+/// further by UdpRefusal, not counted again as separate losses.
+/// `early`: `down` only. It was on the flow's upstream socket before the
+/// flow's first request was sent, so it is no reply (`udp.ask`).
+pub const UdpRejection = enum { oversized, malformed, admission, closing, submission, early };
+
+/// `send_buffer_full`: a datagram found no room in the send buffer of the
+/// socket it leaves on. It does not wait there (`udp.SEND_FLAGS`), so it was
+/// dropped whole. Also in `udp_dropped`, and not in `io_errors`.
+pub const UdpFailure = enum { message_size, send_buffer_full, local_resource, interrupted, socket, short };
+pub const UdpReceiveError = enum { buffers, interrupted, refused, socket };
+
+fn Reasons(comptime Reason: type) type {
+    return struct {
+        const labels = std.enums.values(Reason);
+        counts: [labels.len]Counter = @splat(.{}),
+
+        pub inline fn inc(self: *@This(), reason: Reason) void {
+            self.counts[@backingInt(reason)].inc();
+        }
+        pub inline fn get(self: *const @This(), reason: Reason) u64 {
+            return self.counts[@backingInt(reason)].get();
+        }
+    };
+}
+
+pub const UdpWork = struct {
+    received: Counter = .{},
+    rejected: Reasons(UdpRejection) = .{},
+    pending: Gauge = .{},
+    local_completed: Counter = .{},
+
+    failed: Reasons(UdpFailure) = .{},
+    cancelled: Counter = .{},
+    // Negative receive completions do not identify lost datagrams.
+    receive_cancelled: Counter = .{},
+    receive_errors: Reasons(UdpReceiveError) = .{},
+    // Socket observations are outside the datagram ledger. Omit the loss
+    // series entirely until a successful observation in that direction.
+    kernel_drops_observed: Counter = .{},
+    kernel_drop_samples: Counter = .{},
+    kernel_drop_sample_errors: Counter = .{},
+
+    pub fn receiveError(self: *UdpWork, err: linux.E) void {
+        self.receive_errors.inc(switch (err) {
+            .CANCELED => return self.receive_cancelled.inc(),
+            .NOBUFS => .buffers,
+            .INTR => .interrupted,
+            .CONNREFUSED => .refused,
+            else => .socket,
+        });
+    }
+};
+
+pub const UdpDirection = enum { up, down };
+
 pub const Gauge = struct {
     raw: i64 = 0,
 
     pub inline fn add(self: *Gauge, n: i64) void {
         @atomicStore(i64, &self.raw, @atomicLoad(i64, &self.raw, .unordered) + n, .unordered);
+    }
+    pub inline fn set(self: *Gauge, n: i64) void {
+        @atomicStore(i64, &self.raw, n, .unordered);
     }
     pub inline fn get(self: *const Gauge) i64 {
         return @atomicLoad(i64, &self.raw, .unordered);
@@ -113,6 +225,25 @@ pub const Stats = struct {
 
     udp_sessions_opened: Counter = .{},
     udp_sessions_active: Gauge = .{},
+    /// UDP sessions that left lookup (idle, refused by the backend, drained)
+    /// and still hold their slot until their last completion
+    /// (#187). A slot is active, retiring or allocatable.
+    udp_sessions_retiring: Gauge = .{},
+    /// Session slots free on this worker: the table's size less every slot
+    /// in use, open, retiring or being acquired, read from the table itself,
+    /// never from the active count. Summed over workers;
+    /// `zl4_udp_sessions_allocatable_min` is the fewest on any one, because
+    /// a flow can only use its own worker's (#187).
+    udp_sessions_allocatable: Gauge = .{},
+    /// Source ports of ended flows that no flow may have yet (reuse.zig):
+    /// each is a socket and a descriptor, and no session.
+    udp_ports_resting: Gauge = .{},
+    /// Ports that a datagram reached while they rested, and that rest again.
+    udp_ports_rested_again: Counter = .{},
+    /// New UDP flows refused before a session existed, by bounded reason
+    /// (`UdpRefusal`). Rendered as `zl4_udp_flows_refused{reason=...}`.
+    udp_flows_refused: UdpRefusals = .{},
+    udp_work: [2]UdpWork = @splat(.{}),
     udp_packets_up: Counter = .{},
     udp_packets_down: Counter = .{},
     udp_dropped: Counter = .{},
@@ -212,7 +343,16 @@ pub const Stats = struct {
     sq_full: Counter = .{},
     buf_exhausted: Counter = .{},
     backpressure: Counter = .{},
+    /// Relays and sessions ended by `idle_timeout`: their peers were silent.
     timeouts: Counter = .{},
+    /// Idle deadlines that found the relay or session waiting for zl4 itself,
+    /// with what a peer had sent still unread for want of a buffer or unsent
+    /// because the ring refused it (#185). Its peer is not idle: it was kept.
+    local_waits: Counter = .{},
+    /// The TCP relays such a deadline ended all the same, because they also
+    /// held buffers for a peer that had taken nothing for `idle_timeout`
+    /// (`tcp.holdsForPeer`). What waited was not relayed. Not in `timeouts`.
+    local_wait_closed: Counter = .{},
     /// Relays ended because the peer went away — reset, aborted or gone before
     /// we could write. Routine at scale, and deliberately kept out of
     /// `io_errors` so that counter stays usable as an alert signal.
@@ -266,12 +406,15 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 42 scalar counter/gauge fields plus the histogram's 18 counter words —
-    // this pad excluded — occupy 480 bytes, and the evidence-only slot-use
-    // mask 8 more when compiled in. The count is by hand because the struct
-    // cannot introspect itself mid-definition; the size tests below are the
-    // guard against a missed update.
-    _pad: [(64 - ((60 * 8 + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+    // 76 words (48 scalar counter/gauge fields, the histogram's 18 counter
+    // words and 10 flow refusal reasons) plus the two directional ledgers. Keep
+    // both
+    // builds on whole cache lines; the size tests below guard the count.
+    _pad: [(64 - ((76 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
+
+    pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {
+        return &self.udp_work[@backingInt(direction)];
+    }
 
     pub inline fn recordZcSend(self: *Stats, path: ZcSendPath, size: usize) void {
         switch (path) {
@@ -282,10 +425,63 @@ pub const Stats = struct {
     }
 };
 
+/// How many of the configured workers started a thread and how many serve
+/// (#167 G3, #178). Both are 0 until activation, when metrics first answer:
+/// `started` is then the threads the start created and `serving` the workers
+/// that initialized and were let serve. A serving worker leaves `serving`
+/// once its listeners are withdrawn, at the stop. `zl4_workers` stays the
+/// configured count.
+pub const WorkerCounts = struct {
+    started: std.atomic.Value(u32) = .init(0),
+    serving: std.atomic.Value(u32) = .init(0),
+
+    pub fn activated(self: *WorkerCounts, started: usize, serving: usize) void {
+        self.started.store(@intCast(started), .release);
+        self.serving.store(@intCast(serving), .release);
+    }
+
+    /// Never below zero, even for a worker withdrawn without activation.
+    pub fn withdrawn(self: *WorkerCounts) void {
+        var n = self.serving.load(.acquire);
+        while (n > 0) n = self.serving.cmpxchgWeak(n, n - 1, .acq_rel, .acquire) orelse return;
+    }
+};
+
 pub const Registry = struct {
     workers: []Stats,
+    /// Started and serving workers; the series are absent without it.
+    worker_counts: ?*const WorkerCounts = null,
     start_ms: u64,
+    /// One per listener; health series are rendered for those with checks.
+    groups: []const upstream.Group = &.{},
+    /// The sockets that health checks hold in reserve (#171).
+    slots: []const control.Slot = &.{},
+    /// Per listener as `groups`, or empty when none has `max_source_ports`.
+    port_limits: []const reuse.PortLimit = &.{},
+
+    /// Reserve 32 KiB for aggregate series and TYPE lines, then size all
+    /// configuration-dependent families independently. A worker sample is
+    /// at most 60 bytes (four-digit id and signed 64-bit value).
+    pub fn bodyBytes(self: *const Registry) usize {
+        var n: usize = 32 * 1024 + POLICY_BYTES + self.workers.len * 64 + self.port_limits.len * PORT_LIMIT_BYTES;
+        for (self.groups) |*g| {
+            n += g.evidence.len * HEALTH_BYTES_PER_SERVER;
+            if (g.evidence.len > 0) n += HEALTH_BYTES_PER_LISTENER;
+        }
+        return n;
+    }
 };
+
+/// Per checked backend, including its share of the listener's fail-open
+/// series. Even charging that line per server and using a 62-byte listener
+/// label, 58-byte backend and 20-digit counters takes under 2 KiB.
+const HEALTH_BYTES_PER_SERVER = 2048;
+/// Five per-listener series of at most ~140 bytes each.
+const HEALTH_BYTES_PER_LISTENER = 1024;
+/// Two gauges of under 128 bytes each (a 62-byte listener label).
+const PORT_LIMIT_BYTES = 256;
+/// The routing policy's nine series and three TYPE lines (#180), fixed.
+const POLICY_BYTES = 1024;
 
 const Field = struct {
     name: []const u8,
@@ -409,6 +605,70 @@ fn logZcSendSizeHistogramTo(reg: *const Registry, fd: sys.fd_t) void {
     _ = emitZcSendSizeHistogram(reg, &out);
 }
 
+fn refusalTotal(reg: *const Registry, reason: UdpRefusal) u128 {
+    var total: u128 = 0;
+    for (reg.workers) |*w| total += w.udp_flows_refused.get(reason);
+    return total;
+}
+
+/// The fewest free session slots on any one worker, for the endpoint and the
+/// shutdown record alike.
+fn emitLeastAllocatable(reg: *const Registry, out: *ZcSendSizeOutput) bool {
+    // A flow can use only the slots of the worker the kernel's hash gives
+    // it: the sum of free slots overstates what any one flow can have.
+    var least: ?i64 = null;
+    for (reg.workers) |*w| {
+        const free = w.udp_sessions_allocatable.get();
+        least = if (least) |l| @min(l, free) else free;
+    }
+    if (!out.line("# TYPE zl4_udp_sessions_allocatable_min gauge", .{})) return false;
+    if (!out.line("zl4_udp_sessions_allocatable_min {d}", .{least orelse 0})) return false;
+    return true;
+}
+
+/// The source ports that each listener with `max_source_ports` has, over all
+/// workers, and its limit: for the endpoint and the shutdown record alike.
+/// Absent when no listener has one.
+fn emitPortLimits(reg: *const Registry, out: *ZcSendSizeOutput) bool {
+    if (reg.port_limits.len == 0) return true;
+    inline for (.{ "zl4_udp_source_ports", "zl4_udp_source_ports_max" }, 0..) |name, i| {
+        if (!out.line("# TYPE {s} gauge", .{name})) return false;
+        for (reg.port_limits, reg.groups) |*p, *g| {
+            const max = p.max orelse continue;
+            if (!out.line("{s}{{listener=\"{s}\"}} {d}", .{ name, g.label(), if (i == 0) p.used.load(.monotonic) else max })) return false;
+        }
+    }
+    return true;
+}
+
+/// The live endpoint and shutdown record must expose exactly the same ledger.
+fn emitUdpWork(reg: *const Registry, out: *ZcSendSizeOutput) bool {
+    inline for (@typeInfo(UdpWork).@"struct".field_names) |name| {
+        const T = @FieldType(UdpWork, name);
+        const kind = if (T == Gauge) "gauge" else "counter";
+        if (!out.line("# TYPE zl4_udp_{s} {s}", .{ name, kind })) return false;
+        for (std.enums.values(UdpDirection)) |dir| {
+            if (T == Counter or T == Gauge) {
+                if (comptime std.mem.eql(u8, name, "kernel_drops_observed")) {
+                    for (reg.workers) |*w| {
+                        if (w.udp(dir).kernel_drop_samples.get() != 0) break;
+                    } else continue;
+                }
+                var total: i128 = 0;
+                for (reg.workers) |*w| total += @field(w.udp(dir), name).get();
+                if (!out.line("zl4_udp_{s}{{direction=\"{s}\"}} {d}", .{ name, @tagName(dir), total })) return false;
+            } else {
+                for (T.labels, 0..) |reason, i| {
+                    var total: u128 = 0;
+                    for (reg.workers) |*w| total += @field(w.udp(dir), name).counts[i].get();
+                    if (!out.line("zl4_udp_{s}{{direction=\"{s}\",reason=\"{s}\"}} {d}", .{ name, @tagName(dir), @tagName(reason), total })) return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
 /// Render the Prometheus text exposition into `buf`.
 pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     var n: usize = 0;
@@ -416,6 +676,12 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
     n += (std.mem.print(buf[n..], "zl4_uptime_seconds {d}\nzl4_workers {d}\n", .{
         uptime, reg.workers.len,
     }) catch return buf[0..n]).len;
+    if (reg.worker_counts) |c| {
+        // Configured, started, serving: serving <= started <= configured.
+        n += (std.mem.print(buf[n..], "# TYPE zl4_workers_configured gauge\nzl4_workers_configured {d}\n# TYPE zl4_workers_started gauge\nzl4_workers_started {d}\n# TYPE zl4_workers_serving gauge\nzl4_workers_serving {d}\n", .{
+            reg.workers.len, c.started.load(.acquire), c.serving.load(.acquire),
+        }) catch return buf[0..n]).len;
+    }
 
     inline for (comptime fields()) |f| {
         const total = fieldTotal(reg, f);
@@ -425,11 +691,26 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     n += renderZcSendSizeHistogram(reg, buf[n..]) orelse return buf[0..n];
+    var udp_out = ZcSendSizeOutput{ .buffer = .{ .buf = buf[n..] } };
+    if (!emitUdpWork(reg, &udp_out)) return buf[0..n];
+    if (!emitLeastAllocatable(reg, &udp_out)) return buf[0..n];
+    if (!emitPortLimits(reg, &udp_out)) return buf[0..n];
+    n += udp_out.buffer.n;
+    n += (std.mem.print(buf[n..], "# TYPE zl4_udp_flows_refused counter\n", .{}) catch return buf[0..n]).len;
+    inline for (comptime std.enums.values(UdpRefusal)) |reason| {
+        n += (std.mem.print(buf[n..], "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}\n", .{
+            @tagName(reason), refusalTotal(reg, reason),
+        }) catch return buf[0..n]).len;
+    }
     if (SLOT_USED_MASK) {
         n += (std.mem.print(buf[n..], "# TYPE zl4_zc_slot_used_mask gauge\nzl4_zc_slot_used_mask {d}\n", .{
             slotUsedMask(reg),
         }) catch return buf[0..n]).len;
     }
+
+    n += renderHealth(reg, buf[n..], sys.nowMs()) orelse return buf[0..n];
+    n += renderSlots(reg, buf[n..]) orelse return buf[0..n];
+    n += renderPolicy(reg, buf[n..]) orelse return buf[0..n];
 
     // Per-worker series for the one figure whose distribution matters as
     // much as its total: the reuseport hash deals connections to workers,
@@ -444,6 +725,206 @@ pub fn render(reg: *const Registry, buf: []u8) []const u8 {
         }) catch return buf[0..n]).len;
     }
     return buf[0..n];
+}
+
+/// What each health-checked backend's last check tested and when (#169).
+/// Labels are the listener (`proto/address`), the server's index within it,
+/// and fixed enumerations, so the series count is bounded by configuration:
+///
+///   zl4_backend_up                 1 while health says UP, whatever the policy
+///   zl4_backend_eligible           1 if it takes new assignments in this
+///                                  scrape's view: assignable under the
+///                                  view's generation and UP, or assignable
+///                                  while the listener fails open (#179)
+///   zl4_health_last_result         result="pass|fail|none" of the last real
+///                                  check, with its transport and target
+///   zl4_health_last_result_age_ms  absent while there is none
+///   zl4_health_stale               1 once that result is older than
+///                                  2 x health_interval + health_timeout
+///   zl4_health_unavailable         reason="none" when the latest check was
+///                                  issued, else why this host could not
+///   zl4_health_checks              outcome="pass|fail|unknown" counters
+///   zl4_health_unissued            the unknowns by reason
+///   zl4_health_late_turns          turns that began more than one interval
+///                                  after they fell due (#170)
+///   zl4_listener_fail_open         1 if every server the view's generation
+///                                  assigns is DOWN in the same view
+///
+/// The first and last two come from one view per listener (`Group.View`).
+///
+/// and per listener, the checker's schedule (#170):
+///
+///   zl4_health_in_flight           checks in flight
+///   zl4_health_waiting             backends due and not yet started
+///   zl4_health_oldest_wait_ms      how long the oldest of those has waited
+///   zl4_health_turn_wait_max_ms    the longest a turn has waited since start
+fn renderHealth(reg: *const Registry, buf: []u8, now: u64) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    // One coherent view per listener (#179), taken before anything is
+    // written: health, eligibility and fail-open in this scrape all come
+    // from it, each listener's from one policy generation. The loan covers
+    // copying the weights, never the rendering. A listener whose health or
+    // policy moved during every look renders health live and leaves the other two
+    // out, saying so, rather than combining two readings.
+    const Set = upstream.Group.View.Set;
+    const GroupSet = std.bit_set.Static(config.MAX_LISTENERS_HINT);
+    var up_at: Set = .empty;
+    var eligible_at: Set = .empty;
+    var open_at: GroupSet = .empty;
+    var viewed: GroupSet = .empty;
+    var base: [config.MAX_LISTENERS_HINT]u16 = undefined;
+    {
+        var off: usize = 0;
+        for (reg.groups, 0..) |*g, gi| {
+            if (g.evidence.len == 0 or gi >= base.len or off + g.servers.len > Set.bit_length) continue;
+            base[gi] = @intCast(off);
+            off += g.servers.len;
+            const v = g.view() orelse continue;
+            viewed.set(gi);
+            if (v.open) open_at.set(gi);
+            for (0..g.servers.len) |i| {
+                if (v.up.isSet(i)) up_at.set(base[gi] + i);
+                if (v.eligible(i)) eligible_at.set(base[gi] + i);
+            }
+        }
+    }
+    const Series = enum { up, eligible, result, age, stale, unavailable, checks, unissued, late };
+    inline for (comptime std.enums.values(Series)) |series| {
+        const name = switch (series) {
+            .up => "zl4_backend_up",
+            .eligible => "zl4_backend_eligible",
+            .result => "zl4_health_last_result",
+            .age => "zl4_health_last_result_age_ms",
+            .stale => "zl4_health_stale",
+            .unavailable => "zl4_health_unavailable",
+            .checks => "zl4_health_checks",
+            .unissued => "zl4_health_unissued",
+            .late => "zl4_health_late_turns",
+        };
+        const kind = if (series == .checks or series == .unissued or series == .late) "counter" else "gauge";
+        var any = false;
+        for (reg.groups) |*g| any = any or g.evidence.len > 0;
+        if (any and !out.line("# TYPE {s} {s}", .{ name, kind })) return null;
+        for (reg.groups, 0..) |*g, gi| {
+            const seen = gi < base.len and viewed.isSet(gi);
+            if (series == .eligible and g.evidence.len > 0 and !seen and
+                !out.line("# zl4_backend_eligible and zl4_listener_fail_open of listener {s} are left out: its health or policy moved during every look", .{g.label()})) return null;
+            for (g.evidence, 0..) |*ev, i| {
+                var abuf: [64]u8 = undefined;
+                const lst = g.label();
+                const result = ev.lastResult();
+                const ok = switch (series) {
+                    .up => out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(if (seen) up_at.isSet(base[gi] + i) else g.isUp(@intCast(i))),
+                    }),
+                    .eligible => !seen or out.line("{s}{{listener=\"{s}\",server=\"{d}\",addr=\"{s}\"}} {d}", .{
+                        name, lst, i, g.servers[i].addr.str(&abuf), @intFromBool(eligible_at.isSet(base[gi] + i)),
+                    }),
+                    // The connect check is the only one on this build: it
+                    // tests a TCP port, never a UDP response.
+                    .result => out.line("{s}{{listener=\"{s}\",server=\"{d}\",transport=\"tcp\",target=\"{s}\",result=\"{s}\"}} 1", .{
+                        name, lst, i, g.servers[i].check_addr.str(&abuf), @tagName(result),
+                    }),
+                    .age => result == .none or out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
+                        name, lst, i, now -| ev.result_ms.load(.monotonic),
+                    }),
+                    .stale => blk: {
+                        const at = if (result == .none) reg.start_ms else ev.result_ms.load(.monotonic);
+                        break :blk out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{
+                            name, lst, i, @intFromBool(now -| at > g.fresh_bound_ms),
+                        });
+                    },
+                    .unavailable => out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} 1", .{
+                        name, lst, i, @tagName(ev.unavailableReason()),
+                    }),
+                    .checks => out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"pass\"}} {d}", .{ name, lst, i, ev.passes.load(.monotonic) }) and
+                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"fail\"}} {d}", .{ name, lst, i, ev.fails.load(.monotonic) }) and
+                        out.line("{s}{{listener=\"{s}\",server=\"{d}\",outcome=\"unknown\"}} {d}", .{ name, lst, i, ev.unknowns() }),
+                    .unissued => blk: {
+                        for (upstream.Unissued.reasons, 0..) |r, k| {
+                            if (!out.line("{s}{{listener=\"{s}\",server=\"{d}\",reason=\"{s}\"}} {d}", .{
+                                name, lst, i, @tagName(r), ev.unissued[k].load(.monotonic),
+                            })) break :blk false;
+                        }
+                        break :blk true;
+                    },
+                    .late => out.line("{s}{{listener=\"{s}\",server=\"{d}\"}} {d}", .{ name, lst, i, ev.late_turns.load(.monotonic) }),
+                };
+                if (!ok) return null;
+            }
+        }
+    }
+    var any = false;
+    for (reg.groups) |*g| any = any or g.evidence.len > 0;
+    if (any and !out.line("# TYPE zl4_listener_fail_open gauge", .{})) return null;
+    for (reg.groups, 0..) |*g, gi| {
+        if (g.evidence.len == 0 or gi >= base.len or !viewed.isSet(gi)) continue;
+        if (!out.line("zl4_listener_fail_open{{listener=\"{s}\"}} {d}", .{ g.label(), @intFromBool(open_at.isSet(gi)) })) return null;
+    }
+    const Schedule = enum { in_flight, waiting, oldest_wait_ms, turn_wait_max_ms };
+    inline for (comptime std.enums.values(Schedule)) |series| {
+        if (any and !out.line("# TYPE zl4_health_{s} gauge", .{@tagName(series)})) return null;
+        for (reg.groups) |*g| {
+            if (g.evidence.len == 0) continue;
+            const v: u64 = switch (series) {
+                .in_flight => g.health_in_flight.load(.monotonic),
+                .waiting => g.health_waiting.load(.monotonic),
+                .oldest_wait_ms => g.health_oldest_wait_ms.load(.monotonic),
+                .turn_wait_max_ms => g.health_turn_wait_max_ms.load(.monotonic),
+            };
+            if (!out.line("zl4_health_{s}{{listener=\"{s}\"}} {d}", .{ @tagName(series), g.label(), v })) return null;
+        }
+    }
+    return out.buffer.n;
+}
+
+/// The check slot of each checked address family (#171), absent without checks:
+///
+///   zl4_health_slot_held    1 while it is held. At 0 a shortage of descriptors
+///                           or source ports leaves checks unissued
+///   zl4_health_slot_checks  checks that ran on it, for no other socket was to
+///                           be had: rising, the process is short of them
+fn renderSlots(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    inline for (.{ .{ "held", "gauge" }, .{ "checks", "counter" } }) |series| {
+        var typed = false;
+        for (reg.slots) |*s| {
+            if (!s.wanted) continue;
+            if (!typed and !out.line("# TYPE zl4_health_slot_{s} {s}", .{ series[0], series[1] })) return null;
+            typed = true;
+            const v: u64 = if (comptime std.mem.eql(u8, series[0], "held")) @intFromBool(s.held.load(.monotonic)) else s.checks.load(.monotonic);
+            if (!out.line("zl4_health_slot_{s}{{family=\"{s}\"}} {d}", .{ series[0], @tagName(s.family), v })) return null;
+        }
+    }
+    return out.buffer.n;
+}
+
+/// The run's routing policy for new assignments (#179, #180), one set for the
+/// whole plan, so a fixed number of series:
+///
+///   zl4_policy_generation   the generation new assignments use
+///   zl4_policy_borrowers    generation="active|retiring": workers counted in
+///                           the active slot and in the replaced one; the
+///                           replaced generation is retained only while its
+///                           count is above 0, and an update that needs its
+///                           slot then is refused as busy. Counted between
+///                           two equal reads of the generation; absent, with
+///                           a comment saying so, when that never held
+///   zl4_policy_updates      outcome="applied|unchanged|rejected|busy";
+///                           applied is the generation's own (generation-1)
+///
+/// Generations say nothing about existing flows: they keep their backends.
+fn renderPolicy(reg: *const Registry, buf: []u8) ?usize {
+    var out = ZcSendSizeOutput{ .buffer = .{ .buf = buf } };
+    if (reg.groups.len == 0) return 0;
+    const p = reg.groups[0].policy orelse return 0;
+    const s = p.stats();
+    if (!out.line("# TYPE zl4_policy_generation gauge\nzl4_policy_generation {d}", .{s.generation})) return null;
+    if (s.borrowers) |b| {
+        if (!out.line("# TYPE zl4_policy_borrowers gauge\nzl4_policy_borrowers{{generation=\"active\"}} {d}\nzl4_policy_borrowers{{generation=\"retiring\"}} {d}", .{ b.active, b.retiring })) return null;
+    } else if (!out.line("# zl4_policy_borrowers unavailable: a publication happened during every count; not attributed to a generation", .{})) return null;
+    if (!out.line("# TYPE zl4_policy_updates counter\nzl4_policy_updates{{outcome=\"applied\"}} {d}\nzl4_policy_updates{{outcome=\"unchanged\"}} {d}\nzl4_policy_updates{{outcome=\"rejected\"}} {d}\nzl4_policy_updates{{outcome=\"busy\"}} {d}", .{ s.applied, s.unchanged, s.rejected, s.busy })) return null;
+    return out.buffer.n;
 }
 
 /// Log every final metric separately so registry growth cannot exceed the
@@ -464,6 +945,14 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
         sys.infoTo(fd, "zl4_{s} {d}", .{ f.name, fieldTotal(reg, f) });
     }
     logZcSendSizeHistogramTo(reg, fd);
+    var udp_out = ZcSendSizeOutput{ .log = fd };
+    _ = emitUdpWork(reg, &udp_out) and emitLeastAllocatable(reg, &udp_out) and emitPortLimits(reg, &udp_out);
+    sys.infoTo(fd, "# TYPE zl4_udp_flows_refused counter", .{});
+    inline for (comptime std.enums.values(UdpRefusal)) |reason| {
+        sys.infoTo(fd, "zl4_udp_flows_refused{{reason=\"{s}\"}} {d}", .{
+            @tagName(reason), refusalTotal(reg, reason),
+        });
+    }
     if (SLOT_USED_MASK) {
         sys.infoTo(fd, "# TYPE zl4_zc_slot_used_mask gauge", .{});
         sys.infoTo(fd, "zl4_zc_slot_used_mask {d}", .{slotUsedMask(reg)});
@@ -483,79 +972,456 @@ fn logFinalCountersTo(reg: *const Registry, fd: sys.fd_t) void {
 
 pub const Server = struct {
     reg: *const Registry,
+    /// The configured address until `open`, then the address the kernel
+    /// bound: a configured port 0 becomes the port actually served.
     addr: sys.Addr,
     stop: *std.atomic.Value(bool),
     fd: sys.fd_t = -1,
-    /// Bound on each blocking read and write on a client's socket. One thread
-    /// serves one client at a time, and `main` joins it at shutdown, so a
-    /// client that connects and sends nothing, or stops reading, may cost it
-    /// this much per call and no more. Unbounded, one such client stalled
-    /// every later scrape and kept the process from exiting after SIGTERM
-    /// (#109).
+    /// Bound on the wait for a client's request, and separately on writing
+    /// the whole answer, however the client paces its reads. One thread
+    /// serves one client at a time, so a client that sends nothing, or reads
+    /// slowly or not at all, delays later scrapes by at most twice this
+    /// (#109). The waits are poll(2) on a nonblocking socket, which needs no
+    /// socket option the kernel could refuse (#177), in slices of at most
+    /// STOP_LOOK_MS with `stop` checked between them and before every
+    /// write: once the stats thread sees the stop it drops the client. That
+    /// bounds the stats thread's own wait, not the scheduling of the thread
+    /// or the process's exit.
     client_timeout_ms: u32 = 2000,
+    /// The exposition storage `open` mapped when the document outgrows
+    /// `fixed_body`; empty otherwise.
+    mapped: []align(sys.page_size) u8 = &.{},
+    /// A client the start-up accept took off the listen queue (#177): it
+    /// connected while the run was staged, and is answered first once the
+    /// endpoint serves. -1 when that accept found the queue empty.
+    early: sys.fd_t = -1,
 
-    pub fn run(self: *Server) void {
-        self.fd = sys.makeListener(self.addr, .{
+    /// Bytes `serve` keeps on its own stack for the document.
+    const fixed_body = 64 * 1024;
+
+    /// Everything the endpoint needs, acquired on the caller's thread before
+    /// anything serves (#177): the listening socket, bound before the
+    /// check slots of the health checks (#171), and the storage for the largest document
+    /// `reg` can render. A configured endpoint that cannot have either is a
+    /// refused start, never a run without metrics. Then the calls a scrape
+    /// makes are asked before anything serves: `preflight` (a client's I/O)
+    /// and `preflightAccept` (the listener's poll and accept). On error
+    /// nothing is held, and the log has said which and why.
+    pub fn open(self: *Server) (sys.Error || error{OutOfMemory})!void {
+        var b: [64]u8 = undefined;
+        const want = self.reg.bodyBytes();
+        if (want > fixed_body) {
+            self.mapped = sys.mapAnon(want) catch {
+                sys.err("stats endpoint {s}: no memory for a {d}-byte exposition; not opened", .{ self.addr.str(&b), want });
+                return error.OutOfMemory;
+            };
+        }
+        errdefer self.close();
+        self.fd = try sys.makeListener(self.addr, .{
+            .name = "stats endpoint",
             .stream = true,
             .backlog = 16,
             .reuseport = false,
             .nodelay = true,
-        }) catch {
-            sys.err("stats endpoint disabled: cannot bind", .{});
-            return;
+        });
+        // What the serving receipt names (#178): with port 0 in the
+        // configuration, only the kernel knows the port scrapes must use.
+        self.addr = sys.localAddr(self.fd) catch |e| {
+            sys.err("stats endpoint {s}: its bound address could not be read ({s}); not opened", .{ self.addr.str(&b), @errorName(e) });
+            return e;
         };
-        defer sys.closeFd(self.fd);
+        try self.preflight();
+        try self.preflightAccept();
+    }
 
-        var addr_buf: [64]u8 = undefined;
-        sys.info("stats endpoint on http://{s}/metrics", .{self.addr.str(&addr_buf)});
+    /// The listener's side of a scrape, asked once on the listener itself
+    /// before anything serves (#177): the poll `serve` makes (one
+    /// descriptor, POLLIN; with no wait here, where `serve` waits up to
+    /// STOP_LOOK_MS), then, whatever the poll said, accept4 with the flags
+    /// `serve` uses. The kernel checks the caller's right to accept and
+    /// takes a descriptor before it looks at the queue, so EAGAIN (nothing
+    /// queued) shows the accept works. A client it returns connected while
+    /// the run was staged: it is kept in `early` and answered first once the
+    /// endpoint serves, not dropped. Anything else is not verified and
+    /// refuses the start: a shortage (EMFILE, ENFILE, ENOBUFS, ENOMEM) is
+    /// said as one, which may pass by a later start; any other errno is a
+    /// refusal by this host. This proves the calls work when asked, not that
+    /// a later accept cannot be refused: that is `serve`'s to report and
+    /// outlive.
+    fn preflightAccept(self: *Server) sys.Error!void {
+        var b: [64]u8 = undefined;
+        var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+        const polled = for (0..intr_tries) |_| {
+            const e = linux.errno(linux.poll(&pfd, 1, 0));
+            if (e != .INTR) break e;
+        } else linux.E.INTR;
+        if (polled != .SUCCESS) {
+            sys.err("stats endpoint {s}: poll of its listener failed with {s} (errno {d}) before anything served; scrapes could not be waited for, so not opened", .{ self.addr.str(&b), sys.errnoName(polled), @backingInt(polled) });
+            return error.Sys;
+        }
+        const accepted = for (0..intr_tries) |_| {
+            const rc = linux.accept4(self.fd, null, null, accept_flags);
+            const e = linux.errno(rc);
+            if (e == .SUCCESS) {
+                self.early = @intCast(rc);
+                return;
+            }
+            if (e != .INTR) break e;
+        } else linux.E.INTR;
+        switch (accepted) {
+            // Nothing queued, or a client that left again: the accept works.
+            .AGAIN, .CONNABORTED => return,
+            .MFILE, .NFILE, .NOBUFS, .NOMEM => sys.err("stats endpoint {s}: its accept met a shortage before anything served: accept4 answered {s} (errno {d}); a shortage may pass, but an accept that did not work is not verified, so not opened", .{ self.addr.str(&b), sys.errnoName(accepted), @backingInt(accepted) }),
+            else => sys.err("stats endpoint {s}: its accept was refused before anything served: accept4 answered {s} (errno {d}), so no scrape could be accepted; under a seccomp profile, allow accept4; not opened", .{ self.addr.str(&b), sys.errnoName(accepted), @backingInt(accepted) }),
+        }
+        return error.Sys;
+    }
+
+    /// What a scrape needs of this process on a client's socket: the waits,
+    /// the request read and the answer's writes, exercised by `receive` and
+    /// `deliver` themselves on a private AF_UNIX socketpair (two transient
+    /// descriptors), before anything serves (#177). It passes only when the
+    /// request it sent was read back whole and its answer arrived whole,
+    /// within one `client_timeout_ms`, however often a call is interrupted.
+    /// The listener and its queue are not touched and nothing is counted. A
+    /// refusal names the call, its errno and the bytes it moved. It does not
+    /// exercise TCP client sockets: a refusal specific to them is first met
+    /// by a real scrape, and a failure after this is `serve`'s to report and
+    /// outlive.
+    fn preflight(self: *Server) sys.Error!void {
+        var b: [64]u8 = undefined;
+        var pair: [2]i32 = undefined;
+        const prc = linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0, &pair);
+        if (linux.errno(prc) != .SUCCESS) {
+            sys.err("stats endpoint {s}: no socketpair to test a scrape's client I/O ({s}); not opened", .{ self.addr.str(&b), @tagName(linux.errno(prc)) });
+            return error.Sys;
+        }
+        defer sys.closeFd(pair[0]);
+        defer sys.closeFd(pair[1]);
+        const request = "GET /metrics HTTP/1.1\r\n\r\n";
+        const reply = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        var private_stop = std.atomic.Value(bool).init(false);
+        const end = sys.nowMs() + self.client_timeout_ms;
+        const head = "stats endpoint {s}: a test of a scrape's client I/O on a private socket";
+        const tail = "; a scrape's client I/O is not verified, so not opened";
+        const sent = linux.write(pair[1], request, request.len);
+        if (linux.errno(sent) != .SUCCESS) {
+            const e = linux.errno(sent);
+            sys.err(head ++ ": the write of its {d}-byte test request failed with {s} (errno {d})" ++ tail, .{ self.addr.str(&b), request.len, sys.errnoName(e), @backingInt(e) });
+            return error.Sys;
+        }
+        if (sent != request.len) {
+            sys.err(head ++ ": the write of its test request took {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), sent, request.len });
+            return error.Sys;
+        }
+        var drained: usize = 0;
+        if (receive(&private_stop, pair[0], end, &drained)) |a| {
+            switch (a) {
+                .failed => |f| sys.err(head ++ ": {s} failed with {s} (errno {d}) after {d} of the {d} request bytes" ++ tail, .{ self.addr.str(&b), f.what, sys.errnoName(f.errno), @backingInt(f.errno), drained, request.len }),
+                else => sys.err(head ++ ": reading the request ended ({s}) after {d} of its {d} bytes" ++ tail, .{ self.addr.str(&b), endedWhy(a), drained, request.len }),
+            }
+            return error.Sys;
+        }
+        if (drained != request.len) {
+            // A silent client still gets the document; this one was not
+            // silent, so anything short of its request is a read that
+            // does not work (end of file, nothing, or interrupted until
+            // the deadline).
+            sys.err(head ++ " read {d} of the {d} request bytes it sent within {d} ms" ++ tail, .{ self.addr.str(&b), drained, request.len, self.client_timeout_ms });
+            return error.Sys;
+        }
+        var written: usize = 0;
+        const outcome = deliver(&private_stop, pair[0], &.{reply}, end, &written);
+        if (outcome != .answered) {
+            switch (outcome) {
+                .failed => |f| sys.err(head ++ ": the answer's {s} failed with {s} (errno {d}) after {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), f.what, sys.errnoName(f.errno), @backingInt(f.errno), written, reply.len }),
+                else => sys.err(head ++ ": the answer's write ended ({s}) after {d} of {d} bytes" ++ tail, .{ self.addr.str(&b), endedWhy(outcome), written, reply.len }),
+            }
+            return error.Sys;
+        }
+        var got: [reply.len + 1]u8 = undefined;
+        var n: usize = 0;
+        var why: []const u8 = "the client bound passed";
+        var errno: linux.E = .SUCCESS;
+        while (n < got.len and sys.nowMs() < end) {
+            const rc = linux.read(pair[1], got[n..].ptr, got.len - n);
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) {
+                    why = "end of file";
+                    break;
+                } else {
+                    n += rc;
+                },
+                .INTR => {},
+                // All the answer was written before this read: nothing more
+                // to read is the end of it.
+                .AGAIN => {
+                    why = "nothing more to read";
+                    break;
+                },
+                else => |e| {
+                    errno = e;
+                    break;
+                },
+            }
+        }
+        if (errno == .SUCCESS and std.mem.eql(u8, got[0..n], reply)) return;
+        if (errno != .SUCCESS)
+            sys.err(head ++ ": it read back {d} of the {d} answer bytes it sent, then read failed with {s} (errno {d})" ++ tail, .{ self.addr.str(&b), n, reply.len, sys.errnoName(errno), @backingInt(errno) })
+        else if (n >= reply.len)
+            sys.err(head ++ ": it read back {d} bytes for the {d} answer bytes it sent, and they differ" ++ tail, .{ self.addr.str(&b), n, reply.len })
+        else
+            sys.err(head ++ ": it read back {d} of the {d} answer bytes it sent ({s})" ++ tail, .{ self.addr.str(&b), n, reply.len, why });
+        return error.Sys;
+    }
+
+    /// Release what `open` acquired, once nothing serves on it. Repeatable.
+    pub fn close(self: *Server) void {
+        if (self.early >= 0) sys.closeFd(self.early);
+        self.early = -1;
+        if (self.fd >= 0) sys.closeFd(self.fd);
+        self.fd = -1;
+        if (self.mapped.len > 0) sys.unmap(self.mapped);
+        self.mapped = &.{};
+    }
+
+    /// Serves the endpoint `open` acquired until `stop` is set. The owner
+    /// closes it after joining this thread.
+    pub fn run(self: *Server) void {
+        if (self.fd < 0) return;
         self.serve();
     }
 
-    /// Answers clients on the bound `fd` until `stop` is set.
+    /// Answers clients on the bound `fd` until `stop` is set, first the one
+    /// the start-up accept kept, if any.
+    ///
+    /// An accept refused for a reason that persists (no descriptor, no
+    /// kernel memory) leaves the client in the listen queue, so the listener
+    /// stays readable and asking again at once would spin this thread for as
+    /// long as the shortage lasts. It pauses instead, ACCEPT_PAUSE_MIN_MS
+    /// doubling to ACCEPT_PAUSE_MAX_MS, in steps of at most
+    /// ACCEPT_PAUSE_STEP_MS between looks at `stop`; the first accept that
+    /// works ends the episode. A failed poll of the listener is paused the
+    /// same way. A queued scrape is answered at most one pause after a
+    /// descriptor is free again; the log says once per episode that accepts
+    /// are refused and when they work again.
+    ///
+    /// A scrape zl4 itself fails to answer (a failed poll, read or write on
+    /// the client's socket, not the client's silence or departure) is an
+    /// error, said once per run of such failures, with the next answered
+    /// scrape said too.
     fn serve(self: *Server) void {
-        var body: [64 * 1024]u8 = undefined;
+        var fixed: [fixed_body]u8 = undefined;
+        // Do not rely on mapAnon's huge-page rounding to hide a short
+        // estimate of the exposition size.
+        const want = self.reg.bodyBytes();
+        const body: []u8 = if (self.mapped.len > 0) self.mapped[0..@min(want, self.mapped.len)] else &fixed;
         var head: [256]u8 = undefined;
+        var pause_ms: u32 = 0;
+        var refused: u64 = 0;
+        var unanswered: u64 = 0;
 
         while (!self.stop.load(.acquire)) {
-            var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = 0x0001, .revents = 0 }};
-            const ready = linux.poll(&pfd, 1, 200);
-            if (linux.errno(ready) != .SUCCESS or ready == 0) continue;
-
-            const rc = linux.accept4(self.fd, null, null, linux.SOCK.CLOEXEC);
-            if (linux.errno(rc) != .SUCCESS) continue;
-            const cfd: sys.fd_t = @intCast(rc);
+            var cfd: sys.fd_t = self.early;
+            self.early = -1;
+            if (cfd < 0) {
+                if (pause_ms > 0 and !pauseUnlessStopped(self.stop, pause_ms)) break;
+                var pfd = [_]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
+                const ready = linux.poll(&pfd, 1, STOP_LOOK_MS);
+                var what: []const u8 = "accept";
+                const rc = switch (linux.errno(ready)) {
+                    .SUCCESS => if (ready == 0) continue else linux.accept4(self.fd, null, null, accept_flags),
+                    .INTR => continue,
+                    else => failed: {
+                        what = "poll";
+                        break :failed ready;
+                    },
+                };
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {},
+                    // Gone or interrupted: nothing is left in the queue for it.
+                    .AGAIN, .INTR, .CONNABORTED => continue,
+                    else => |e| {
+                        if (refused == 0)
+                            sys.warn("stats endpoint: {s} refused ({s}); scrapes wait in the listen queue, asked again after pauses of {d} to {d} ms", .{ what, @tagName(e), ACCEPT_PAUSE_MIN_MS, ACCEPT_PAUSE_MAX_MS });
+                        refused += 1;
+                        pause_ms = nextAcceptPause(pause_ms);
+                        continue;
+                    },
+                }
+                if (refused > 0) {
+                    sys.info("stats endpoint: accepting again after {d} refused accepts", .{refused});
+                    refused = 0;
+                    pause_ms = 0;
+                }
+                cfd = @intCast(rc);
+            }
             defer sys.closeFd(cfd);
-            if (!boundIo(cfd, self.client_timeout_ms)) continue;
-
-            // Drain (and ignore) the request line; we only serve one document.
-            // A client that sends nothing gets it after one timeout. Under
-            // SO_RCVTIMEO a signal handler fails the read with EINTR rather
-            // than restart it (signal(7)); answering then could close the
-            // socket before the request arrives, which resets the client.
-            var scratch: [1024]u8 = undefined;
-            while (linux.errno(linux.read(cfd, &scratch, scratch.len)) == .INTR) {}
-
-            const payload = render(self.reg, &body);
-            const hdr = std.mem.print(&head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch continue;
-            sys.writeAll(cfd, hdr);
-            sys.writeAll(cfd, payload);
+            switch (self.answer(cfd, body, &head)) {
+                .answered => if (unanswered > 0) {
+                    sys.info("stats endpoint: answering again after {d} scrapes it failed to answer", .{unanswered});
+                    unanswered = 0;
+                },
+                // The client's doing, not zl4's: silent past every bound,
+                // or gone. A stop ends the loop at its next look.
+                .client, .stopped => {},
+                .failed => |f| {
+                    if (unanswered == 0)
+                        sys.err("stats endpoint: a scrape was not answered: {s} on the client's socket failed ({s}); said once until a scrape is answered again", .{ f.what, @tagName(f.errno) });
+                    unanswered += 1;
+                },
+            }
         }
+    }
+
+    /// The flags of every accept on the listener: `serve`'s and the
+    /// start-up one's.
+    const accept_flags = linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK;
+    /// An interrupted start-up call is asked again this many times.
+    const intr_tries = 4;
+
+    const Answer = union(enum) {
+        answered,
+        /// The client's doing: gone (the errno that said so) or silent
+        /// past the bound, or a write that moved nothing (null).
+        client: ?linux.E,
+        stopped,
+        failed: struct { what: []const u8, errno: linux.E },
+    };
+
+    /// Words for an outcome that is not a failed call, for the start-up
+    /// test's refusal.
+    fn endedWhy(a: Answer) []const u8 {
+        return switch (a) {
+            .client => |e| if (e) |x| sys.errnoName(x) else "no progress within the client bound",
+            .stopped => "stopped",
+            .answered => "answered",
+            .failed => |f| sys.errnoName(f.errno),
+        };
+    }
+
+    /// One scrape on the accepted, nonblocking `cfd`: the request read (or
+    /// `client_timeout_ms` waited for it; a client that sends nothing still
+    /// gets the document), then the document written within one budget of
+    /// `client_timeout_ms` in all, by the monotonic clock: a client that
+    /// takes it a little at a time does not renew the budget with each part.
+    /// `stop` is checked before every write and between poll slices.
+    fn answer(self: *Server, cfd: sys.fd_t, body: []u8, head: *[256]u8) Answer {
+        var drained: usize = 0;
+        if (receive(self.stop, cfd, sys.nowMs() + self.client_timeout_ms, &drained)) |a| return a;
+        const payload = render(self.reg, body);
+        // About 110 bytes and the length's digits: it always fits `head`.
+        const hdr = std.mem.print(head, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{payload.len}) catch unreachable;
+        var written: usize = 0;
+        return deliver(self.stop, cfd, &.{ hdr, payload }, sys.nowMs() + self.client_timeout_ms, &written);
+    }
+
+    /// Waits for the request until `end` and drains (and ignores) it: we
+    /// only serve one document. Null when the answer may be written, with
+    /// `drained` the bytes read: none for a client silent until `end` or
+    /// gone, and none when reads are interrupted until `end`.
+    fn receive(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, end: u64, drained: *usize) ?Answer {
+        switch (awaitClient(stop, cfd, linux.POLL.IN, end)) {
+            .ready, .timed_out => {},
+            .stopped => return .stopped,
+            .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
+        }
+        var scratch: [1024]u8 = undefined;
+        while (true) {
+            const rc = linux.read(cfd, &scratch, scratch.len);
+            switch (linux.errno(rc)) {
+                .SUCCESS => {
+                    drained.* = rc;
+                    break;
+                },
+                .AGAIN => break,
+                .INTR => {
+                    if (stop.load(.acquire)) return .stopped;
+                    if (sys.nowMs() >= end) break;
+                    continue;
+                },
+                .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => |e| return .{ .client = e },
+                else => |e| return .{ .failed = .{ .what = "read", .errno = e } },
+            }
+        }
+        return null;
+    }
+
+    /// Writes `parts` in order by `end`, waiting for the client between
+    /// partial writes; `stop` is checked before every write. `written`
+    /// counts the bytes the client took, across the parts.
+    fn deliver(stop: *const std.atomic.Value(bool), cfd: sys.fd_t, parts: []const []const u8, end: u64, written: *usize) Answer {
+        for (parts) |part| {
+            var off: usize = 0;
+            while (off < part.len) {
+                if (stop.load(.acquire)) return .stopped;
+                if (sys.nowMs() >= end) return .{ .client = null };
+                const rc = linux.write(cfd, part.ptr + off, part.len - off);
+                switch (linux.errno(rc)) {
+                    .SUCCESS => {
+                        if (rc == 0) return .{ .client = null };
+                        off += rc;
+                        written.* += rc;
+                    },
+                    .INTR => {},
+                    .AGAIN => switch (awaitClient(stop, cfd, linux.POLL.OUT, end)) {
+                        .ready => {},
+                        .timed_out => return .{ .client = null },
+                        .stopped => return .stopped,
+                        .failed => |e| return .{ .failed = .{ .what = "poll", .errno = e } },
+                    },
+                    .CONNRESET, .PIPE, .NOTCONN, .TIMEDOUT => |e| return .{ .client = e },
+                    else => |e| return .{ .failed = .{ .what = "write", .errno = e } },
+                }
+            }
+        }
+        return .answered;
     }
 };
 
-/// Bounds every blocking read and write on `fd` to `ms` milliseconds
-/// (`SO_RCVTIMEO`, `SO_SNDTIMEO`). A call that runs out fails with EAGAIN,
-/// which `Server.serve`'s drain ignores and `sys.writeAll` stops on. False if
-/// the kernel refuses either option; the caller then drops the client rather
-/// than serve it unbounded.
-fn boundIo(fd: sys.fd_t, ms: u32) bool {
-    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = (ms % 1000) * 1000 };
-    const bytes: [*]const u8 = @ptrCast(&tv);
-    for ([_]u32{ linux.SO.RCVTIMEO, linux.SO.SNDTIMEO }) |opt| {
-        const rc = linux.setsockopt(fd, sys.SOL_SOCKET, opt, bytes, @sizeOf(linux.timeval));
-        if (linux.errno(rc) != .SUCCESS) return false;
+/// The longest the stats thread goes without looking at the stop flag while
+/// it waits for the listener or for a client.
+const STOP_LOOK_MS: u32 = 200;
+
+const Wait = union(enum) { ready, timed_out, stopped, failed: linux.E };
+
+/// Waits until `end` (sys.nowMs) at most for `events` (or an error or
+/// hangup) on `fd`, in polls of at most STOP_LOOK_MS with `stop` checked
+/// between them.
+fn awaitClient(stop: *const std.atomic.Value(bool), fd: sys.fd_t, events: i16, end: u64) Wait {
+    while (true) {
+        if (stop.load(.acquire)) return .stopped;
+        const now = sys.nowMs();
+        if (now >= end) return .timed_out;
+        var pfd = [_]linux.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+        const rc = linux.poll(&pfd, 1, @intCast(@min(end - now, STOP_LOOK_MS)));
+        switch (linux.errno(rc)) {
+            .SUCCESS => if (rc > 0) return .ready,
+            .INTR => {},
+            else => |e| return .{ .failed = e },
+        }
     }
-    return true;
+}
+
+const ACCEPT_PAUSE_MIN_MS: u32 = 10;
+const ACCEPT_PAUSE_MAX_MS: u32 = 500;
+const ACCEPT_PAUSE_STEP_MS: u32 = 50;
+
+fn nextAcceptPause(ms: u32) u32 {
+    return if (ms == 0) ACCEPT_PAUSE_MIN_MS else @min(ms * 2, ACCEPT_PAUSE_MAX_MS);
+}
+
+/// Sleeps `ms` in steps of at most ACCEPT_PAUSE_STEP_MS; false as soon as
+/// `stop` is seen set.
+fn pauseUnlessStopped(stop: *const std.atomic.Value(bool), ms: u32) bool {
+    var left = ms;
+    while (left > 0) {
+        if (stop.load(.acquire)) return false;
+        const step = @min(left, ACCEPT_PAUSE_STEP_MS);
+        sys.sleepMs(step);
+        left -= step;
+    }
+    return !stop.load(.acquire);
 }
 
 test "Stats stays a whole number of cache lines" {
@@ -569,7 +1435,7 @@ test "Stats stays a whole number of cache lines" {
 test "the slot-use mask costs a normal build nothing and a mask build no cache line" {
     // Checked at compile time, so a cross-compile already catches a slip.
     comptime {
-        if (@sizeOf(Stats) != 512) @compileError("Stats is no longer eight cache lines");
+        if (@sizeOf(Stats) != 1024) @compileError("Stats is no longer sixteen cache lines");
         if (!SLOT_USED_MASK and @sizeOf(@FieldType(Stats, "zc_slot_used")) != 0)
             @compileError("a normal build carries the slot-use mask");
     }
@@ -663,16 +1529,17 @@ test "final counters log reaches the last registry series" {
     workers[1].recordZcSend(.no_slot, 128 * 1024);
     const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
 
-    var fds: [2]sys.fd_t = undefined;
-    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.pipe2(&fds, .{})));
-    defer _ = linux.close(fds[0]);
-    logFinalCountersTo(&reg, fds[1]);
-    _ = linux.close(fds[1]);
+    // A full ledger can exceed an 8 KiB pipe before this thread reads it.
+    const rc_fd = linux.memfd_create("zl4-final", 0);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc_fd));
+    const fd: sys.fd_t = @intCast(rc_fd);
+    defer _ = linux.close(fd);
+    logFinalCountersTo(&reg, fd);
 
     var got: [16 * 1024]u8 = undefined;
     var n: usize = 0;
     while (n < got.len) {
-        const rc = linux.read(fds[0], got[n..].ptr, got.len - n);
+        const rc = linux.pread(fd, got[n..].ptr, got.len - n, @intCast(n));
         try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
         if (rc == 0) break;
         n += rc;
@@ -724,7 +1591,7 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     var stop = std.atomic.Value(bool).init(false);
     var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 100 };
 
-    // A loopback listener on a free port, where `run` would bind `addr`.
+    // A loopback listener on a free port, where `open` would bind `addr`.
     const ok = linux.E.SUCCESS;
     const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
     try std.testing.expectEqual(ok, linux.errno(lrc));
@@ -750,7 +1617,7 @@ test "stats endpoint: a silent client neither stalls a scrape nor holds the thre
     // The scrape waits at most 20x the server's bound.
     const scraper = try testClient(&sa);
     defer sys.closeFd(scraper);
-    try std.testing.expect(boundIo(scraper, 2000));
+    try testRecvTimeout(scraper, 2000);
     sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
     // After the rest of the suite, this thread's read fails with EINTR two to
     // four times in its first 3 ms, and never when the test runs alone: state
@@ -784,4 +1651,389 @@ fn testClient(sa: *const linux.sockaddr.in) !sys.fd_t {
     errdefer sys.closeFd(fd);
     try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(linux.connect(fd, sa, @sizeOf(linux.sockaddr.in))));
     return fd;
+}
+
+/// The test client's own bound on its reads, so a failure cannot hang it.
+fn testRecvTimeout(fd: sys.fd_t, ms: u32) !void {
+    const tv: linux.timeval = .{ .sec = ms / 1000, .usec = (ms % 1000) * 1000 };
+    const rc = linux.setsockopt(fd, sys.SOL_SOCKET, linux.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(linux.timeval));
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+}
+
+/// Reads `fd` until EOF, its read timeout or `got` is full.
+fn testReadAll(fd: sys.fd_t, got: []u8) []u8 {
+    var n: usize = 0;
+    const deadline = sys.nowMs() + 2000;
+    while (n < got.len and sys.nowMs() < deadline) {
+        const rc = linux.read(fd, got[n..].ptr, got.len - n);
+        switch (linux.errno(rc)) {
+            .SUCCESS => {
+                if (rc == 0) break;
+                n += rc;
+            },
+            .INTR => continue,
+            else => break,
+        }
+    }
+    return got[0..n];
+}
+
+test "stats endpoint: a stop ends the wait for a silent client at once, not after its bound" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var stop = std.atomic.Value(bool).init(false);
+    // A bound far beyond the stop the test expects.
+    var server = Server{ .reg = &reg, .addr = try sys.Addr.parse("127.0.0.1:0"), .stop = &stop, .client_timeout_ms = 10_000 };
+    try server.open();
+    defer server.close();
+    var ss: std.posix.sockaddr.storage = undefined;
+    _ = server.addr.toSockaddr(&ss);
+    const sa: *const linux.sockaddr.in = @ptrCast(@alignCast(&ss));
+
+    var joined = std.atomic.Value(bool).init(false);
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Server, done: *std.atomic.Value(bool)) void {
+            s.serve();
+            done.store(true, .release);
+        }
+    }.run, .{ &server, &joined });
+    // Joined on every path, a failed connect included; on the measured path
+    // only after the stop, with the silent client still open.
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        stop.store(true, .release);
+        thread.join();
+    };
+    const silent = try testClient(sa);
+    // Closed only after the join: a server still waiting for it would then
+    // be released by the stop alone, or not at all.
+    defer sys.closeFd(silent);
+    // Accepted within one look at the listener; then the server waits for
+    // the request that never comes.
+    sys.sleepMs(2 * STOP_LOOK_MS);
+    const t0 = sys.nowMs();
+    stop.store(true, .release);
+    while (!joined.load(.acquire) and sys.nowMs() - t0 < 5000) sys.sleepMs(5);
+    const took = sys.nowMs() - t0;
+    // A server that ignores the stop is joined after its 10 s bound.
+    thread.join();
+    thread_joined = true;
+    try std.testing.expect(took <= 2 * STOP_LOOK_MS + 100);
+}
+
+/// A connected loopback pair for `Server.answer`: the server's end is
+/// nonblocking, as `serve` accepts it, and both ends have small buffers, so
+/// a large document is written in many parts as `trickle` takes it.
+const TestPair = struct {
+    server: sys.fd_t,
+    client: sys.fd_t,
+
+    fn open() !TestPair {
+        const ok = linux.E.SUCCESS;
+        const lrc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try std.testing.expectEqual(ok, linux.errno(lrc));
+        const lfd: sys.fd_t = @intCast(lrc);
+        defer sys.closeFd(lfd);
+        var sa: linux.sockaddr.in = .{ .port = 0, .addr = std.mem.nativeToBig(u32, 0x7F000001) };
+        try std.testing.expectEqual(ok, linux.errno(linux.bind(lfd, @ptrCast(&sa), @sizeOf(linux.sockaddr.in))));
+        var salen: linux.socklen_t = @sizeOf(linux.sockaddr.in);
+        try std.testing.expectEqual(ok, linux.errno(linux.getsockname(lfd, @ptrCast(&sa), &salen)));
+        try std.testing.expectEqual(ok, linux.errno(linux.listen(lfd, 1)));
+        const crc = linux.socket(linux.AF.INET, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0);
+        try std.testing.expectEqual(ok, linux.errno(crc));
+        const cfd: sys.fd_t = @intCast(crc);
+        errdefer sys.closeFd(cfd);
+        try testBuffer(cfd, linux.SO.RCVBUF, 8192);
+        try std.testing.expectEqual(ok, linux.errno(linux.connect(cfd, &sa, @sizeOf(linux.sockaddr.in))));
+        const arc = linux.accept4(lfd, null, null, linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK);
+        try std.testing.expectEqual(ok, linux.errno(arc));
+        const sfd: sys.fd_t = @intCast(arc);
+        try testBuffer(sfd, linux.SO.SNDBUF, 8192);
+        return .{ .server = sfd, .client = cfd };
+    }
+
+    fn testBuffer(fd: sys.fd_t, opt: u32, bytes: i32) !void {
+        const rc = linux.setsockopt(fd, sys.SOL_SOCKET, opt, @ptrCast(&bytes), @sizeOf(i32));
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+    }
+
+    /// What `trickle` read: how many bytes, and the first of them.
+    const Read = struct {
+        total: usize = 0,
+        first: [1024]u8 = undefined,
+
+        /// Bytes read after the end of the answer's headers: none until
+        /// they ended within the first bytes read.
+        fn body(self: *const Read) usize {
+            const seen = self.first[0..@min(self.total, self.first.len)];
+            const end = std.mem.find(u8, seen, "\r\n\r\n") orelse return 0;
+            return self.total - (end + 4);
+        }
+    };
+
+    /// Sends a request, then reads `chunk` bytes every `every_ms` until EOF
+    /// or `for_ms`, so each wait of the writer sees progress well within any
+    /// bound above `every_ms`. Records the bytes read.
+    fn trickle(fd: sys.fd_t, chunk: usize, every_ms: u64, for_ms: u64, read: *Read) void {
+        sys.writeAll(fd, "GET /metrics HTTP/1.1\r\n\r\n");
+        var buf: [4096]u8 = undefined;
+        const end = sys.nowMs() + for_ms;
+        while (sys.nowMs() < end) {
+            const rc = linux.read(fd, &buf, @min(chunk, buf.len));
+            switch (linux.errno(rc)) {
+                .SUCCESS => if (rc == 0) return else {
+                    if (read.total < read.first.len) {
+                        const n = @min(rc, read.first.len - read.total);
+                        @memcpy(read.first[read.total..][0..n], buf[0..n]);
+                    }
+                    read.total += rc;
+                },
+                .INTR => continue,
+                else => return,
+            }
+            sys.sleepMs(every_ms);
+        }
+    }
+};
+
+/// A registry whose document is several times the pair's buffers.
+fn testLargeRegistry() !Registry {
+    const workers = try std.testing.allocator.alloc(Stats, 2800);
+    for (workers) |*w| w.* = .{};
+    return .{ .workers = workers, .start_ms = sys.nowMs() };
+}
+
+test "stats endpoint: an answer has one write budget in all, however the client paces its reads" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    const reg = try testLargeRegistry();
+    defer std.testing.allocator.free(reg.workers);
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 500 };
+    const body = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(body);
+    // Precondition: at 512 bytes per 10 ms through 8 KiB buffers the whole
+    // document takes the client about 2 s, four budgets, while the writer
+    // waits under 300 ms for each part (measured on 6.18 loopback).
+    try std.testing.expect(render(&reg, body).len >= 96 * 1024);
+    var head: [256]u8 = undefined;
+
+    const pair = try TestPair.open();
+    defer sys.closeFd(pair.client);
+    defer sys.closeFd(pair.server);
+    var got: TestPair.Read = .{};
+    const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
+    const t0 = sys.nowMs();
+    const outcome = server.answer(pair.server, body, &head);
+    const took = sys.nowMs() - t0;
+    // Ends the reader: it sees EOF once what was sent is read. Joined
+    // before `got` is read, so the count is the reader's last.
+    _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    reader.join();
+    try std.testing.expect(outcome == .client);
+    try std.testing.expect(took <= 500 + STOP_LOOK_MS);
+    // The budget ended a delivery in progress: part of the document's
+    // body, not none of it (the headers alone) and not all of it, reached
+    // the client.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
+}
+
+test "stats endpoint: a stop ends an answer being written, between its partial writes" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    const reg = try testLargeRegistry();
+    defer std.testing.allocator.free(reg.workers);
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = .{}, .stop = &stop, .client_timeout_ms = 10_000 };
+    const body = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(body);
+    try std.testing.expect(render(&reg, body).len >= 96 * 1024);
+    var head: [256]u8 = undefined;
+
+    const pair = try TestPair.open();
+    defer sys.closeFd(pair.client);
+    defer sys.closeFd(pair.server);
+    var got: TestPair.Read = .{};
+    const reader = try std.Thread.spawn(.{}, TestPair.trickle, .{ pair.client, 512, 10, 6000, &got });
+    const stopper = std.Thread.spawn(.{}, struct {
+        fn run(s: *std.atomic.Value(bool)) void {
+            sys.sleepMs(150);
+            s.store(true, .release);
+        }
+    }.run, .{&stop}) catch |e| {
+        _ = linux.shutdown(pair.server, linux.SHUT.WR);
+        reader.join();
+        return e;
+    };
+    const t0 = sys.nowMs();
+    const outcome = server.answer(pair.server, body, &head);
+    const took = sys.nowMs() - t0;
+    _ = linux.shutdown(pair.server, linux.SHUT.WR);
+    stopper.join();
+    reader.join();
+    try std.testing.expect(outcome == .stopped);
+    try std.testing.expect(took <= 150 + STOP_LOOK_MS + 100);
+    // The stop came between partial writes: part of the document's body,
+    // not the headers alone, reached the client first.
+    try std.testing.expect(got.body() > 0 and got.body() < render(&reg, body).len);
+}
+
+test "stats endpoint: port 0 is opened on a port the kernel chose, and `addr` names it" {
+    if (@import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    sys.ignoreSigpipe();
+    var workers = [_]Stats{.{}};
+    workers[0].conns_accepted.add(5);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var stop = std.atomic.Value(bool).init(false);
+    var server = Server{ .reg = &reg, .addr = try sys.Addr.parse("127.0.0.1:0"), .stop = &stop, .client_timeout_ms = 500 };
+    try server.open();
+    defer server.close();
+    try std.testing.expect(server.addr.port != 0);
+    try std.testing.expect(server.addr.eql(try sys.localAddr(server.fd)));
+    var b: [64]u8 = undefined;
+    try std.testing.expect(!std.mem.endsWith(u8, server.addr.str(&b), ":0"));
+
+    const thread = try std.Thread.spawn(.{}, Server.serve, .{&server});
+    defer {
+        stop.store(true, .release);
+        thread.join();
+    }
+    // A scrape at the address `addr` names gets the real document.
+    var ss: std.posix.sockaddr.storage = undefined;
+    _ = server.addr.toSockaddr(&ss);
+    const scraper = try testClient(@ptrCast(@alignCast(&ss)));
+    defer sys.closeFd(scraper);
+    try testRecvTimeout(scraper, 2000);
+    sys.writeAll(scraper, "GET /metrics HTTP/1.1\r\nHost: zl4\r\n\r\n");
+    var got: [64 * 1024]u8 = undefined;
+    const out = testReadAll(scraper, &got);
+    try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 200 OK\r\n"));
+    try std.testing.expect(std.mem.find(u8, out, "zl4_conns_accepted 5\n") != null);
+}
+
+test "UDP flow refusals render one bounded series per reason" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].udp_flows_refused.inc(.descriptors);
+    workers[1].udp_flows_refused.inc(.descriptors);
+    workers[1].udp_flows_refused.inc(.source);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"descriptors\"} 2\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"source\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"draining\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"connect\"} 0\n") != null);
+    var lines: usize = 0;
+    var it = std.mem.splitScalar(u8, out, '\n');
+    while (it.next()) |line| {
+        if (std.mem.startsWith(u8, line, "zl4_udp_flows_refused{")) lines += 1;
+    }
+    try std.testing.expect(std.mem.find(u8, out, "zl4_udp_flows_refused{reason=\"source_port_limit\"} 0\n") != null);
+    try std.testing.expectEqual(@as(usize, 10), lines);
+}
+
+// A flow can use only its own worker's slots, so the sum hides a full worker.
+test "session slots render as retiring and allocatable, and the fewest on any one worker" {
+    var workers = [_]Stats{ .{}, .{} };
+    workers[0].udp_sessions_allocatable.set(5);
+    workers[1].udp_sessions_allocatable.set(2);
+    workers[0].udp_sessions_retiring.set(1);
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    var buf: [16 * 1024]u8 = undefined;
+    const out = render(&reg, &buf);
+    for ([_][]const u8{ "zl4_udp_sessions_retiring 1\n", "zl4_udp_sessions_allocatable 7\n", "zl4_udp_sessions_allocatable_min 2\n" }) |want|
+        try std.testing.expect(std.mem.find(u8, out, want) != null);
+}
+
+test "source ports in use and their limit render for the listeners that have one" {
+    var workers = [_]Stats{.{}};
+    var groups: [2]upstream.Group = undefined;
+    for (&groups, [_][]const u8{ "udp/127.0.0.1:53", "udp/127.0.0.1:54" }) |*g, name| {
+        g.* = .{ .servers = &.{}, .state = &.{}, .balance = .round_robin };
+        @memcpy(g.label_buf[0..name.len], name);
+        g.label_len = @intCast(name.len);
+    }
+    var limits = [_]reuse.PortLimit{ .{ .max = 50 }, .{} };
+    limits[0].used.store(7, .monotonic);
+    var buf: [32 * 1024]u8 = undefined;
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .groups = &groups, .port_limits = &limits };
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_udp_source_ports gauge\nzl4_udp_source_ports{listener=\"udp/127.0.0.1:53\"} 7\n# TYPE") != null);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_udp_source_ports_max gauge\nzl4_udp_source_ports_max{listener=\"udp/127.0.0.1:53\"} 50\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "127.0.0.1:54") == null);
+    const none = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .groups = &groups };
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_udp_source_ports") == null);
+}
+
+test "the check slots render for the address families that are checked" {
+    var workers = [_]Stats{.{}};
+    const cfg = config.Config{ .arena = undefined };
+    var slots = control.Slots{ .{ .family = .ipv4, .wanted = true, .cfg = &cfg }, .{ .family = .ipv6, .cfg = &cfg } };
+    slots[0].held.store(true, .monotonic);
+    slots[0].checks.store(7, .monotonic);
+    var buf: [32 * 1024]u8 = undefined;
+    const reg = Registry{ .workers = &workers, .start_ms = sys.nowMs(), .slots = &slots };
+    const out = render(&reg, &buf);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_health_slot_held gauge\nzl4_health_slot_held{family=\"ipv4\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "# TYPE zl4_health_slot_checks counter\nzl4_health_slot_checks{family=\"ipv4\"} 7\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "ipv6") == null);
+    const none = Registry{ .workers = &workers, .start_ms = sys.nowMs() };
+    try std.testing.expect(std.mem.find(u8, render(&none, &buf), "zl4_health_slot") == null);
+}
+
+test "health series fit their budget at the longest labels and 20-digit values, viewed or not" {
+    const n = 3;
+    var servers: [n]config.Server = undefined;
+    var state: [n]upstream.ServerState = @splat(.{});
+    var evidence: [n]upstream.Evidence = @splat(.{});
+    for (&servers, &evidence, 0..) |*s, *ev, i| {
+        // 58 bytes: a scoped (link-local) address, every group 4 digits.
+        var ip: [16]u8 = @splat(0xff);
+        ip[0] = 0xfe;
+        ip[1] = 0xbf;
+        s.* = .{ .addr = .{ .ip = ip, .port = 65535, .family = sys.Addr.AF_INET6, .scope = std.math.maxInt(u32) }, .gid = @intCast(i) };
+        s.check_addr = s.addr;
+        ev.result.store(@backingInt(upstream.Result.pass), .monotonic);
+        ev.unavailable.store(@backingInt(upstream.Unissued.local_other), .monotonic);
+        ev.passes.store(std.math.maxInt(u64), .monotonic);
+        ev.fails.store(std.math.maxInt(u64), .monotonic);
+        for (&ev.unissued) |*c| c.store(std.math.maxInt(u64) / 4, .monotonic);
+        ev.late_turns.store(std.math.maxInt(u64), .monotonic);
+    }
+    var abuf: [64]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 58), servers[0].addr.str(&abuf).len);
+    servers[2].assign = false;
+    var groups = [_]upstream.Group{.{ .servers = &servers, .state = &state, .balance = .round_robin, .evidence = &evidence }};
+    @memset(groups[0].label_buf[0..62], 'x');
+    groups[0].label_len = 62;
+    groups[0].health_in_flight.store(std.math.maxInt(u32), .monotonic);
+    groups[0].health_waiting.store(std.math.maxInt(u32), .monotonic);
+    groups[0].health_oldest_wait_ms.store(std.math.maxInt(u64), .monotonic);
+    groups[0].health_turn_wait_max_ms.store(std.math.maxInt(u64), .monotonic);
+    state[0].up.store(0, .monotonic);
+    state[1].up.store(0, .monotonic);
+    var workers = [_]Stats{.{}};
+    const reg = Registry{ .workers = &workers, .start_ms = 0, .groups = &groups };
+    // The series' TYPE lines are charged to the 32 KiB aggregate reserve.
+    var buf: [n * HEALTH_BYTES_PER_SERVER + HEALTH_BYTES_PER_LISTENER + 1024]u8 = undefined;
+    const len = renderHealth(&reg, &buf, std.math.maxInt(u64)) orelse return error.OverBudget;
+    const out = buf[0..len];
+    const lst: [62]u8 = @splat('x');
+    const addr = "[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff%4294967295]:65535";
+    // Both assignable servers DOWN: fail-open to them, never to the excluded one.
+    try std.testing.expect(std.mem.find(u8, out, "zl4_listener_fail_open{listener=\"" ++ lst ++ "\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_eligible{listener=\"" ++ lst ++ "\",server=\"1\",addr=\"" ++ addr ++ "\"} 1\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_eligible{listener=\"" ++ lst ++ "\",server=\"2\",addr=\"" ++ addr ++ "\"} 0\n") != null);
+    try std.testing.expect(std.mem.find(u8, out, "zl4_backend_up{listener=\"" ++ lst ++ "\",server=\"2\",addr=\"" ++ addr ++ "\"} 1\n") != null);
+    // A health change in progress during every look: health is rendered,
+    // eligibility and fail-open are left out with a comment.
+    groups[0].health_changing.store(1, .monotonic);
+    const len2 = renderHealth(&reg, &buf, std.math.maxInt(u64)) orelse return error.OverBudget;
+    const out2 = buf[0..len2];
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_eligible{") == null);
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_listener_fail_open{") == null);
+    try std.testing.expect(std.mem.find(u8, out2, "are left out: its health or policy moved during every look\n") != null);
+    try std.testing.expect(std.mem.find(u8, out2, "zl4_backend_up{") != null);
 }
