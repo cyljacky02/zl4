@@ -57,18 +57,21 @@ Scenarios (every one prints one JSON row; see `verdict`):
              refuse  B2 is the head, then B1 and B0: against the order of
                      the listeners, so that a waiter put back by any scan
                      of them shows. Served, they must come in the order
-                     they parked. As the credit returns, 64 connections
-                     arrive in the same lap and fill the queue with their
-                     connects and deadlines, and the next 5 enters that offer
-                     entries are refused (worker_trace.py). A worker that
-                     takes a turn before it has room spends A's idle
-                     receive's turn and B2's on them, and the queue empties
-                     before B1's
+                     they parked. 80 idle relays expire at one tick, and what
+                     ends them, two cancels and two closes each, fills the
+                     queue more than twice over. In that lap no enter takes
+                     any. The one that ends the lap does, and brings the
+                     credit to a worker whose queue is then full again, and
+                     the next 15 that offer entries are refused
+                     (worker_trace.py): a few laps, for a lap makes several.
+                     A worker that takes a turn before it has room spends A's
+                     idle receive's turn on them, and the next waiters', who
+                     are then served out of order
              refuse_long  the same, refused for --refuse-ms (150): longer
-                     than the queue of waiters. 72 connections arrive, more
-                     than the queue has room for, so connects are refused
-                     too, and each must reach its server within the same
-                     bound. --refusal says which enters.
+                     than the queue of waiters. With the credit 72
+                     connections arrive, whose connects are refused too, and
+                     each must reach its server within the same bound.
+                     --refusal says which enters.
                      all (default): every one that offers entries, as a
                      kernel out of memory does, so nothing can be served
                      until it ends. At most 300 ms: soon after, the worker
@@ -224,7 +227,7 @@ STATS = 28727
 A_PORT = 27901
 # The pressure's listener, and strand's further ones: the session that expires,
 # the pool's fillers and the relay that heads the queue.
-H_PORT, X_PORT, FILL_PORT, T_PORT = 27890, 27891, 27892, 27893
+H_PORT, X_PORT, FILL_PORT, T_PORT, IDLE_PORT = 27890, 27891, 27892, 27893, 27889
 # outlast's further UDP listeners: a request that waits, a session left idle.
 Y_PORT, Z_PORT = 27894, 27895
 
@@ -294,7 +297,7 @@ REST_S = 3 if args.cause == 'retire' and args.pressure == 'on' else 1
 config = f'workers 1\naffinity off\nstats {host}:{STATS}\ntick {args.tick}\nudp_reuse_after {REST_S}s\n'
 if not large:
     # strand: 16 is the smallest pool a worker takes; `reuse` fills it.
-    pool = {'reuse': 16, 'refuse': 128, 'refuse_long': 128}.get(args.cause, 64)
+    pool = {'reuse': 16, 'refuse': 256, 'refuse_long': 256}.get(args.cause, 64)
     config += f'max_conns {pool}\nbuffers 64\nbuffer_size 4096\nsq_entries 128\n'
 hsrv = socket.create_server((host, 0))
 hsrv.settimeout(5)
@@ -309,7 +312,8 @@ if strand:
     tsrv.settimeout(2)
     config += 'drain_timeout 1s\n'
     config += f'listen udp {host}:{X_PORT} {{\n idle_timeout 1s\n server {host}:{backend["X"].getsockname()[1]}\n}}\n'
-    for tport, ends in ((FILL_PORT, '0'), (T_PORT, '1s' if args.cause == 'reuse' else '0')):
+    for tport, ends in ((FILL_PORT, '0'), (T_PORT, '1s' if args.cause == 'reuse' else '0'),
+                        *([(IDLE_PORT, '3s')] if args.cause in ('refuse', 'refuse_long') else [])):
         config += f'listen tcp {host}:{tport} {{\n idle_timeout {ends}\n server {host}:{tsrv.getsockname()[1]}\n}}\n'
 
 if idle:
@@ -484,7 +488,8 @@ def run_strand():
     """The `strand` scenario, from sessions opened to its rules."""
     cause, pressed = args.cause, args.pressure == 'on'
     tick_s = {'2s': 2.0, '250ms': .25}[args.tick]
-    crowd = {'refuse': 64, 'refuse_long': 72}.get(cause, 0)
+    crowd = 72 if cause == 'refuse_long' else 0
+    idlers = 80 if cause in ('refuse', 'refuse_long') else 0   # each ends in 4 entries, of 128
     taken = []       # when the server took each of them
     w = row['witness'] = {}
 
@@ -517,6 +522,8 @@ def run_strand():
             assert echo(head, far, b'T1')
         elif cause == 'reuse':
             fillers = [relay(FILL_PORT) for _ in range(pool - 1 - HOLDERS)]
+        for _ in range(idlers):   # they expire 3 s from here, at a tick
+            relay(IDLE_PORT)
         opened = metrics(STRAND_KEYS)
         # --- every buffer held, the head parked, B0-B2 parked behind it -------
         if pressed:
@@ -545,7 +552,7 @@ def run_strand():
             opened['conns_rejected'] = until('the pool took one more than its size',
                                              lambda n: n['conns_rejected'] == m['conns_rejected'] + 1, 1)['conns_rejected']
             extra.close()
-        for n in reversed(names) if crowd else names:
+        for n in reversed(names) if idlers else names:
             park(f'listener {n}', 1, lambda: send_one(n, 0))
             if not pressed:
                 drain(time.monotonic() + args.bound / 1000, lambda: got[n])
@@ -591,11 +598,15 @@ def run_strand():
             if m['conns_live'] != pool or m['conns_rejected'] != opened['conns_rejected']:
                 invalid(f'the slot was not taken again: {m}')
         elif cause in ('refuse', 'refuse_long'):
+            if metrics(STRAND_KEYS)['timeouts'] != opened['timeouts']:
+                invalid('the idle relays expired before the others had parked')
             if pressed:
-                next_tick()
                 (tid,) = worker_trace.worker_tids(row['pid'], 1)
                 tracer = worker_trace.WorkerTracer(tid).attach()
-                tracer.hold('entry')
+                # The lap that ends the idle relays, its queue full for the first time.
+                tracer.hold('entry', 3 + 2 * tick_s, offering=100)
+            else:
+                until('the idle relays did not expire', lambda m: m['timeouts'] == opened['timeouts'] + idlers, 3 + 2 * tick_s)
 
             def serve():
                 while len(taken) < crowd:
@@ -605,7 +616,8 @@ def run_strand():
                         return
                     taken.append(rel(time.time_ns()))
 
-            threading.Thread(target=serve, daemon=True).start()
+            if crowd:
+                threading.Thread(target=serve, daemon=True).start()
             crowd_ms = rel(time.time_ns())
             socks.extend(socket.create_connection((host, T_PORT), 2) for _ in range(crowd))
         else:
@@ -622,14 +634,15 @@ def run_strand():
                 return int(Path(f'/proc/{p.pid}/task/{tid}/schedstat').read_text().split()[0])
 
             h2.paused()
-            tracer.refuse_next = 5 if cause == 'refuse' else None
-            tracer.mode = 'refuse_submit' if args.refusal == 'submit' else 'refuse_all'
+            tracer.mode = 'refuse_submit'
+            if args.refusal == 'all':
+                tracer.then = 'refuse_all', 15 if cause == 'refuse' else None
             tracer.release()
             deadline = time.monotonic() + 1
             if refuse_long:
                 # From the first one refused: the lap that takes the
                 # connections is a long one, traced.
-                while not tracer.refused['enter'] and time.monotonic() < deadline:
+                while (tracer.then or not tracer.refused['enter']) and time.monotonic() < deadline:
                     time.sleep(.0005)
                 began, enters, cpu = time.monotonic(), tracer.enters, spent_ns()
                 time.sleep(args.refuse_ms / 1000)
@@ -645,7 +658,7 @@ def run_strand():
                     credit_ms = rel(time.time_ns())
                 tracer.mode = 'pass'
             else:
-                while tracer.refused['enter'] < 5 and time.monotonic() < deadline:
+                while tracer.mode != 'pass' and time.monotonic() < deadline:
                     time.sleep(.0005)
                 credit_ms = rel(time.time_ns())
             tracer.detach()
