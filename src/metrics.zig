@@ -410,10 +410,10 @@ pub const Stats = struct {
     /// Counter nor a Gauge, so the summed series below never include it.
     zc_slot_used: if (SLOT_USED_MASK) SlotUseMask else void = if (SLOT_USED_MASK) .{} else {},
 
-    // 76 words (48 scalar counter/gauge fields, the histogram's 18 counter
-    // words and 10 flow refusal reasons) plus the two directional ledgers. Keep
-    // both
-    // builds on whole cache lines; the size tests below guard the count.
+    // 77 words (48 scalar counter/gauge fields, the histogram's 18 counter
+    // words and 11 flow refusal reasons) plus the two directional ledgers.
+    // Keep both builds on whole cache lines; the size tests below guard the
+    // count.
     _pad: [(64 - ((77 * 8 + 2 * @sizeOf(UdpWork) + (if (SLOT_USED_MASK) 8 else 0)) % 64)) % 64]u8 = undefined,
 
     pub inline fn udp(self: *Stats, direction: UdpDirection) *UdpWork {

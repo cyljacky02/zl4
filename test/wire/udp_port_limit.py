@@ -88,7 +88,7 @@ CASES = {
     'refused_config': dict(workers=1, limit=0, ports=1000),
 }
 NET_RATE, NET_BURST, NET_FLOOD, NET_QUIET = 10, 100, 400, 50
-FLOODING, QUIET = '10.62.7.1', '10.62.8.1'
+FLOODING, FLOODING_TOO, QUIET = '10.62.7.1', '10.62.7.200', '10.62.8.1'
 # fault: (its case, the checks it turns red, all and no others); none where the row is an error
 FAULTS = {
     'one_more': ('flood_2w', 'never_more_ports_than_the_limit gauge_never_above_the_limit gauges_say_the_limit'),
@@ -223,7 +223,7 @@ class Bench:
         lab.veth('H', 'peers', 'P', 'eth0')
         lab.addr('H', 'peers', f'{H}/24')
         lab.sh('H', 'sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.peers.rp_filter=0')
-        lab.addr('P', 'eth0', f'{P}/24', '10.62.0.3/24', f'{BACK[0]}/24', f'{FLOODING}/24', f'{QUIET}/24')
+        lab.addr('P', 'eth0', f'{P}/24', '10.62.0.3/24', f'{BACK[0]}/24', f'{FLOODING}/24', f'{FLOODING_TOO}/24', f'{QUIET}/24')
         for ip in (FLOODING, QUIET):
             lab.sh('H', f'ip route add {ip.rsplit(".", 1)[0]}.0/24 via {P} dev peers')
         last = 40000 + (20000 if a.fault in ('wide_range', 'net_room') else plan['ports']) - 1
@@ -614,7 +614,9 @@ def net(b, row, check, pre, fault):
     old.sendto(message(b'e', n), LIMITED)
     pre['its_first_flow_is_served'] = old.recvfrom(4096) == (message(b'e', n), LIMITED)
     began, before = now(), len(b.arrived())
-    b.offer(NET_FLOOD, ip=FLOODING)
+    # From two addresses of the /24: it is the network that has the rate.
+    for ip in (FLOODING, FLOODING_TOO):
+        b.offer(NET_FLOOD // 2, ip=ip)
     m = b.settled()
     took = now() - began
     flooded = len(b.arrived()) - before

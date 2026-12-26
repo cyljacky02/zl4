@@ -23,9 +23,9 @@ const reuse = @import("reuse.zig");
 
 /// What a network that was quiet may open at once, in seconds of its rate.
 pub const burst_s = 10;
-const horizon_us = burst_s * std.time.us_per_s;
-/// Of what the automatic ports sustain, the part one network may open unless
-/// `net_new_flows` says otherwise.
+const horizon_ns = burst_s * std.time.ns_per_s;
+/// Of what a listener's source ports sustain, the part one network may open
+/// unless `net_new_flows` says otherwise.
 pub const default_share = 4;
 /// Cells in a row.
 const width = 4096;
@@ -33,11 +33,15 @@ const width = 4096;
 const say_every_ms = 10_000;
 
 /// A listener's rate for one network: `net_new_flows`, or a share of what the
-/// automatic ports sustain. Null for none: a TCP listener, 0, or no range read.
-pub fn rate(cfg: *const config.Config, l: *const config.Listener, ports: u64) ?u32 {
+/// source ports it can have sustain, and at least 1. Null for none: a TCP
+/// listener, 0, or no `net_new_flows` where the port range could not be read.
+pub fn rate(cfg: *const config.Config, l: *const config.Listener, automatic_ports: u64) ?u32 {
     if (l.proto != .udp) return null;
-    const n = l.net_new_flows orelse std.math.cast(u32, reuse.flowsPerSecond(cfg, ports) / default_share) orelse std.math.maxInt(u32);
-    return if (n > 0) n else null;
+    if (l.net_new_flows) |n| return if (n > 0) n else null;
+    const ports = @min(automatic_ports, l.max_source_ports orelse automatic_ports);
+    if (ports == 0) return null;
+    const sustained = ports * std.time.ms_per_s / @max(reuse.afterMs(cfg), l.idle_timeout_ms, 1);
+    return @intCast(std.math.clamp(sustained / default_share, 1, std.math.maxInt(u32)));
 }
 
 /// Each listener's, or nothing at all when none has one.
@@ -46,7 +50,7 @@ pub fn share(gpa: std.mem.Allocator, cfg: *const config.Config, ports: u64) std.
         if (rate(cfg, l, ports) != null) break;
     } else return &.{};
     var seed: u64 = sys.nowNs();
-    // Without it the cells could be worked out by who knows the start's time.
+    // Should it fail, the start's time in nanoseconds has to do.
     _ = sys.linux.getrandom(std.mem.asBytes(&seed), @sizeOf(u64), 0);
     const all = try gpa.alloc(?*NetLimit, cfg.listeners.len);
     for (cfg.listeners, all) |*l, *slot| {
@@ -60,14 +64,17 @@ pub fn share(gpa: std.mem.Allocator, cfg: *const config.Config, ports: u64) std.
 }
 
 /// What the plan says of them.
-pub fn report(cfg: *const config.Config, ports: u64) void {
+pub fn report(cfg: *const config.Config, automatic_ports: u64) void {
     for (cfg.listeners) |*l| {
         if (l.proto != .udp) continue;
         var lb: [64]u8 = undefined;
-        const n = rate(cfg, l, ports) orelse continue;
-        sys.info("listen udp {s} net_new_flows={d}{s}: of one client network (IPv4 /24, IPv6 /56), {d} new flows at once and then that many a second; beyond it they are {s}", .{
-            l.label(&lb), n, if (l.net_new_flows == null) " (default, a quarter of what the automatic ports sustain)" else "", @as(u64, n) * burst_s,
-            if (l.net_new_flows_refuse) "refused (zl4_udp_flows_refused reason net_limit)" else "counted (zl4_udp_net_new_flows_over) and served; net_new_flows_refuse on refuses them",
+        const n = rate(cfg, l, automatic_ports) orelse {
+            if (l.net_new_flows_refuse) sys.warn("listen udp {s}: net_new_flows_refuse is on, but the automatic port range could not be read, so there is no rate to go by and nothing is refused. Give it one: net_new_flows N", .{l.label(&lb)});
+            continue;
+        };
+        sys.info("listen udp {s} net_new_flows={d}{s}: of one client network (IPv4 /24, IPv6 /56), {d} new flows at once and then that many a second; those beyond it are {s}", .{
+            l.label(&lb), n, if (l.net_new_flows == null) " (default, a quarter of what the source ports it can have sustain)" else "", @as(u64, n) * burst_s,
+            if (l.net_new_flows_refuse) "refused (zl4_udp_flows_refused reason net_limit)" else "counted (zl4_udp_net_new_flows_over) and not refused for it; net_new_flows_refuse on refuses them",
         });
     }
 }
@@ -84,29 +91,32 @@ pub const NetLimit = struct {
 
     pub const Verdict = enum { within, over };
 
-    /// One new flow of `client`, at `now_ms` on the workers' clock.
+    /// One new flow of `client`, at `now_ms` on the caller's clock. The cell
+    /// with less in it is the one that counts, and the other is brought up to
+    /// it: so a cell others share grows no faster than it must. A worker whose
+    /// clock is behind takes nothing out of either.
     pub fn take(self: *NetLimit, client: sys.Addr, now_ms: u64) Verdict {
-        const now = now_ms * std.time.us_per_ms;
-        const cost = @max(1, std.time.us_per_s / self.per_second);
+        const now = now_ms * std.time.ns_per_ms;
+        const cost = @max(1, std.time.ns_per_s / self.per_second);
         const h = Net.of(client).hash(self.seed);
         const cells = [2]*std.atomic.Value(u64){
             &self.rows[0][@as(u32, @truncate(h)) % width],
             &self.rows[1][@as(u32, @truncate(h >> 32)) % width],
         };
-        const full = now + horizon_us;
-        for (cells) |cell| {
-            if (cell.load(.monotonic) + cost <= full) break;
-        } else {
-            _ = self.over.fetchAdd(1, .monotonic);
-            return .over;
+        while (true) {
+            const at = [2]u64{ cells[0].load(.monotonic), cells[1].load(.monotonic) };
+            const less: u1 = @intFromBool(at[1] < at[0]);
+            if (at[less] + cost > now + horizon_ns) {
+                _ = self.over.fetchAdd(1, .monotonic);
+                return .over;
+            }
+            const next = @max(at[less], now) + cost;
+            if (cells[less].cmpxchgWeak(at[less], next, .monotonic, .monotonic) != null) continue;
+            // Another worker that looks before this line sees the old value
+            // there and lets one more in: now and then one, never a stream.
+            _ = cells[1 - less].fetchMax(next, .monotonic);
+            return .within;
         }
-        // Two workers can both see room for one: over by as many as there are
-        // workers, at the most.
-        for (cells) |cell| {
-            var at = cell.load(.monotonic);
-            while (true) at = cell.cmpxchgWeak(at, @min(@max(at, now) + cost, full), .monotonic, .monotonic) orelse break;
-        }
-        return .within;
     }
 
     /// Whether to name the network in the log: once in ten seconds, whichever
@@ -232,7 +242,28 @@ test "the network that is over is named once in ten seconds" {
     try testing.expect(l.mayAnnounce(10_500));
 }
 
-test "several workers let in no more than one over each" {
+test "a worker whose clock is behind gives nothing back" {
+    const l = try testing.allocator.create(NetLimit);
+    defer testing.allocator.destroy(l);
+    l.* = .{ .per_second = 100, .seed = 1 };
+    try testing.expectEqual(@as(u32, 1000), taken(l, "192.0.2.1:1", 2000, 10_000));
+    try testing.expectEqual(@as(u32, 0), taken(l, "192.0.2.1:1", 50, 9_980));
+    try testing.expectEqual(@as(u32, 1), taken(l, "192.0.2.1:1", 50, 10_010));
+}
+
+test "rates at the ends of the range neither overflow nor lie" {
+    const l = try testing.allocator.create(NetLimit);
+    defer testing.allocator.destroy(l);
+    l.* = .{ .per_second = 1, .seed = 1 };
+    try testing.expectEqual(@as(u32, 10), taken(l, "192.0.2.1:1", 50, 1 << 40));
+    l.* = .{ .per_second = 300_000, .seed = 1 };
+    const n = taken(l, "192.0.2.1:1", 3_100_000, 5000);
+    try testing.expect(n >= 3_000_000 and n <= 3_000_400);
+    l.* = .{ .per_second = std.math.maxInt(u32), .seed = 1 };
+    try testing.expectEqual(@as(u32, 1000), taken(l, "192.0.2.1:1", 1000, 5000));
+}
+
+test "several workers let in hardly more than one" {
     const l = try testing.allocator.create(NetLimit);
     defer testing.allocator.destroy(l);
     l.* = .{ .per_second = 1000, .seed = 1 };
@@ -245,6 +276,6 @@ test "several workers let in no more than one over each" {
     }.run, .{ l, &in });
     for (threads) |t| t.join();
     const n = in.load(.monotonic);
-    try testing.expect(n >= 10_000 and n <= 10_000 + threads.len);
+    try testing.expect(n >= 10_000 and n <= 10_100);
     try testing.expectEqual(@as(u64, 80_000 - n), l.over.load(.monotonic));
 }

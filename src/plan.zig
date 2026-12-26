@@ -767,6 +767,10 @@ test "each UDP listener has a rate for one network, its own or a share of the po
         try testing.expectEqual(n, if (l) |x| x.per_second else null);
         if (l) |x| try testing.expectEqual(refuse, x.refuse);
     }
+    // The share is of what the listener itself can have, and never nothing.
+    var few = try compileText("udp_reuse_after 60s\nlisten udp :53 { idle_timeout 1s max_source_ports 1000 server 10.0.0.1:1 }\nlisten udp :54 { max_source_ports 100 net_new_flows_refuse on idle_timeout 2h server 10.0.0.1:1 }", four_cpus);
+    defer few.deinit();
+    for (try net_limit.share(arena.allocator(), &few, 28_232), [_]u32{ 4, 1 }) |l, n| try testing.expectEqual(n, l.?.per_second);
     // Nothing to share out: no range could be read, and no rate is given.
     var none = try compileText("listen tcp :80 { server 10.0.0.1:1 }\nlisten udp :53 { server 10.0.0.1:1 }", four_cpus);
     defer none.deinit();

@@ -458,11 +458,11 @@ fn refuseSource(w: *Worker) error{Refused} {
 fn announceNet(w: *Worker, lid: u16, limit: *const net_limit.NetLimit, key: sys.Addr) void {
     var nb: [80]u8 = undefined;
     var lb: [64]u8 = undefined;
-    sys.warn("listen udp {s}: {s} opens more than {d} new flows a second (net_new_flows); {s}. {d} beyond their network's rate so far, over all networks", .{
-        w.listeners[lid].cfg.label(&lb), net_limit.Net.of(key).str(&nb), limit.per_second,
-        if (limit.refuse) "refused until it slows down, its open flows are served" else "only counted, net_new_flows_refuse is off",
-        limit.over.load(.monotonic),
-    });
+    const text = "listen udp {s}: {s} opens more than {d} new flows a second (net_new_flows); {s}. {d} beyond their network's rate so far, over all networks";
+    const args = .{ w.listeners[lid].cfg.label(&lb), net_limit.Net.of(key).str(&nb), limit.per_second };
+    const so_far = limit.over.load(.monotonic);
+    // Only counted, it may be what the site always has: one NAT, say.
+    if (limit.refuse) sys.warn(text, args ++ .{ "refused until it slows down, its open flows are served", so_far }) else sys.info(text, args ++ .{ "only counted, net_new_flows_refuse is off", so_far });
 }
 
 /// Opens a session for a new flow, or refuses and counts the refusal once under
@@ -472,17 +472,18 @@ fn announceNet(w: *Worker, lid: u16, limit: *const net_limit.NetLimit, key: sys.
 /// references).
 fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) error{Refused}!u32 {
     if (w.draining) return refuse(w, .draining);
-    // First, and before any port is touched: a flood from one network ends
-    // here for the price of a look at two cells.
-    if (w.shared.net_limits.len > 0) if (w.shared.net_limits[lid]) |limit| if (limit.take(key, w.now) == .over) {
-        if (limit.mayAnnounce(w.now)) announceNet(w, lid, limit, key);
-        if (limit.refuse) return refuse(w, .net_limit);
-    };
     // What has rested is anyone's, before the kernel is asked for a port:
     // more is freed than this flow takes. While this run or its worker must
     // wait for a rest to end, the kernel is not asked.
     freePorts(w, 2);
     if (w.ports.waits(w.now) or w.ports.full()) return refuse(w, .reuse_distance);
+    // Before anything is taken for the flow: a flood from one network ends
+    // here for the price of a look at two cells. Not while no flow at all can
+    // be had: that would spend its network's rate on clients that only retry.
+    if (w.shared.net_limits.len > 0) if (w.shared.net_limits[lid]) |limit| if (limit.take(key, w.now) == .over) {
+        if (limit.mayAnnounce(w.now)) announceNet(w, lid, limit, key);
+        if (limit.refuse) return refuse(w, .net_limit);
+    };
     // The credit of the listener's `max_source_ports` before anything is taken
     // for the flow: at the limit a flood's datagram ends here. A port that has rested on another worker is still counted until
     // that worker frees it, at the latest by its next tick (`tick`), or one of
@@ -1895,6 +1896,24 @@ fn endWithSendUnsettled(r: *Relay) !void {
     try std.testing.expectEqual(@as(?u32, new), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 0), r.stats.stale_gen.get());
     try std.testing.expectEqual(@as(u64, 0), r.stats.stale_free.get());
+}
+
+test "while no flow can be had, a client that retries does not spend its network's rate" {
+    try Relay.inChild(60_000, struct {
+        fn scenario(r: *Relay) !void {
+            const limit = r.shared.net_limits[0].?;
+            limit.per_second = 1;
+            limit.refuse = true;
+            const key = try sys.localAddr(r.client);
+            r.shared.ports.after_ms = 60_000;
+            r.shared.ports.opens_at_ms = r.w.now + 1000;
+            for (0..50) |_| try std.testing.expectError(error.Refused, admitSession(&r.w, 0, key, &.{}));
+            try std.testing.expectEqual(@as(u64, 50), r.stats.udp_flows_refused.get(.reuse_distance));
+            try std.testing.expectEqual(@as(u64, 0), limit.over.load(.monotonic));
+            r.w.now += 1001;
+            _ = try admitSession(&r.w, 0, key, &.{});
+        }
+    }.scenario);
 }
 
 test "beyond its network's rate a new flow is served and counted, or refused: an open one is not looked at" {
