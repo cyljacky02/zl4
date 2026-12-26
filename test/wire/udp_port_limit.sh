@@ -21,7 +21,7 @@ wire_shape=(--fields 'all_back asked_after_s at_first at_rest at_the_limit besid
     gauge_most held kernel let_in looks most_at_once preconditions:true refused seconds sha256 slip_ms starts too_young
     wrong:empty')
 cases=("$@")
-[ $# -gt 0 ] || wire_cases "$here/udp_port_limit.py" 8 || exit 2
+[ $# -gt 0 ] || wire_cases "$here/udp_port_limit.py" 10 || exit 2
 lock=${ZL4_TIMING_LOCK:-/tmp/zl4-167-timing.lock}
 locked=(flock -x -w "${ZL4_LOCK_WAIT:-1200}" "$lock")
 [ "$lock" != none ] || locked=()

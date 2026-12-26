@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Process / Wire: a UDP listener's own limit of source ports, `max_source_ports`
-(#167). Run through udp_port_limit.sh:
+(#167), and one client network's rate of new flows, `net_new_flows`. Run through
+udp_port_limit.sh:
 
     udp_port_limit.py ZL4 SCRATCH --case NAME [--fault NAME] | --list
 
@@ -34,6 +35,13 @@ readings share is never more than there were at once.
                   draws them, finds them too young and lets them rest, and those
                   count: the listener has its 8 without a flow. When they have
                   rested it lets in 8
+  net_refused     300 ports, and 10 new flows a second for one network, 100 of
+                  them at once. A /24 opens 400: its burst and what the time
+                  allows get in, the others are refused before they take a port.
+                  Then 50 clients of another /24 all get in, and a flow the first
+                  had open goes on
+  net_counted     the control: the same, only counted. The first network gets
+                  every port, and the other none
   refused_config  0, and a limit on a TCP listener, end the start with status 2
                   before anything is bound
 
@@ -75,8 +83,12 @@ CASES = {
     'cycles': dict(workers=2, limit=32, ports=1000, idle='300ms', after='2s'),
     'refused_connect': dict(workers=1, limit=32, ports=1000, idle='10s'),
     'earlier_run': dict(workers=1, limit=8, ports=64, idle='10s', after='3s'),
+    'net_refused': dict(workers=2, limit=None, ports=300, idle='20s', after='60s', net='on'),
+    'net_counted': dict(workers=2, limit=None, ports=300, idle='20s', after='60s', net='off'),
     'refused_config': dict(workers=1, limit=0, ports=1000),
 }
+NET_RATE, NET_BURST, NET_FLOOD, NET_QUIET = 10, 100, 400, 50
+FLOODING, QUIET = '10.62.7.1', '10.62.8.1'
 # fault: (its case, the checks it turns red, all and no others); none where the row is an error
 FAULTS = {
     'one_more': ('flood_2w', 'never_more_ports_than_the_limit gauge_never_above_the_limit gauges_say_the_limit'),
@@ -96,6 +108,10 @@ FAULTS = {
     'other_reason': ('refused_connect', 'refused_for_their_own_reasons'),
     'none_too_young': ('earlier_run', 'too_young_ports_count refused_while_they_rest'),
     'fewer': ('earlier_run', 'too_young_ports_count the_limit_is_let_in_once_they_have_rested'),
+    'net_only_counts': ('net_refused', 'its_burst_and_its_rate_get_in the_others_are_refused_for_their_network another_network_gets_in'),
+    'net_the_same': ('net_refused', 'another_network_gets_in'),
+    'net_uncounted': ('net_refused', 'the_others_are_refused_for_their_network'),
+    'net_room': ('net_counted', 'only_counted_it_starves_another_network'),
     'valid': ('refused_config', 'exit_2 says_why nothing_bound'),
 }
 now = time.monotonic
@@ -207,8 +223,10 @@ class Bench:
         lab.veth('H', 'peers', 'P', 'eth0')
         lab.addr('H', 'peers', f'{H}/24')
         lab.sh('H', 'sysctl -q -w net.ipv4.conf.all.rp_filter=0 net.ipv4.conf.peers.rp_filter=0')
-        lab.addr('P', 'eth0', f'{P}/24', '10.62.0.3/24', f'{BACK[0]}/24')
-        last = 40000 + (20000 if a.fault == 'wide_range' else plan['ports']) - 1
+        lab.addr('P', 'eth0', f'{P}/24', '10.62.0.3/24', f'{BACK[0]}/24', f'{FLOODING}/24', f'{QUIET}/24')
+        for ip in (FLOODING, QUIET):
+            lab.sh('H', f'ip route add {ip.rsplit(".", 1)[0]}.0/24 via {P} dev peers')
+        last = 40000 + (20000 if a.fault in ('wide_range', 'net_room') else plan['ports']) - 1
         lab.sh('H', f'sysctl -q -w net.ipv4.ip_local_port_range="40000 {last}"')
         udp = [lab.udp('P', socket.AF_INET, b) for b in (BACK, BACK_OTHER)]
         for s in udp:
@@ -243,6 +261,7 @@ udp_reuse_dir {self.shm}
 listen udp {LIMITED[0]}:{LIMITED[1]} {{
  idle_timeout {plan.get('idle', '500ms')}
 {f' max_source_ports {limit}' if limit is not None else ''}
+{f' net_new_flows {NET_RATE} net_new_flows_refuse {"off" if self.a.fault == "net_only_counts" else plan["net"]}' if 'net' in plan else ''}
  server {BACK[0]}:{BACK[1]}
 }}
 listen udp {OTHER[0]}:{OTHER[1]} {{
@@ -255,15 +274,15 @@ listen tcp {TCP[0]}:{TCP[1]} {{ server {BACK_TCP[0]}:{BACK_TCP[1]} }}
         require(self.proxy.wait_ready(), 'zl4 serves: ' + self.proxy.log()[-1500:])
         return self.proxy
 
-    def client(self):
+    def client(self, ip=P):
         """A client that zl4 has not seen: a port not used before."""
         self.port += 1
-        return self.lab.udp('P', socket.AF_INET, (P, self.port)), self.port
+        return self.lab.udp('P', socket.AF_INET, (ip, self.port)), self.port
 
-    def offer(self, clients, service=b'a', to=LIMITED):
+    def offer(self, clients, service=b'a', to=LIMITED, ip=P):
         """One datagram from each of `clients` new clients."""
         for _ in range(clients):
-            s, n = self.client()
+            s, n = self.client(ip)
             s.sendto(message(service, n), to)
             s.close()
             time.sleep(.0005)
@@ -276,7 +295,8 @@ listen tcp {TCP[0]}:{TCP[1]} {{ server {BACK_TCP[0]}:{BACK_TCP[1]} }}
         got = {dict(lab)['reason']: int(v) for lab, v in wv.labelled(m, 'zl4_udp_flows_refused').items()}
         one = {k: int(wv.value(m, 'zl4_' + k)) for k in ('udp_sessions_active', 'udp_sessions_retiring', 'udp_sessions_opened', 'udp_ports_resting', 'io_errors')}
         ports = [{dict(lab)['listener']: int(v) for lab, v in wv.labelled(m, name).items()} for name in ('zl4_udp_source_ports', 'zl4_udp_source_ports_max')]
-        return dict(one, refused={k: v for k, v in got.items() if v}, gauge=ports[0].get(LABEL), gauges=ports)
+        over = {dict(lab)['listener']: int(v) for lab, v in wv.labelled(m, 'zl4_udp_net_new_flows_over').items()}
+        return dict(one, refused={k: v for k, v in got.items() if v}, gauge=ports[0].get(LABEL), gauges=ports, net_over=over.get(LABEL))
 
     def outside(self):
         self.lab.enter('H')
@@ -586,6 +606,45 @@ def earlier_run(b, row, check, pre, fault):
     check('exit_0', row['exit'] == 0)
 
 
+def net(b, row, check, pre, fault):
+    b.zl4(None)
+    # Its first flow, which stays open.
+    old, n = b.client(FLOODING)
+    old.settimeout(1)
+    old.sendto(message(b'e', n), LIMITED)
+    pre['its_first_flow_is_served'] = old.recvfrom(4096) == (message(b'e', n), LIMITED)
+    began, before = now(), len(b.arrived())
+    b.offer(NET_FLOOD, ip=FLOODING)
+    m = b.settled()
+    took = now() - began
+    flooded = len(b.arrived()) - before
+    b.offer(NET_QUIET, ip=FLOODING if fault == 'net_the_same' else QUIET)
+    after = b.settled()
+    quiet = len(b.arrived()) - before - flooded
+    old.sendto(message(b'e', n, 1), LIMITED)
+    try:
+        goes_on = old.recvfrom(4096) == (message(b'e', n, 1), LIMITED)
+    except TimeoutError:
+        goes_on = False
+    row['beside'] = dict(flooding=flooded, quiet=quiet, over=m['net_over'], seconds=round(took, 2))
+    row['refused'] = m['refused']
+    refused = m['refused'].get('net_limit', 0) + (fault == 'net_uncounted')
+    row['exit'] = b.proxy.stop()
+    if b.plan['net'] == 'on':
+        pre['the_ports_were_enough'] = set(m['refused']) <= {'net_limit'} or fault == 'net_only_counts'
+        # What the first flow took, and what came while the flood went on.
+        check('its_burst_and_its_rate_get_in', NET_BURST - 1 <= flooded <= NET_BURST + NET_RATE * took + b.plan['workers'])
+        check('the_others_are_refused_for_their_network', m['refused'].keys() == {'net_limit'} and refused == NET_FLOOD - flooded == m['net_over'])
+        check('another_network_gets_in', quiet == NET_QUIET and after['refused'] == m['refused'])
+    else:
+        check('counted_beyond_the_rate', NET_FLOOD - NET_BURST - NET_RATE * took - b.plan['workers'] <= m['net_over'] <= NET_FLOOD - NET_BURST + 1)
+        check('none_refused_for_its_network', 'net_limit' not in after['refused'])
+        check('only_counted_it_starves_another_network', flooded >= b.plan['ports'] - 1 and quiet == 0)
+    check('its_open_flow_goes_on', goes_on)
+    check('io_errors_0', after['io_errors'] == 0)
+    check('exit_0', row['exit'] == 0)
+
+
 def refused_config(b, row, check, pre, fault):
     udp, tcp = f'listen udp {H}:27401 {{{{ {{}} server {P}:9001 }}}}\n', f'listen tcp {H}:27403 {{{{ {{}} server {P}:9003 }}}}\n'
     limit = 'max_source_ports 0' if fault != 'valid' else 'max_source_ports 5'
@@ -636,7 +695,7 @@ def main():
         require(a.fault is None or FAULTS[a.fault][0] == a.case, f'--fault {a.fault} is for another case')
         os.chown(shm, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
         b = Bench(lab, a, row, CASES[a.case], shm)
-        {'flood': flood}.get(a.case.split('_')[0], globals().get(a.case))(b, row, row['checks'].__setitem__, row['preconditions'], a.fault)
+        {'flood': flood, 'net': net}.get(a.case.split('_')[0], globals().get(a.case))(b, row, row['checks'].__setitem__, row['preconditions'], a.fault)
         row['failed'] = sorted(k for k, v in row['checks'].items() if v is not True)
         lacks = sorted(k for k, v in row['preconditions'].items() if v is not True)
         if lacks:
