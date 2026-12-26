@@ -22,6 +22,7 @@ const wrk = @import("worker.zig");
 const udp = @import("udp.zig");
 const stop_deadline = @import("stop_deadline.zig");
 const reuse = @import("reuse.zig");
+const net_limit = @import("net_limit.zig");
 
 const linux = sys.linux;
 const posix = sys.posix;
@@ -109,6 +110,7 @@ pub const Plan = struct {
         });
         sys.info("start: start_wait={d}ms, the longest it waits for a socket still bound to one of its endpoints to leave; an endpoint a live zl4 run claims is refused at once", .{cfg.start_wait_ms});
         reuse.report(cfg);
+        net_limit.report(cfg, automaticPorts());
         reportSendBuffers(cfg);
     }
 
@@ -204,9 +206,14 @@ pub const Plan = struct {
             .stop = stop,
             .stats = stats,
             .port_limits = port_limits,
+            .net_limits = try net_limit.share(gpa, cfg, automaticPorts()),
         };
     }
 };
+
+fn automaticPorts() u64 {
+    return if (sys.localPortRange()) |r| r.count() else 0;
+}
 
 /// What the host lets UDP sockets keep of a burst. The limit is the host's to
 /// raise, and nothing else says that it cut the request short.
@@ -338,13 +345,20 @@ fn boundsHold(cfg: *const config.Config) bool {
     return ok;
 }
 
-/// Whether each `max_source_ports` is a UDP listener's and lets it serve; logs
-/// why not.
+/// Whether each `max_source_ports` and `net_new_flows` is a UDP listener's, and
+/// the first lets it serve; logs why not.
 fn portLimitsHold(cfg: *const config.Config) bool {
     var ok = true;
     for (cfg.listeners) |*l| {
-        const max = l.max_source_ports orelse continue;
         var lb: [128]u8 = undefined;
+        if (l.proto != .udp and (l.net_new_flows != null or l.net_new_flows_refuse)) {
+            sys.err("{s}: net_new_flows is a rate of new UDP flows; a TCP listener has none. Remove it and net_new_flows_refuse", .{(Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb)});
+            ok = false;
+        } else if (l.net_new_flows == 0 and l.net_new_flows_refuse) {
+            sys.err("{s}: net_new_flows 0 turns the rate off, so net_new_flows_refuse on has nothing to refuse. Give it a rate, or remove one of the two", .{(Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb)});
+            ok = false;
+        }
+        const max = l.max_source_ports orelse continue;
         const who = (Endpoint{ .proto = l.proto, .addr = l.addr, .line = l.line }).describe(&lb);
         if (l.proto != .udp) {
             sys.err("{s}: max_source_ports limits a UDP listener's source ports, which rest after each flow; a TCP listener has no such limit. Remove it", .{who});
@@ -733,10 +747,30 @@ test "max_source_ports must leave a UDP listener a port, and means nothing on a 
         "listen udp :53 { max_source_ports 0 server 10.0.0.1:1 }",
         "listen tcp :80 { max_source_ports 10 server 10.0.0.1:1 }",
         "listen udp :53 { server 10.0.0.1:1 }\nlisten tcp :80 { max_source_ports 0 server 10.0.0.1:1 }",
+        "listen tcp :80 { net_new_flows 5 server 10.0.0.1:1 }",
+        "listen tcp :80 { net_new_flows_refuse on server 10.0.0.1:1 }",
+        "listen udp :53 { net_new_flows 0 net_new_flows_refuse on server 10.0.0.1:1 }",
     }) |text| expectRefused(text) catch |e| {
         std.debug.print("not refused:\n{s}\n", .{text});
         return e;
     };
+}
+
+test "each UDP listener has a rate for one network, its own or a share of the ports, and 0 is none" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var cfg = try compileText("udp_reuse_after 60s\nlisten tcp :80 { server 10.0.0.1:1 }\nlisten udp :53 { idle_timeout 1s server 10.0.0.1:1 }\nlisten udp :54 { net_new_flows 7 net_new_flows_refuse on server 10.0.0.1:1 }\nlisten udp :55 { net_new_flows 0 server 10.0.0.1:1 }", four_cpus);
+    defer cfg.deinit();
+    const all = try net_limit.share(arena.allocator(), &cfg, 28_232);
+    try testing.expectEqual(@as(usize, 4), all.len);
+    for (all, [_]?u32{ null, 117, 7, null }, [_]bool{ false, false, true, false }) |l, n, refuse| {
+        try testing.expectEqual(n, if (l) |x| x.per_second else null);
+        if (l) |x| try testing.expectEqual(refuse, x.refuse);
+    }
+    // Nothing to share out: no range could be read, and no rate is given.
+    var none = try compileText("listen tcp :80 { server 10.0.0.1:1 }\nlisten udp :53 { server 10.0.0.1:1 }", four_cpus);
+    defer none.deinit();
+    try testing.expectEqual(@as(usize, 0), (try net_limit.share(arena.allocator(), &none, 0)).len);
 }
 
 test "one limit of source ports is shared by all workers, and a run without any has nothing to count" {

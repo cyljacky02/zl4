@@ -748,6 +748,33 @@ listen udp 0.0.0.0:53   { server 10.0.0.8:53 }
 * It is one counter for all workers, written when a port is taken and when it is
   given back, never for a datagram of an open flow.
 
+**One client network's rate: `net_new_flows N`.** With the defaults the
+automatic ports sustain some 470 new flows a second for all clients together,
+so one network that opens as many leaves none for the others. zl4 therefore
+knows how many new flows a second each client network opens at a listener, and
+counts those beyond N. It refuses them only where it is told to:
+
+```
+listen udp 0.0.0.0:53 { net_new_flows 200  net_new_flows_refuse on  server 10.0.0.8:53 }
+```
+
+* A network is an IPv4 /24 or an IPv6 /56. One that was quiet may open ten
+  seconds' worth at once, then N a second.
+* Without the directive N is a quarter of what the automatic ports sustain (117
+  with the defaults), and `net_new_flows 0` turns it off. Beyond N new flows are
+  counted in `zl4_udp_net_new_flows_over`, and the log names a network that is
+  over, at most once in ten seconds for each listener.
+* `net_new_flows_refuse on` refuses them, under `net_limit`, before a port is
+  taken. The flows that are open are served as before. **Look at the counter
+  first:** many clients behind one address, as behind a carrier's NAT, are one
+  network here.
+* It is for one network, not for a flood from many. A source address can be
+  forged, and then somebody else's network is refused. `max_source_ports` holds
+  whatever the sources are.
+* Networks are not listed one by one but share a table of fixed size (64 KiB a
+  listener), hashed with a seed of the run's own. Where very many are busy at
+  once a network can be taken for over its rate for the sake of others.
+
 **New flows wait for ports; established ones do not wait for new flows.** The
 kernel picks a new upstream socket's port by searching its table of bound
 sockets inside the worker's own `connect`. With most of the automatic range
@@ -2023,10 +2050,11 @@ or never reads the answer, cannot hold it (#109). Counters worth watching:
 | `zl4_peer_resets` | Relays ended by the peer — reset, aborted, or gone before we could write. The other peer is reset too (see "How a relay ends"). Routine; rises with client churn. |
 | `zl4_io_errors` | Socket errors that are *not* a peer going away. Should be near zero; investigate if it is not. |
 | `zl4_udp_dropped` | Datagrams shed — malformed, oversized, no session, received before the flow's first request, one that found the send buffer full (`zl4_udp_failed{direction,reason="send_buffer_full"}`), or lost to a signal on send. |
-| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (this host had no local source port, the automatic range `net.ipv4.ip_local_port_range` being full, counting every other program's sockets, or no source address; while there is none the worker asks the kernel only now and then, see "UDP"; if it keeps growing, widen the range or move other port users off it; #168), `connect` (the backend's: also in `zl4_connect_failed`), `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, or the run waits after its start because it does not know what an earlier one used; #187) and `source_port_limit` (the listener has as many source ports as its `max_source_ports` allows; #167). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `reuse_distance` and `source_port_limit` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
+| `zl4_udp_flows_refused{reason}` | New UDP flows refused before a session existed, one series per bounded reason: `draining`, `no_backend`, `sessions` (also in `zl4_conns_rejected`), `descriptors` (EMFILE/ENFILE), `memory` (ENOBUFS/ENOMEM), `socket` (any other socket failure), `source` (this host had no local source port, the automatic range `net.ipv4.ip_local_port_range` being full, counting every other program's sockets, or no source address; while there is none the worker asks the kernel only now and then, see "UDP"; if it keeps growing, widen the range or move other port users off it; #168), `connect` (the backend's: also in `zl4_connect_failed`), `reuse_distance` (no source port was to be had that has been silent for `udp_reuse_after`: the free ones still rest, this worker has as many resting as it may, or the run waits after its start because it does not know what an earlier one used; #187) `source_port_limit` (the listener has as many source ports as its `max_source_ports` allows; #167) and `net_limit` (the client's network opens more new flows a second than `net_new_flows`, and `net_new_flows_refuse` is on). The reasons are disjoint and each refused datagram is also in `zl4_udp_dropped` once; do not add them to it. Every reason but `connect` is the proxy's own shortage or state: no backend is penalised, and the flow's next datagram tries again (#188). `draining`, `no_backend`, `sessions`, `descriptors`, `memory`, `source`, `reuse_distance`, `source_port_limit` and `net_limit` log nothing per datagram. `socket` and `connect` are unexpected failures: each refused datagram also logs one `[error] socket: <errno>` or `[error] connect: <errno>` line, so a persistent cause (for example a seccomp or LSM policy that denies the socket) repeats that line once per new-flow datagram. |
 | `zl4_udp_sessions_active` / `zl4_udp_sessions_retiring` / `zl4_udp_sessions_allocatable` / `zl4_udp_sessions_allocatable_min` | Session slots by state (#187): open in lookup; retiring, out of lookup but still owed a completion, which holds the slot until its last one; and free, read from each worker's table, summed, and the fewest on any one worker. A flow can use only its own worker's slots, so `allocatable_min` is what the unluckiest new flow can count on. A slot freed by a retiring binding returns only at its last completion; do not read free capacity from `active`. |
 | `zl4_udp_ports_resting` | Source ports of ended UDP flows that no flow may have yet (`udp_reuse_after`, see "UDP"), each with its socket and descriptor. Added to `zl4_udp_sessions_active` and `_retiring` it is what zl4 holds of the automatic range (#187). |
 | `zl4_udp_source_ports{listener}` / `zl4_udp_source_ports_max{listener}` | Only for a listener with `max_source_ports`: the source ports it has now over all workers, for flows being opened, open or retiring and at rest, and its limit (see "UDP"). At the limit its new flows are refused as `zl4_udp_flows_refused{reason="source_port_limit"}` (#167). |
+| `zl4_udp_net_new_flows_over{listener}` / `zl4_udp_net_new_flows_max{listener}` | New UDP flows beyond their client network's rate, and that rate (`net_new_flows`, see "UDP"). With `net_new_flows_refuse on` each is also in `zl4_udp_flows_refused{reason="net_limit"}`; without it they were served. |
 | `zl4_udp_ports_rested_again` | Times a resting port turned out to have received a datagram and started its rest again: a backend answers later than its flows live, or keeps sending to one that is over. Each is a datagram that without the rest could have reached another client (#187). |
 | `zl4_udp_oversized` | The part of `zl4_udp_dropped` that was longer than a relay buffer has room for, in either direction (see "UDP"). Load does not cause these and shedding load does not cure them: raise `buffer_size`. |
 | `zl4_cq_overflow` | Completions the kernel **lost**: the queue was full and it had no memory to keep them aside, which it does otherwise without a count. Should always be zero. What a lost one belonged to (a buffer, a descriptor, a listener's receive) is not given back: restart, and raise `sq_entries`. |

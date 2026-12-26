@@ -34,6 +34,7 @@ const metrics = @import("metrics.zig");
 const pktinfo = @import("pktinfo.zig");
 const wrk = @import("worker.zig");
 const reuse = @import("reuse.zig");
+const net_limit = @import("net_limit.zig");
 const Family = @import("control.zig").Family;
 
 const linux = sys.linux;
@@ -452,6 +453,18 @@ fn refuseSource(w: *Worker) error{Refused} {
     return refuse(w, .source);
 }
 
+/// Names the network that is over its rate now: at most a line in ten seconds
+/// for each listener, so that a flood is no flood of lines.
+fn announceNet(w: *Worker, lid: u16, limit: *const net_limit.NetLimit, key: sys.Addr) void {
+    var nb: [80]u8 = undefined;
+    var lb: [64]u8 = undefined;
+    sys.warn("listen udp {s}: {s} opens more than {d} new flows a second (net_new_flows); {s}. {d} beyond their network's rate so far, over all networks", .{
+        w.listeners[lid].cfg.label(&lb), net_limit.Net.of(key).str(&nb), limit.per_second,
+        if (limit.refuse) "refused until it slows down, its open flows are served" else "only counted, net_new_flows_refuse is off",
+        limit.over.load(.monotonic),
+    });
+}
+
 /// Opens a session for a new flow, or refuses and counts the refusal once under
 /// its bounded reason (`refuse`); the caller drops the datagram, also once.
 /// Until commit, neither lookup nor the kernel knows about the provisional
@@ -459,6 +472,12 @@ fn refuseSource(w: *Worker) error{Refused} {
 /// references).
 fn admitSession(w: *Worker, lid: u16, key: sys.Addr, from: *const pktinfo.Source) error{Refused}!u32 {
     if (w.draining) return refuse(w, .draining);
+    // First, and before any port is touched: a flood from one network ends
+    // here for the price of a look at two cells.
+    if (w.shared.net_limits.len > 0) if (w.shared.net_limits[lid]) |limit| if (limit.take(key, w.now) == .over) {
+        if (limit.mayAnnounce(w.now)) announceNet(w, lid, limit, key);
+        if (limit.refuse) return refuse(w, .net_limit);
+    };
     // What has rested is anyone's, before the kernel is asked for a port:
     // more is freed than this flow takes. While this run or its worker must
     // wait for a rest to end, the kernel is not asked.
@@ -1876,6 +1895,37 @@ fn endWithSendUnsettled(r: *Relay) !void {
     try std.testing.expectEqual(@as(?u32, new), lookup(&r.w, 0, key, &.{}));
     try std.testing.expectEqual(@as(u64, 0), r.stats.stale_gen.get());
     try std.testing.expectEqual(@as(u64, 0), r.stats.stale_free.get());
+}
+
+test "beyond its network's rate a new flow is served and counted, or refused: an open one is not looked at" {
+    try Relay.inChild(60_000, struct {
+        fn scenario(r: *Relay) !void {
+            const limit = r.shared.net_limits[0].?;
+            limit.per_second = 1; // so 10 at once
+            var key = try sys.localAddr(r.client);
+            const first = try admitSession(&r.w, 0, key, &.{});
+            for (0..9) |_| try std.testing.expectEqual(net_limit.NetLimit.Verdict.within, limit.take(key, r.w.now));
+            // Only counted.
+            key.port +%= 1;
+            _ = try admitSession(&r.w, 0, key, &.{});
+            try std.testing.expectEqual(@as(u64, 1), limit.over.load(.monotonic));
+            try std.testing.expectEqual(@as(u32, 2), r.w.sessions.live);
+            // Refused, before a port or a slot is taken for it.
+            limit.refuse = true;
+            const fd_free = try lowestFreeFd();
+            key.port +%= 1;
+            try std.testing.expectError(error.Refused, admitSession(&r.w, 0, key, &.{}));
+            try std.testing.expectEqual(@as(u64, 1), r.stats.udp_flows_refused.get(.net_limit));
+            try std.testing.expectEqual(@as(u64, 2), limit.over.load(.monotonic));
+            try std.testing.expectEqual(@as(u32, 2), r.w.sessions.live);
+            try std.testing.expectEqual(fd_free, try lowestFreeFd());
+            try std.testing.expectEqual(@as(?u32, first), lookup(&r.w, 0, try sys.localAddr(r.client), &.{}));
+            // Another network has its own.
+            key.ip[2] +%= 1;
+            _ = try admitSession(&r.w, 0, key, &.{});
+            try std.testing.expectEqual(@as(u32, 3), r.w.sessions.live);
+        }
+    }.scenario);
 }
 
 // #188. A refused flow is counted once, blames no backend and leaves nothing

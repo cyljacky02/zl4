@@ -48,10 +48,10 @@ BACKENDS = [(HOST, 62610), (HOST, 62611)]
 CLIENT_BASE = 5000
 BUFFER_SIZE = 4096
 QUIET_MS = 300
-# None of these cases limits its listener's source ports or uses one twice, so
-# the last two must stay present at zero.
+# None of these cases limits its listener's source ports, uses one twice or
+# refuses a network for its rate, so the last three must stay present at zero.
 REASONS = ('draining', 'no_backend', 'sessions', 'descriptors', 'memory', 'socket', 'source', 'connect',
-           'reuse_distance', 'source_port_limit')
+           'reuse_distance', 'source_port_limit', 'net_limit')
 COUNTERS = ('udp_sessions_opened', 'udp_sessions_active', 'udp_packets_up', 'udp_packets_down',
             'bytes_up', 'udp_dropped', 'udp_oversized', 'conns_rejected',
             'connect_failed', 'io_errors', 'sq_full')

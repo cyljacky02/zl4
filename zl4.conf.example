@@ -136,6 +136,12 @@ listen udp 0.0.0.0:5300 {
     # others served, so a flood here leaves the other services theirs. No limit
     # unless set. See "UDP" in the README.
     # max_source_ports 8000
+    # New UDP flows a second that one client network (IPv4 /24, IPv6 /56) may
+    # open, ten seconds' worth at once. Beyond it they are counted, and refused
+    # only with net_new_flows_refuse on. Unset, a quarter of what the automatic
+    # ports sustain; 0 turns it off. See "UDP" in the README.
+    # net_new_flows 200
+    # net_new_flows_refuse on
     server 10.0.0.9:53
     server 10.0.0.10:53
 }
